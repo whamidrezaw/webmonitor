@@ -752,11 +752,11 @@ class AdminBot:
             await self.show_edit(chat_id, key, edit=mid)
         elif action == "ep":
             await self.show_interval_picker(chat_id, f"ei:{key}", f"e:{key}", f"ef:{key}:interval", edit=mid)
-        elif action == "ei":
+        elif action == "ei" and len(args) > 1 and args[1].isdigit():
             await self.set_watch_field(chat_id, key, "interval", int(args[1]), edit=mid)
-        elif action == "ef":
+        elif action == "ef" and len(args) > 1:
             await self.ask_watch_field(chat_id, uid, key, args[1])
-        elif action == "eb":
+        elif action == "eb" and len(args) > 1:
             await self.toggle_flag(ctx, chat_id, key, args[1], edit=mid)
         elif action == "ee":
             await self.cycle_engine(chat_id, key, edit=mid)
@@ -787,7 +787,7 @@ class AdminBot:
             await self.tg.send_text(chat_id, PROMPTS["fallback"], reply_markup=kb([("❌ انصراف", "st")]))
         elif action == "a":
             await self.ask_url(chat_id, uid)
-        elif action == "im":
+        elif action == "im" and args:
             await self.confirm_import(chat_id, uid, args[0] == "y", edit=mid)
         elif action == "dg":
             await ctx.ack("⏳ در حال امتحان همهٔ روش‌ها…")
@@ -1914,23 +1914,38 @@ class AdminBot:
         if not isinstance(specs, list):
             await self.tg.send_text(chat_id, "❌ در این فایل فهرست سایتی پیدا نشد.")
             return
+        if len(specs) > 200:
+            await self.tg.send_text(chat_id, "❌ حداکثر ۲۰۰ سایت در هر بار درون‌ریزی مجاز است.")
+            return
         records = self.m.registry.records()
         known_ids = {r.id for r in records}
         known = {(r.spec.get("url"), r.spec.get("selector"), r.spec.get("item_selector")) for r in records}
         new, duplicates, invalid = [], 0, 0
         for spec in specs:
-            if not isinstance(spec, dict) or not spec.get("url"):
+            if not isinstance(spec, dict) or not str(spec.get("url") or "").strip():
                 invalid += 1
                 continue
-            if spec.get("id") in known_ids or (spec.get("url"), spec.get("selector"), spec.get("item_selector")) in known:
+            raw_url = str(spec["url"]).strip()
+            norm_url = normalize_input_url(raw_url) or raw_url
+            host = urlsplit(norm_url).hostname or ""
+            if not self.allow_private_urls and (not host or not await is_public_host(host)):
+                invalid += 1
+                continue
+            if spec.get("link"):
+                link_host = urlsplit(str(spec["link"]).strip()).hostname or ""
+                if not self.allow_private_urls and (not link_host or not await is_public_host(link_host)):
+                    invalid += 1
+                    continue
+            clean_spec = dict(spec, url=norm_url)
+            if clean_spec.get("id") in known_ids or (norm_url, clean_spec.get("selector"), clean_spec.get("item_selector")) in known:
                 duplicates += 1
                 continue
             try:
-                self.m.registry.validate(dict(spec, id=spec.get("id") or "import-check"))
+                self.m.registry.validate(dict(clean_spec, id=clean_spec.get("id") or "import-check"))
             except ConfigError:
                 invalid += 1
                 continue
-            new.append(spec)
+            new.append(clean_spec)
         self._session(uid).pending_import = new
         text = (f"📥 <b>فایل پشتیبان</b>\n{fa_digits(len(new))} سایت جدید · {fa_digits(duplicates)} تکراری (رد می‌شود)"
                 f" · {fa_digits(invalid)} نامعتبر")
@@ -2177,6 +2192,9 @@ class AdminBot:
     async def _choose(self, chat_id: str, draft: Draft, choice: dict, edit: int | None = None) -> None:
         if choice["type"] == "feed" and "items" not in choice and choice.get("url") != draft.analysis.final_url:
             try:  # an RSS feed advertised by the page: fetch it once to show a preview
+                feed_host = urlsplit(choice.get("url") or "").hostname or ""
+                if not self.allow_private_urls and (not feed_host or not await is_public_host(feed_host)):
+                    raise FetchError("unsafe", "آدرس داخلی یا خصوصی مجاز نیست")
                 proxy = await self.m.fallback_proxy() if draft.route else None
                 probe = Watch(id="_preview", url=choice["url"], proxy=proxy)
                 fetcher = self.m.http if self.m.http.supports(probe) else self.m.impersonate
@@ -2277,7 +2295,7 @@ class AdminBot:
             await self._show_review(chat_id, draft, edit=mid)
         elif action == "ap":
             await self.show_interval_picker(chat_id, "ai", "ab", "af:interval", edit=mid)
-        elif action == "ai" and draft.choice is not None:
+        elif action == "ai" and draft.choice is not None and args and args[0].isdigit():
             draft.interval = int(args[0])
             await self._show_review(chat_id, draft, edit=mid)
         elif action == "ac" and draft.choice is not None:

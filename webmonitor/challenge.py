@@ -116,6 +116,7 @@ class ChallengeManager:
         self._purge_task: asyncio.Task | None = None
         self._public_base: str | None = None  # set by engine when known
         self._pending_watchers: dict[str, asyncio.Future] = {}
+        self._expiring: set[str] = set()
         self._route_installers: list[Callable[[web.Application], None]] = []
         self.health_provider: Callable[[], dict] | None = None  # set by the engine (see health.py)
 
@@ -243,9 +244,21 @@ class ChallengeManager:
 
     def get(self, token: str) -> ChallengeSession | None:
         session = self._sessions.get(token)
-        if session is None or session.expired:
-            if session is not None:
+        if session is None:
+            return None
+        if session.expired:
+            if session.cancel_fn is None and token not in self._pending_watchers:
                 self._sessions.pop(token, None)
+            else:
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    pass
+                else:
+                    if token not in self._expiring:
+                        self._expiring.add(token)
+                        task = loop.create_task(self.cancel(token))
+                        task.add_done_callback(lambda _t, tok=token: self._expiring.discard(tok))
             return None
         return session
 

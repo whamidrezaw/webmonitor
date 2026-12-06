@@ -595,6 +595,53 @@ const INTERVAL_PRESETS = [
 function escHtml(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+function safeHref(u) {
+  const s = String(u ?? "").trim();
+  return /^https?:\/\//i.test(s) ? escHtml(s) : "#";
+}
+function safeImageDataUrl(u) {
+  const s = String(u ?? "").trim();
+  return /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/i.test(s) ? escHtml(s) : "";
+}
+const _ALLOWED_DIFF_TAGS = new Set(["b", "strong", "i", "em", "u", "ins", "s", "strike", "del", "code", "pre", "blockquote", "br", "div", "span", "a"]);
+const _ALLOWED_DIFF_CLASSES = new Set(["sbs-grid", "sbs-cell", "sbs-old", "sbs-new"]);
+const _DROP_SUBTREE_TAGS = new Set(["script", "style", "iframe", "object", "embed", "svg", "math", "template"]);
+function sanitizeTelegramHtml(raw) {
+  if (!raw) return "";
+  if (typeof DOMParser === "undefined") return escHtml(raw);
+  const doc = new DOMParser().parseFromString(String(raw), "text/html");
+  function walk(node) {
+    if (node.nodeType === 3) return escHtml(node.nodeValue || "");
+    if (node.nodeType !== 1) return "";
+    const tag = node.tagName.toLowerCase();
+    if (_DROP_SUBTREE_TAGS.has(tag)) return "";
+    let inner = "";
+    for (const child of node.childNodes) inner += walk(child);
+    if (!_ALLOWED_DIFF_TAGS.has(tag)) return inner;
+    if (tag === "br") return "<br>";
+    let attrs = "";
+    if (tag === "a") {
+      const href = String(node.getAttribute("href") || "").trim();
+      if (/^https?:\/\//i.test(href)) {
+        attrs = ` href="${escHtml(href)}" target="_blank" rel="noopener"`;
+      }
+    } else if (tag === "div" || tag === "span") {
+      const cls = String(node.getAttribute("class") || "").split(/\s+/).filter(c => _ALLOWED_DIFF_CLASSES.has(c)).join(" ");
+      if (cls) attrs += ` class="${cls}"`;
+      const dir = String(node.getAttribute("dir") || "").toLowerCase();
+      if (dir === "ltr" || dir === "rtl") attrs += ` dir="${dir}"`;
+    } else if (tag === "blockquote" && node.hasAttribute("expandable")) {
+      attrs = " expandable";
+    } else if (tag === "code") {
+      const dir = String(node.getAttribute("dir") || "").toLowerCase();
+      if (dir === "ltr" || dir === "rtl") attrs += ` dir="${dir}"`;
+    }
+    return `<${tag}${attrs}>${inner}</${tag}>`;
+  }
+  let out = "";
+  for (const child of doc.body.childNodes) out += walk(child);
+  return out;
+}
 function fa(n) {
   try { return Number(n).toLocaleString("fa-IR"); } catch (_) { return String(n); }
 }
@@ -986,12 +1033,12 @@ async function runHistorySearch() {
           <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);gap:8px;flex-wrap:wrap">
             <span>🕒 ${escHtml(ev.created_human)} · #${fa(ev.id)}</span>
             <span style="display:flex;gap:8px;align-items:center">
-              ${ev.url ? `<a href="${escHtml(ev.url)}" target="_blank" rel="noopener">🔗 صفحه</a>` : ""}
+              ${ev.url ? `<a href="${safeHref(ev.url)}" target="_blank" rel="noopener">🔗 صفحه</a>` : ""}
               ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button>` : ""}
             </span>
           </div>
-          <div>${ev.header_html}</div>
-          ${(ev.blocks_html || []).slice(0, 3).map(b => `<div style="margin-top:6px">${formatDiffHtml(b)}</div>`).join("")}
+          <div>${sanitizeTelegramHtml(ev.header_html)}</div>
+          ${(ev.blocks_html || []).slice(0, 3).map(b => `<div style="margin-top:6px">${sanitizeTelegramHtml(formatDiffHtml(b))}</div>`).join("")}
         </div>`).join("")}
     </div>`;
   } catch (e) {
@@ -1140,7 +1187,7 @@ function renderSiteProfile() {
   document.getElementById("site-header-card").innerHTML = `
     ${alerts}
     <h2 style="font-size:18px;line-height:1.5">${escHtml(s.label)}</h2>
-    <a href="${escHtml(s.page_url)}" target="_blank" rel="noopener" dir="ltr" style="font-size:12px;word-break:break-all;display:inline-block">🔗 ${escHtml(s.page_url)}</a>
+    <a href="${safeHref(s.page_url)}" target="_blank" rel="noopener" dir="ltr" style="font-size:12px;word-break:break-all;display:inline-block">🔗 ${escHtml(s.page_url)}</a>
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
       <button class="btn primary" onclick="quickCheck(${s.key}, this)">🔄 بررسی الان</button>
       <button class="btn" onclick="captureSiteScreenshot(${s.key}, this)">📸 عکس زنده</button>
@@ -1189,10 +1236,10 @@ function renderSiteProfile() {
             ${ev.summary ? `<span class="sum">${escHtml(ev.summary)}</span>` : ""}
           </summary>
           <div class="body">
-            <div class="diff-block">${ev.header_html}</div>
-            ${(ev.blocks_html || []).map(b => `<div class="diff-block">${formatDiffHtml(b)}</div>`).join("")}
+            <div class="diff-block">${sanitizeTelegramHtml(ev.header_html)}</div>
+            ${(ev.blocks_html || []).map(b => `<div class="diff-block">${sanitizeTelegramHtml(formatDiffHtml(b))}</div>`).join("")}
             <div class="ev-foot">
-              ${ev.url ? `<a href="${escHtml(ev.url)}" target="_blank" rel="noopener">🔗 باز کردن صفحه</a>` : `<span></span>`}
+              ${ev.url ? `<a href="${safeHref(ev.url)}" target="_blank" rel="noopener">🔗 باز کردن صفحه</a>` : `<span></span>`}
               ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش کامل HTML</button>` : ""}
             </div>
           </div>
@@ -1335,7 +1382,7 @@ function renderSiteProfile() {
       ${subs.length ? subs.map(p => `
         <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px">
           <div style="font-weight:700">${escHtml(p.title)}</div>
-          <a href="${escHtml(p.url)}" target="_blank" rel="noopener" dir="ltr" style="display:inline-block;word-break:break-all">${escHtml(p.url)}</a>
+          <a href="${safeHref(p.url)}" target="_blank" rel="noopener" dir="ltr" style="display:inline-block;word-break:break-all">${escHtml(p.url)}</a>
           <div style="color:var(--muted)">آخرین بازدید: ${escHtml(p.last_seen)} · آخرین تغییر: ${escHtml(p.last_changed)}</div>
         </div>`).join("") : `<div class="empty">هنوز زیرصفحه‌ای کشف نشده است.</div>`}
     </div>`;
@@ -1415,7 +1462,7 @@ async function captureSiteScreenshot(key, btn) {
           <button type="button" class="btn sm" onclick="downloadLiveShot('${escHtml(dlUrl)}', '${escHtml(fname)}')">📥 دانلود فایل عکس</button>
         </div>
       </div>
-      <img class="live-shot" src="${res.image_data_url}" alt="تصویر زندهٔ صفحه">`;
+      <img class="live-shot" src="${safeImageDataUrl(res.image_data_url)}" alt="تصویر زندهٔ صفحه">`;
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
@@ -2069,7 +2116,7 @@ function renderEventsFeed() {
           <span style="font-size:11px;color:var(--muted)">${escHtml(ev.created_human || "")}</span>
         </div>
         <div style="font-size:12px;line-height:1.6;color:var(--text)">${escHtml(ev.summary || "")}</div>
-        ${ev.url ? `<div style="font-size:11px;color:var(--muted);direction:ltr;text-align:left;word-break:break-all;margin-top:2px"><a href="${escHtml(ev.url)}" target="_blank" rel="noopener">${escHtml(ev.url)}</a></div>` : ""}
+        ${ev.url ? `<div style="font-size:11px;color:var(--muted);direction:ltr;text-align:left;word-break:break-all;margin-top:2px"><a href="${safeHref(ev.url)}" target="_blank" rel="noopener">${escHtml(ev.url)}</a></div>` : ""}
         ${ev.has_report ? `<div style="margin-top:6px"><button type="button" class="btn sm" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button></div>` : ""}
       </article>`;
   }).join("");

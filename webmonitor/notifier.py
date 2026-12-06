@@ -368,14 +368,34 @@ class TelegramNotifier:
 
     async def send_document(self, chat_id: str, filename: str, content: bytes, caption: str,
                             silent: bool = False, content_type: str = "text/html") -> None:
-        payload = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML",
-                   "disable_notification": silent}
-        await self.call("sendDocument", payload, files={"document": (filename, content, content_type)}, timeout=120)
+        payload: dict = {"chat_id": str(chat_id), "disable_notification": silent}
+        if utf16_len(caption) <= 1024:
+            payload["caption"] = caption
+            payload["parse_mode"] = "HTML"
+        else:
+            payload["caption"] = _truncate_utf16(html_to_text(caption), 1020)
+        try:
+            await self.call("sendDocument", payload, files={"document": (filename, content, content_type)}, timeout=120)
+        except TelegramApiError as exc:
+            desc = exc.description.lower()
+            if exc.code == 400 and ("parse" in desc or "entit" in desc or "caption" in desc or "too long" in desc):
+                log.warning("Telegram rejected document HTML caption (%s); resending as plain text", exc.description)
+                payload.pop("parse_mode", None)
+                payload["caption"] = _truncate_utf16(html_to_text(caption), 1020)
+                await self.call("sendDocument", payload, files={"document": (filename, content, content_type)},
+                                timeout=120)
+                return
+            raise
 
     async def send_photo(self, chat_id: str, filename: str, content: bytes, caption: str,
                          reply_markup: dict | None = None) -> None:
         """A screenshot; pages too tall for a photo are sent as an image file instead."""
-        payload = {"chat_id": str(chat_id), "caption": caption, "parse_mode": "HTML"}
+        payload: dict = {"chat_id": str(chat_id)}
+        if utf16_len(caption) <= 1024:
+            payload["caption"] = caption
+            payload["parse_mode"] = "HTML"
+        else:
+            payload["caption"] = _truncate_utf16(html_to_text(caption), 1020)
         if reply_markup is not None:
             payload["reply_markup"] = reply_markup
         try:
@@ -383,6 +403,19 @@ class TelegramNotifier:
         except TelegramApiError as exc:
             if exc.code != 400:
                 raise
+            desc = exc.description.lower()
+            if "parse" in desc or "entit" in desc or "caption" in desc or "too long" in desc:
+                log.warning("Telegram rejected photo HTML caption (%s); resending with plain caption", exc.description)
+                payload.pop("parse_mode", None)
+                payload["caption"] = _truncate_utf16(html_to_text(caption), 1020)
+                try:
+                    await self.call("sendPhoto", payload, files={"photo": (filename, content, "image/jpeg")},
+                                    timeout=120)
+                    return
+                except TelegramApiError as exc2:
+                    if exc2.code != 400:
+                        raise
+                    exc = exc2
             log.info("Telegram refused the photo (%s); sending it as a file", exc.description)
             await self.call("sendDocument", payload, files={"document": (filename, content, "image/jpeg")},
                             timeout=120)

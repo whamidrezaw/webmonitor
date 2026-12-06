@@ -31,7 +31,8 @@ from .fetchers import (
 from .health import build_health
 from .netguard import REDIRECT_STATUSES, ensure_public_url, is_public_host, redirect_url
 from .notifier import (
-    ConsoleNotifier, NotifyError, TelegramApiError, TelegramNotifier, build_parts, explain_telegram_error,
+    ConsoleNotifier, NotifyError, TelegramApiError, TelegramNotifier, _truncate_utf16, build_parts,
+    explain_telegram_error, html_to_text, utf16_len,
 )
 from .registry import WatchRegistry
 from .storage import Store
@@ -260,19 +261,9 @@ class Monitor:
         try:
             await self.challenge.start()
             self._challenge_ready = True
-            try:
-                from .miniapp import make_admin_token, miniapp_secret
-                admins = [str(x) for x in (self.config.telegram.admin_ids or [])]
-                if not admins:
-                    admins = [str(x) for x in (self.config.telegram.chat_ids or []) if not str(x).startswith("-")]
-                if not admins:
-                    admins = self.store.admin_ids()
-                admin_id = admins[0] if admins else "local"
-                token = make_admin_token(miniapp_secret(self.store), admin_id)
-                ch_host = "127.0.0.1" if self.config.challenge_host in ("", "0.0.0.0", "::") else self.config.challenge_host
-                log.info("Local MiniApp URL: http://%s:%d/app#t=%s", ch_host, self.config.challenge_port, token)
-            except Exception:
-                pass
+            ch_host = "127.0.0.1" if self.config.challenge_host in ("", "0.0.0.0", "::") else self.config.challenge_host
+            log.info("Local MiniApp listening on http://%s:%d/app (run 'python monitor_system.py app-url' for a signed link)",
+                     ch_host, self.config.challenge_port)
         except Exception as exc:
             log.warning("Challenge server unavailable (%s); manual solving disabled", exc)
         # Sprint 4.4: log a concise self-check of all subsystems.
@@ -1659,7 +1650,26 @@ class Monitor:
     def _shot_caption(w, payload: dict) -> str:
         label = getattr(w, "label", "") or "سایت"
         header = payload.get("header", "") or ""
-        return f"📸 «{esc(label)}»\n{truncate(header, 900)}"
+        prefix = f"📸 «{esc(label)}»"
+        if not header:
+            return prefix
+        # Keep whole HTML lines within Telegram's 1024 UTF-16 caption limit; never slice mid-tag.
+        budget = max(60, 980 - utf16_len(prefix) - 1)
+        kept: list[str] = []
+        used = 0
+        for line in header.splitlines():
+            line_len = utf16_len(line)
+            sep = 1 if kept else 0
+            if used + sep + line_len <= budget:
+                kept.append(line)
+                used += sep + line_len
+            else:
+                if not kept:
+                    kept.append(esc(_truncate_utf16(html_to_text(header), budget)))
+                else:
+                    kept.append("…")
+                break
+        return f"{prefix}\n" + "\n".join(kept)
 
     def _prune_shots(self, max_age_days: int = 90) -> int:
         """Delete screenshot files older than max_age_days (Sprint 2.3). Returns the count."""
@@ -1910,7 +1920,8 @@ class Monitor:
         rejected = all(isinstance(exc, TelegramApiError) and exc.code in (400, 403) for exc in failures.values())
         bad_message = all(isinstance(exc, TelegramApiError) and exc.code == 400
                           and _CONTENT_ERROR.search(exc.description) for exc in failures.values())
-        delivered_somewhere = len(failures) < len(targets)
+        all_targets = set(text_targets if deliver_mode != "screenshot" else ()) | set(shot_targets)
+        delivered_somewhere = bool(all_targets) and len(failures) < len(all_targets)
         if rejected and not delivered_somewhere and targets != self.chat_ids and not bad_message:
             log.warning("Admins cannot be reached (%s); sending to the configured chats instead", details)
             return await self._deliver(events, w, targets=self.chat_ids)

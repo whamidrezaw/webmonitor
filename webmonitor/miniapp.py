@@ -39,7 +39,7 @@ from .health import build_health
 from .miniapp_ui import MINIAPP_HTML as _MINIAPP_HTML
 from .registry import default_crawl
 from .report import render_document
-from .util import fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
+from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
 
 log = logging.getLogger("webmonitor")
 
@@ -634,8 +634,8 @@ class MiniApp:
         if send_to_chat and hasattr(self.m.notifier, "send_photo"):
             target_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
             if target_chat:
-                caption = (f"📸 <b>{record.label}</b>\n🕒 {taken_at}\n"
-                           f"🔗 {record.watch.page_url}")
+                caption = (f"📸 <b>{esc(record.label)}</b>\n🕒 {taken_at}\n"
+                           f"🔗 {esc(record.watch.page_url)}")
                 try:
                     await self.m.notifier.send_photo(target_chat, f"{record.id}.jpg", image_bytes, caption)
                     sent_to_chat = True
