@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 
 from . import report
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
-from .config import REPORT_STYLES, ConfigError, Proxy, Watch, check_selector
+from .config import REPORT_STYLES, ConfigError, Proxy, Watch, check_selector, redact_watch_spec
 from .engine import DIGESTABLE, ENGINE_LABELS
 from .extract import ExtractError, detect_block, normalize_url, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
@@ -434,8 +434,33 @@ class AdminBot:
             if uid in set(self.m.store.admin_ids()):
                 return True
             return False
+        if not ok:
+            self.m.store.remove_admin(uid)
         self._admin_cache[uid] = (ok, time.time() + (900 if ok else 60))
+        if len(self._admin_cache) > 200:
+            self._prune_caches()
         return ok
+
+    def _prune_caches(self, now: float | None = None) -> None:
+        """Bound in-memory per-user caches/locks without removing any active lock."""
+        now = time.time() if now is None else now
+        for k in [k for k, (_, exp) in list(self._admin_cache.items()) if exp <= now]:
+            self._admin_cache.pop(k, None)
+        if len(self._admin_cache) > 1000:
+            for k, _ in sorted(self._admin_cache.items(), key=lambda kv: kv[1][1])[: len(self._admin_cache) - 1000]:
+                self._admin_cache.pop(k, None)
+        for k in [k for k, ts in list(self._denied.items()) if now - ts >= 600]:
+            self._denied.pop(k, None)
+        if len(self._denied) > 1000:
+            for k, _ in sorted(self._denied.items(), key=lambda kv: kv[1])[: len(self._denied) - 1000]:
+                self._denied.pop(k, None)
+        for k in [k for k, sess in list(self._sessions.items()) if now - sess.touched > SESSION_TTL]:
+            self._sessions.pop(k, None)
+        if len(self._sessions) > 500:
+            for k, _ in sorted(self._sessions.items(), key=lambda kv: kv[1].touched)[: len(self._sessions) - 500]:
+                self._sessions.pop(k, None)
+        for k in [k for k, lk in list(self._locks.items()) if k not in self._sessions and not lk.locked()]:
+            self._locks.pop(k, None)
 
     def _cancel_op(self, uid: str) -> bool:
         task = self._active_ops.pop(uid, None)
@@ -484,6 +509,8 @@ class AdminBot:
         if now - self._denied.get(uid, 0) < 600:
             return
         self._denied[uid] = now
+        if len(self._denied) > 200:
+            self._prune_caches(now)
         log.warning("Telegram panel: ignored a message from non-admin user %s", uid)
         try:
             await self.tg.send_text(chat_id, "⛔ این ربات خصوصی است و فقط مدیران کانال اطلاع‌رسانی "
@@ -492,10 +519,13 @@ class AdminBot:
             pass
 
     def _session(self, uid: str) -> Session:
+        now = time.time()
         session = self._sessions.get(uid)
-        if session is None or time.time() - session.touched > SESSION_TTL:
+        if session is None or now - session.touched > SESSION_TTL:
             session = self._sessions[uid] = Session()
-        session.touched = time.time()
+        session.touched = now
+        if len(self._sessions) > 100 or len(self._locks) > 100:
+            self._prune_caches(now)
         return session
 
     def _lock(self, uid: str) -> asyncio.Lock:
@@ -1845,7 +1875,7 @@ class AdminBot:
                 f"      {'خصوصی برای مدیران' if system == 'admins' else 'در کانال/گروه'}\n"
                 f"📝 <b>سبک پیش‌فرض گزارش تغییرات:</b> {style_label}\n"
                 f"📸 <b>ارسال خودکار اسکرین‌شات با هر تغییر:</b> {onoff(auto_shot)}\n"
-                f"🌙 <b>ساعات سکوت شبانه (۰۰:۰۰ تا ۰۷:۰۰ بدون صدا):</b> {onoff(quiet)}\n"
+                f"🌙 <b>ساعات سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰ بدون صدا):</b> {onoff(quiet)}\n"
                 f"🗓 <b>گزارش روزانه:</b> {daily_text}\n"
                 f"🛡 <b>پروکسی پشتیبان:</b> {await self._fallback_text()}\n"
                 "      وقتی سایتی IP سرور را مسدود کند، خودکار از این مسیر بررسی می‌شود.\n"
@@ -1888,7 +1918,7 @@ class AdminBot:
         await self.show_settings(chat_id, edit=edit)
 
     async def export(self, chat_id: str) -> None:
-        specs = [record.spec for record in self.m.registry.records()]
+        specs = [redact_watch_spec(record.spec) for record in self.m.registry.records()]
         data = json.dumps({"exported": format_ts(time.time(), self.m.tz), "watches": specs}, ensure_ascii=False,
                           indent=2)
         await self.tg.send_document(

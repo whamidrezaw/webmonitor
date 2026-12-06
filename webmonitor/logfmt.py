@@ -25,7 +25,7 @@ _STANDARD = frozenset(logging.LogRecord("", 0, "", 0, "", (), None).__dict__) | 
 _PREFIX = re.compile(r"^\[([^\]\s]{1,64})\]\s")
 _COMPONENTS = frozenset({"supervisor"})  # bracket tags that name a part of the monitor, not a site
 _TOKEN_RE = re.compile(r"(?:bot)?\d{6,12}:[A-Za-z0-9_-]{20,}")
-_PROXY_CRED_RE = re.compile(r"((?:https?|socks5h?)://[^/\s:@]+:)([^@\s/]+)(@)", re.I)
+_PROXY_CRED_RE = re.compile(r"((?:https?|socks4a?|socks5h?)://[^/\s:@]+:)([^@\s/]+)(@)", re.I)
 MAX_TEXT = 4000
 
 
@@ -36,6 +36,13 @@ def redact_secrets(text: str) -> str:
     text = _TOKEN_RE.sub("<REDACTED_TOKEN>", text)
     text = _PROXY_CRED_RE.sub(r"\1<REDACTED>\3", text)
     return text
+
+
+class RedactingFormatter(logging.Formatter):
+    """Plain-text log formatter that redacts bot tokens and proxy credentials from formatted output."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
 
 
 class JsonFormatter(logging.Formatter):

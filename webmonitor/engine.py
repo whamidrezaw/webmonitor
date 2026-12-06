@@ -18,7 +18,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import aiohttp
 
 from . import report
-from .config import ConfigError, Proxy, Watch
+from .config import ConfigError, Proxy, Watch, redact_watch_spec
 from .extract import (
     ASSET_EXTENSIONS, FILE_EXTENSIONS, ExtractError, Snapshot, detect_block, document_base, extract_headlines,
     extract_items, extract_links, json_snapshot, looks_like_feed, normalize_url, page_snapshot, parse_feed,
@@ -2133,7 +2133,7 @@ class Monitor:
         return admins
 
     def _export_watches_bundle(self) -> tuple[str, bytes, int]:
-        specs = [record.spec for record in self.registry.records()]
+        specs = [redact_watch_spec(record.spec) for record in self.registry.records()]
         stamp = time.strftime("%Y%m%d-%H%M")
         body = json.dumps(
             {"exported": fa_datetime(time.time(), self.tz), "watches": specs},

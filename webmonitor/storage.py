@@ -551,6 +551,10 @@ class Store:
         with self._lock:
             return [r[0] for r in self.conn.execute("SELECT user_id FROM admins ORDER BY first_seen").fetchall()]
 
+    def remove_admin(self, user_id: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute("DELETE FROM admins WHERE user_id = ?", (str(user_id),))
+
     def get_setting(self, key: str, default: str) -> str:
         with self._lock:
             row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()

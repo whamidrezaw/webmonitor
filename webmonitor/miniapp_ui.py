@@ -797,10 +797,15 @@ async function api(path, opts = {}) {
 
 // ---------------------------------------------------------------- loading
 let pollFailures = 0;
+let authExpired = false;
+let lastStateAt = 0;
+let pollTimer = null;
 async function loadState(silent = false) {
   try {
     const fresh = await api("/api/app/state");
     pollFailures = 0;
+    authExpired = false;
+    lastStateAt = Date.now();
     const sig = JSON.stringify(Object.assign({}, fresh, {uptime_human: ""}));
     const changed = sig !== appSig;
     appSig = sig;
@@ -814,6 +819,17 @@ async function loadState(silent = false) {
     }
   } catch (err) {
     pollFailures += 1;
+    if (err && (err.status === 401 || err.status === 403)) {
+      authExpired = true;
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      const authMsg = "🔒 نشست منقضی شده یا دسترسی غیرمجاز است؛ لطفاً دوباره از داخل ربات وارد شوید.";
+      document.getElementById("nav-sub").textContent = "🔒 نشست منقضی شده — ورود مجدد از ربات";
+      toast(authMsg);
+      if (!appState) {
+        document.getElementById("sites-list").innerHTML = `<div class="notice err"><div class="grow"><b>نشست منقضی شده است</b><small>${escHtml(err.message || authMsg)}</small></div></div>`;
+      }
+      return;
+    }
     if (!silent) toast("❌ " + err.message);
     document.getElementById("nav-sub").textContent = pollFailures >= 2
       ? "⚠️ اتصال قطع شده — نمایش آخرین دادهٔ ذخیره‌شده"
@@ -1937,7 +1953,7 @@ function openSettingsModal() {
       </select>
     </div>
     ${switchRow("gs-shot", "📸 عکس خودکار با همهٔ تغییرها", "همراه هر گزارش تغییر، تصویر صفحه هم می‌آید", st.auto_screenshot, `saveGlobalSetting('auto_screenshot', ${!st.auto_screenshot})`)}
-    ${switchRow("gs-quiet", "🌙 ساعت سکوت شبانه (۰۰:۰۰ تا ۰۷:۰۰)", "تغییرهای عادی بی‌صدا می‌آیند؛ بیدارباش‌ها با صدا", st.quiet_hours, `saveGlobalSetting('quiet_hours', ${!st.quiet_hours})`)}
+    ${switchRow("gs-quiet", "🌙 ساعت سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰)", "تغییرهای عادی بی‌صدا می‌آیند؛ بیدارباش‌ها با صدا", st.quiet_hours, `saveGlobalSetting('quiet_hours', ${!st.quiet_hours})`)}
     ${switchRow("gs-daily", "📊 گزارش خلاصهٔ روزانه", "هر روز آمار سلامت پایش ارسال شود", st.daily_digest, `saveGlobalSetting('daily_digest', ${!st.daily_digest})`)}
     ${switchRow("gs-start", "🚀 پیام شروع‌به‌کار سرویس", "هنگام ری‌استارت سرور اطلاع بده", st.startup_notify, `saveGlobalSetting('startup_notify', ${!st.startup_notify})`)}
     <div class="setting-row stack">
@@ -2258,7 +2274,7 @@ async function saveSiteName() {
     haptic("success");
     toast("✅ نام نمایشی ذخیره شد");
     await loadState(true);
-    await openSite(currentSiteData.site.key);
+    await openSite(currentSiteData.site.key, true);
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
@@ -2278,7 +2294,7 @@ async function saveSiteUrl() {
     haptic("success");
     toast("✅ آدرس سایت به‌روزرسانی شد");
     await loadState(true);
-    await openSite(currentSiteData.site.key);
+    await openSite(currentSiteData.site.key, true);
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
@@ -2317,7 +2333,7 @@ async function applySelectedPreset() {
     haptic("success");
     toast(`✅ الگوی «${p.label}» با موفقیت اعمال شد`);
     await loadState(true);
-    await openSite(currentSiteData.site.key);
+    await openSite(currentSiteData.site.key, true);
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
@@ -2571,7 +2587,14 @@ async function finishChallenge(mode) {
 
 document.getElementById("sites-list").innerHTML = `<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>`;
 loadState();
-setInterval(() => { if (!currentSiteKey) loadState(true); }, 15000);
+pollTimer = setInterval(() => {
+  if (!document.hidden && !currentSiteKey && !authExpired) loadState(true);
+}, 15000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && !authExpired && !currentSiteKey && (Date.now() - lastStateAt > 15000)) {
+    loadState(true);
+  }
+});
 </script>
 </body>
 </html>

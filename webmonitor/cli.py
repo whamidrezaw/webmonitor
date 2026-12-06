@@ -15,10 +15,10 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from . import __version__
-from .config import ConfigError, load_config, parse_config
+from .config import ConfigError, load_config, parse_config, redact_headers
 from .engine import Monitor
 from .health import format_health
-from .logfmt import JsonFormatter, add_json_file
+from .logfmt import JsonFormatter, RedactingFormatter, add_json_file
 from .notifier import NotifyError, TelegramNotifier, build_parts, explain_telegram_error, html_to_text
 from .registry import WatchRegistry
 from .storage import Store
@@ -45,14 +45,14 @@ def setup_logging(data_dir: Path, verbose: bool, to_file: bool) -> None:
     if os.environ.get("WEBMONITOR_LOG_FORMAT", "").strip().lower() == "json":
         console.setFormatter(JsonFormatter())  # one JSON object per line, e.g. for journald or a log shipper
     else:
-        console.setFormatter(logging.Formatter(
+        console.setFormatter(RedactingFormatter(
             "[%(levelname)s] %(message)s" if under_systemd else "%(asctime)s [%(levelname)s] %(message)s", "%H:%M:%S"))
     root.addHandler(console)
     if to_file and not under_systemd:
         data_dir.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(data_dir / "monitor.log", maxBytes=5 * 1024 * 1024, backupCount=3,
                                       encoding="utf-8")
-        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
+        handler.setFormatter(RedactingFormatter("%(asctime)s [%(levelname)s] %(message)s"))
         root.addHandler(handler)
     if to_file:
         add_json_file(root, data_dir, logging.DEBUG if verbose else logging.INFO)  # data/monitor.jsonl (jq & co.)
@@ -334,11 +334,22 @@ def _redacted_config_bytes(path: Path) -> bytes:
                 raw[secret_key] = ""
         if "global_proxy" in raw:
             raw["global_proxy"] = None
+        if isinstance(raw.get("defaults"), dict):
+            defaults = dict(raw["defaults"])
+            if "proxy" in defaults:
+                defaults["proxy"] = None
+            if isinstance(defaults.get("headers"), dict):
+                defaults["headers"] = redact_headers(defaults["headers"])
+            raw["defaults"] = defaults
         if isinstance(raw.get("watches"), list):
             cleaned_watches = []
             for item in raw["watches"]:
-                if isinstance(item, dict) and "proxy" in item:
-                    item = dict(item, proxy=None)
+                if isinstance(item, dict):
+                    item = dict(item)
+                    if "proxy" in item:
+                        item["proxy"] = None
+                    if isinstance(item.get("headers"), dict):
+                        item["headers"] = redact_headers(item["headers"])
                 cleaned_watches.append(item)
             raw["watches"] = cleaned_watches
     return (json.dumps(raw, ensure_ascii=False, indent=2) + "\n").encode("utf-8")

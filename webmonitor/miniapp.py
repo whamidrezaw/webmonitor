@@ -31,7 +31,7 @@ from . import netguard
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .bot import ENGINE_NAMES, _error_kind, normalize_input_url
 from .challenge import _check_csrf
-from .config import REPORT_STYLES, ConfigError, Proxy, Watch
+from .config import REPORT_STYLES, ConfigError, Proxy, Watch, redact_watch_spec
 from .engine import DIGESTABLE, ENGINE_LABELS
 from .extract import ExtractError, detect_block, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
@@ -270,11 +270,19 @@ class MiniApp:
             return False
         cfg_admins = {str(x) for x in (self.m.config.telegram.admin_ids or [])}
         cfg_chats = {str(x) for x in (self.m.config.telegram.chat_ids or []) if not str(x).startswith("-")}
-        db_admins = set(self.m.store.admin_ids())
-        authorized = cfg_admins | cfg_chats | db_admins
-        if uid in authorized:
+        static_admins = cfg_admins | cfg_chats
+        if uid in static_admins:
             return True
-        if uid == "local" and not authorized:
+        db_admins = set(self.m.store.admin_ids())
+        if uid in db_admins:
+            bot = getattr(self.m, "bot", None)
+            cache = getattr(bot, "_admin_cache", None) if bot is not None else None
+            if isinstance(cache, dict):
+                cached = cache.get(uid)
+                if cached and cached[1] > time.time() and cached[0] is False:
+                    return False
+            return True
+        if uid == "local" and not (static_admins | db_admins):
             return True
         return False
 
@@ -1438,18 +1446,10 @@ class MiniApp:
         if err is not None:
             return err
         redact = request.query.get("redact", "1") != "0"
-        sensitive_headers = {"authorization", "cookie", "proxy-authorization", "x-api-key"}
-        specs = []
-        for record in self.m.registry.records():
-            spec = dict(record.spec)
-            if redact:
-                spec.pop("proxy", None)
-                if isinstance(spec.get("headers"), dict):
-                    spec["headers"] = {
-                        k: ("REDACTED" if str(k).lower() in sensitive_headers else v)
-                        for k, v in spec["headers"].items()
-                    }
-            specs.append(spec)
+        specs = [
+            redact_watch_spec(record.spec) if redact else dict(record.spec)
+            for record in self.m.registry.records()
+        ]
         stamp = time.strftime("%Y%m%d-%H%M")
         bundle = {"exported": format_ts(time.time(), self.m.tz), "watches": specs}
         return web.json_response({

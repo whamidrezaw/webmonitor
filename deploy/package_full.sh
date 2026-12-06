@@ -43,8 +43,9 @@ tar -cf "$OUT" \
   --exclude='*.pyc' \
   --exclude='*.log' \
   --exclude='.venv' \
+  --exclude='monitor-config.json' \
   --transform 's,^,monitor/,' \
-  webmonitor monitor_system.py requirements.txt README.md tests deploy monitor-config.json
+  webmonitor monitor_system.py requirements.txt README.md tests deploy monitor-config.example.json
 
 # Add run_windows.bat to the same uncompressed tar
 tar -rf "$OUT" -C "$TMP" --transform 's,^,monitor/,' run_windows.bat

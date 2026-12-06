@@ -730,6 +730,26 @@ def parse_config(raw: Any, path: Path) -> Config:
     )
 
 
+SENSITIVE_HEADERS = frozenset({"authorization", "cookie", "proxy-authorization", "x-api-key"})
+
+
+def redact_headers(headers: dict) -> dict:
+    """Return a copy of ``headers`` with sensitive header values replaced by ``'REDACTED'``."""
+    return {
+        k: ("REDACTED" if str(k).lower() in SENSITIVE_HEADERS else v)
+        for k, v in headers.items()
+    }
+
+
+def redact_watch_spec(spec: dict) -> dict:
+    """Return a copy of a watch spec with proxy credentials and sensitive headers stripped."""
+    cleaned = dict(spec)
+    cleaned.pop("proxy", None)
+    if isinstance(cleaned.get("headers"), dict):
+        cleaned["headers"] = redact_headers(cleaned["headers"])
+    return cleaned
+
+
 def parse_watch(spec: dict, defaults: dict | None = None) -> Watch:
     """Validate one watch definition (same rules as an entry of "watches" in the config file)."""
     return _parse_watch(spec, defaults or {}, 0, [])
