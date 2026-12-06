@@ -630,8 +630,10 @@ def parse_config(raw: Any, path: Path) -> Config:
     admin_ids = [str(a).strip() for a in admin_ids if str(a).strip()]
     tg_proxy = tg_raw.get("proxy") or None
     if tg_proxy is not None:
-        if not isinstance(tg_proxy, str) or "://" not in tg_proxy:
-            raise ConfigError("telegram.proxy: use a URL such as \"http://127.0.0.1:8080\" or \"socks5://127.0.0.1:1080\"")
+        if isinstance(tg_proxy, str) and not tg_proxy.strip():
+            tg_proxy = None
+        else:
+            tg_proxy = Proxy.parse(tg_proxy, "telegram.proxy").url_with_auth()
     telegram = TelegramConfig(
         token=token,
         chat_ids=chat_ids,
@@ -691,9 +693,14 @@ def parse_config(raw: Any, path: Path) -> Config:
                    or _coerce(raw.get("miniapp_url", ""), str, "miniapp_url")).strip().rstrip("/")
     heartbeat_url = (os.environ.get("WEBMONITOR_HEARTBEAT_URL")
                      or _coerce(raw.get("heartbeat_url", ""), str, "heartbeat_url")).strip()
-    for key, value in (("miniapp_url", miniapp_url), ("heartbeat_url", heartbeat_url)):
-        if value and value != "off" and urlsplit(value).scheme not in ("http", "https"):
-            raise ConfigError(f"{key}: must be a full http(s) URL such as https://example.org")
+    if miniapp_url and miniapp_url != "off":
+        parts = urlsplit(miniapp_url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ConfigError("miniapp_url: must be a full http(s) URL such as https://example.org (or \"off\")")
+    if heartbeat_url:
+        parts = urlsplit(heartbeat_url)
+        if parts.scheme not in ("http", "https") or not parts.netloc:
+            raise ConfigError("heartbeat_url: must be a full http(s) URL such as https://hc-ping.com/...")
 
     return Config(
         path=path,

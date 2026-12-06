@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE INDEX IF NOT EXISTS events_pending ON events(status, next_attempt);
 CREATE INDEX IF NOT EXISTS events_watch ON events(watch_id, created);
+CREATE INDEX IF NOT EXISTS events_created ON events(created);
 CREATE TABLE IF NOT EXISTS watches (
     key         INTEGER PRIMARY KEY AUTOINCREMENT,
     watch_id    TEXT NOT NULL UNIQUE,
@@ -106,7 +107,7 @@ _WATCH_COLUMNS = {
 # Columns added after the first release: (table, column, type) — added to older databases on start.
 _MIGRATIONS = (("watch_state", "route", "TEXT"),)
 _WATCH_SETTING_PREFIXES = (
-    "rate_limit_since:", "rate_limit_notified:", "timeout:", "exit_ip:", "challenge_cooldown:", "tip:",
+    "rate_limit_since:", "rate_limit_notified:", "timeout:", "timeout_hits:", "exit_ip:", "challenge_cooldown:", "tip:",
 )
 _SEARCHABLE_KINDS = ("change", "changed", "new_items", "items", "crawl", "new_page", "removed_page", "file")
 
@@ -122,7 +123,7 @@ class Store:
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
         for table, column, kind in _MIGRATIONS:
@@ -243,6 +244,21 @@ class Store:
                 (watch_id, *kinds),
             ).fetchone()
 
+    def last_events_by_watch(self, kinds) -> dict[str, sqlite3.Row]:
+        """Return the newest event per watch_id matching ``kinds`` in a single query."""
+        kinds = list(kinds)
+        if not kinds:
+            return {}
+        marks = ",".join("?" * len(kinds))
+        with self._lock:
+            rows = self.conn.execute(
+                f"SELECT e.* FROM events e "
+                f"INNER JOIN (SELECT watch_id, MAX(id) AS max_id FROM events WHERE kind IN ({marks}) GROUP BY watch_id) m "
+                f"ON e.id = m.max_id",
+                kinds,
+            ).fetchall()
+        return {row["watch_id"]: row for row in rows}
+
     def get_event(self, event_id: int) -> sqlite3.Row | None:
         with self._lock:
             return self.conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
@@ -324,6 +340,17 @@ class Store:
     def page_rows(self, watch_id: str) -> dict[str, sqlite3.Row]:
         with self._lock:
             rows = self.conn.execute("SELECT * FROM pages WHERE watch_id = ?", (watch_id,)).fetchall()
+        return {row["url"]: row for row in rows}
+
+    def page_metadata(self, watch_id: str) -> dict[str, sqlite3.Row]:
+        """Lightweight page rows for crawling without loading snapshot JSON blobs into RAM."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT watch_id, url, kind, digest, (snapshot IS NOT NULL AND snapshot != '') AS has_snapshot, "
+                "title, engine, fingerprint, etag, last_modified, size, first_seen, last_seen, last_changed, fail_count "
+                "FROM pages WHERE watch_id = ?",
+                (watch_id,),
+            ).fetchall()
         return {row["url"]: row for row in rows}
 
     def page_counts(self) -> dict[str, int]:
@@ -571,6 +598,9 @@ class Store:
         source = sqlite3.connect(str(self.path), timeout=30)
         try:
             source.execute("VACUUM INTO ?", (str(target),))
+        except Exception:
+            target.unlink(missing_ok=True)
+            raise
         finally:
             source.close()
         copy = sqlite3.connect(str(target))
@@ -624,7 +654,12 @@ class Store:
 
     def prune(self, history_days: int) -> None:
         now = time.time()
-        with self._lock, self.conn:
-            self.conn.execute("DELETE FROM events WHERE status IN ('sent', 'filtered', 'failed') AND created < ?",
-                              (now - history_days * 86400,))
-            self.conn.execute("DELETE FROM seen_items WHERE last_seen < ?", (now - max(history_days, 60) * 86400,))
+        with self._lock:
+            with self.conn:
+                self.conn.execute("DELETE FROM events WHERE status IN ('sent', 'filtered', 'failed') AND created < ?",
+                                  (now - history_days * 86400,))
+                self.conn.execute("DELETE FROM seen_items WHERE last_seen < ?", (now - max(history_days, 60) * 86400,))
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass

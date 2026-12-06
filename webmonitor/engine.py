@@ -26,10 +26,13 @@ from .extract import (
 )
 from .challenge import ChallengeManager
 from .fetchers import (
-    MAX_FILE_BYTES, BrowserFetcher, FetchError, HttpFetcher, ImpersonateFetcher, clear_watch_cookies, port_open,
+    MAX_FILE_BYTES, BrowserFetcher, FetchError, HttpFetcher, ImpersonateFetcher, _atomic_write_bytes,
+    clear_watch_cookies, port_open,
 )
 from .health import build_health
-from .netguard import REDIRECT_STATUSES, ensure_public_url, is_public_host, redirect_url
+from .netguard import (
+    REDIRECT_STATUSES, STRICT, GuardedResolver, ensure_public_url, is_public_host, redirect_url,
+)
 from .notifier import (
     ConsoleNotifier, NotifyError, TelegramApiError, TelegramNotifier, _truncate_utf16, build_parts,
     explain_telegram_error, html_to_text, utf16_len,
@@ -185,6 +188,15 @@ def _cache_busted(url: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, parts.path, query, parts.fragment))
 
 
+def _has_snapshot(prev) -> bool:
+    if prev is None:
+        return False
+    keys = prev.keys() if hasattr(prev, "keys") else ()
+    if "has_snapshot" in keys:
+        return bool(prev["has_snapshot"])
+    return bool(prev["snapshot"])
+
+
 class Monitor:
     def __init__(self, config, *, dry_run: bool = False, watches: list | None = None):
         """``watches``: a fixed list to monitor instead of the registry (used by CLI dry runs)."""
@@ -210,6 +222,7 @@ class Monitor:
         self._outbox = asyncio.Event()
         self._tasks: dict[str, list[asyncio.Task]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._registry_lock = asyncio.Lock()
         self._triggers: dict[str, asyncio.Event] = {}
         self._crawl_wake: dict[str, asyncio.Event] = {}
         self._crawl_pending: dict[str, set] = {}
@@ -401,8 +414,12 @@ class Monitor:
     async def remove_watch(self, watch_id: str, forget_state: bool = True) -> None:
         await self._stop_watch_tasks(watch_id)
         self._by_id.pop(watch_id, None)
-        for registry in (self._crawl_wake, self._crawl_pending, self._root_links, self._root_final, self._locks):
+        for registry in (self._crawl_wake, self._crawl_pending, self._root_links, self._root_final, self._locks,
+                         self._stats, self._drift, self._suggestions):
             registry.pop(watch_id, None)
+        for task_name in (f"watch:{watch_id}", f"crawl:{watch_id}"):
+            self._task_stats.pop(task_name, None)
+            self._crash_alerts.pop(task_name, None)
         if forget_state:
             self.store.reset_watch(watch_id)
             clear_watch_cookies(self.config.data_dir, watch_id)
@@ -875,10 +892,21 @@ class Monitor:
         finally:
             self.challenge._sessions.pop(session.token, None)
             self.challenge._pending_watchers.pop(session.token, None)
+            solving_lock = getattr(session, "solving_lock", None)
+            acquired = False
+            if solving_lock is not None:
+                try:
+                    await asyncio.wait_for(solving_lock.acquire(), timeout=2.5)
+                    acquired = True
+                except asyncio.TimeoutError:
+                    log.debug("[%s] timed out waiting for solving_lock before closing challenge", w.id)
             try:
                 await cb.close()
             except Exception:
                 log.debug("[%s] challenge close failed", w.id, exc_info=True)
+            finally:
+                if acquired:
+                    solving_lock.release()
 
         if kind == "done" and saved["state"]:
             self.browser.save_storage_state(w, saved["state"])
@@ -1092,7 +1120,7 @@ class Monitor:
                       engine=result.engine, fingerprint=watch_fingerprint(w), etag=result.etag,
                       last_modified=result.last_modified)
         reason = None
-        if prev is None or not prev["snapshot"]:
+        if not _has_snapshot(prev):
             reason = "first check"
         elif prev["fingerprint"] != fields["fingerprint"]:
             reason = "settings changed"
@@ -1105,7 +1133,15 @@ class Monitor:
         if prev["digest"] == fields["digest"]:
             self.store.touch_page(w.id, url, etag=result.etag, last_modified=result.last_modified)
             return "no change"
-        old = Snapshot.from_json(prev["snapshot"])
+        prev_snapshot = prev["snapshot"] if "snapshot" in prev.keys() else None
+        if prev_snapshot is None:
+            full_prev = self.store.get_page(w.id, url)
+            prev_snapshot = full_prev["snapshot"] if full_prev is not None else None
+        if not prev_snapshot:
+            self.store.record_page(w.id, url, **fields)
+            links = f", {len(snap.links)} links" if w.track_links else ""
+            return f"baseline saved (missing snapshot): {len(snap.lines)} lines, {snap.text_length} chars{links}"
+        old = Snapshot.from_json(prev_snapshot)
         hunks = report.diff_lines(old.lines, snap.lines, w.ignore_reorder,
                                    new_headings=snap.headings, new_anchors=snap.anchors)
         added, removed = report.diff_links(old.links, snap.links) if w.track_links else ([], [])
@@ -1320,7 +1356,7 @@ class Monitor:
         fingerprint = crawl_fingerprint(w)
         baseline = not state.get("last_crawl") or state.get("crawl_fingerprint") != fingerprint
         aliases = self._root_aliases(w)
-        known = {url: row for url, row in self.store.page_rows(w.id).items() if url not in aliases}
+        known = {url: row for url, row in self.store.page_metadata(w.id).items() if url not in aliases}
         for url in [u for u in known if not self._crawl_kind(w, u)]:
             self.store.delete_page(w.id, url)  # outside the (possibly changed) crawl scope
             del known[url]
@@ -1426,7 +1462,7 @@ class Monitor:
                     await self._check_file(target, url, prev, baseline, stats)
                     return []
                 conditional = None
-                if prev is not None and prev["snapshot"] and prev["fingerprint"] == watch_fingerprint(w):
+                if _has_snapshot(prev) and prev["fingerprint"] == watch_fingerprint(w):
                     conditional = {"etag": prev["etag"], "last_modified": prev["last_modified"]}
                 result = await self._crawl_fetch(target, url, conditional=conditional)
             except FetchError as exc:
@@ -1443,7 +1479,7 @@ class Monitor:
             except ExtractError as exc:
                 log.debug("[%s] skipped %s: %s", w.id, url, exc)
                 return []
-            if prev is None or not prev["snapshot"]:
+            if not _has_snapshot(prev):
                 event = None
                 if not baseline:
                     payload, summary, hits = report.new_page_event(w, url, snap, time.time(), self.tz)
@@ -1631,11 +1667,8 @@ class Monitor:
         digest = hashlib.sha256(data).hexdigest()
         path = self._shots_dir() / watch_id / digest[:2] / f"{digest}.jpg"
         if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(path.suffix + ".tmp")
             try:
-                tmp.write_bytes(data)
-                tmp.replace(path)
+                _atomic_write_bytes(path, data, private=False)
             except OSError:
                 log.debug("could not save screenshot to %s", path, exc_info=True)
         return digest
@@ -2204,7 +2237,12 @@ class Monitor:
             strict = await is_public_host(urlsplit(url).hostname or "")
             if strict:
                 await ensure_public_url(url)
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+            STRICT.set(strict)
+            connector = aiohttp.TCPConnector(resolver=GuardedResolver())
+            async with aiohttp.ClientSession(
+                connector=connector,
+                timeout=aiohttp.ClientTimeout(total=15),
+            ) as session:
                 current = url
                 for _ in range(4):
                     async with session.get(current, allow_redirects=False) as resp:

@@ -8,6 +8,7 @@ repeated news/announcement lists for "items" watches, and lists RSS/Atom feeds.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import re
 from collections import Counter
@@ -348,8 +349,9 @@ def build_analysis(url: str, results: dict, notes: list) -> Analysis:
         analysis.feeds = feed_links(doc, base)
         analysis.regions = content_candidates(doc)
         analysis.lists = item_candidates(doc)
-        analysis.body_length = page_snapshot(parse_html(analysis.html, res.final_url), base).text_length
-        headlines = extract_headlines(parse_html(analysis.html, res.final_url), base)
+        headlines_doc = copy.deepcopy(doc)
+        analysis.body_length = page_snapshot(doc, base).text_length
+        headlines = extract_headlines(headlines_doc, base)
         analysis.headlines = len(headlines)
         title_chars = sum(len(item.title) for item in headlines)
         analysis.newsy = analysis.headlines >= 15 and (

@@ -321,13 +321,14 @@ class MiniApp:
 
     def _serialize_site(self, record, now: float, counts_24h: dict,
                         page_counts: dict[str, int] | None = None,
-                        watch_states: dict[str, dict] | None = None) -> dict:
+                        watch_states: dict[str, dict] | None = None,
+                        last_events: dict[str, object] | None = None) -> dict:
         w = record.watch
         store = self.m.store
         if w:
             state = watch_states.get(record.id, {}) if watch_states is not None else store.watch_state(record.id)
             subpages_count = page_counts.get(record.id, 0) if page_counts is not None else store.page_counts().get(record.id, 0)
-            last_ev = store.last_event(record.id, DIGESTABLE)
+            last_ev = last_events.get(record.id) if last_events is not None else store.last_event(record.id, DIGESTABLE)
         else:
             state = {}
             subpages_count = 0
@@ -469,7 +470,8 @@ class MiniApp:
         counts_24h = store.event_counts_since(now - 86400)
         page_counts = store.page_counts()
         watch_states = store.all_watch_states()
-        sites = [self._serialize_site(r, now, counts_24h, page_counts, watch_states) for r in records]
+        last_events = store.last_events_by_watch(DIGESTABLE)
+        sites = [self._serialize_site(r, now, counts_24h, page_counts, watch_states, last_events) for r in records]
 
         challenges = []
         if getattr(self.m, "challenge", None):
@@ -888,17 +890,18 @@ class MiniApp:
             except (TypeError, ValueError):
                 pass
         try:
-            updated = self.m.registry.update(key, spec)
+            async with self.m._registry_lock:
+                updated = self.m.registry.update(key, spec)
+                state_updates = {}
+                if "engine" in data:
+                    state_updates["engine"] = None if spec.get("engine") == "auto" else spec.get("engine")
+                if "route" in data and data["route"] in ("direct", "fallback"):
+                    state_updates["route"] = "fallback" if data["route"] == "fallback" else None
+                if state_updates:
+                    self.m.store.update_watch(record.id, **state_updates)
+                await self.m.apply_watch(updated.watch)
         except ConfigError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
-        state_updates = {}
-        if "engine" in data:
-            state_updates["engine"] = None if spec.get("engine") == "auto" else spec.get("engine")
-        if "route" in data and data["route"] in ("direct", "fallback"):
-            state_updates["route"] = "fallback" if data["route"] == "fallback" else None
-        if state_updates:
-            self.m.store.update_watch(record.id, **state_updates)
-        await self.m.apply_watch(updated.watch)
         return web.json_response({"ok": True})
 
     async def handle_apply_suggestion(self, request: web.Request) -> web.Response:
@@ -919,11 +922,12 @@ class MiniApp:
         spec = dict(record.spec)
         spec["selector"] = found["selector"]
         try:
-            updated = self.m.registry.update(key, spec)
+            async with self.m._registry_lock:
+                updated = self.m.registry.update(key, spec)
+                self.m._suggestions.pop(record.id, None)
+                await self.m.apply_watch(updated.watch)
         except ConfigError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
-        self.m._suggestions.pop(record.id, None)
-        await self.m.apply_watch(updated.watch)
         outcome = await self.m.check_watch(updated.watch)
         return web.json_response({"ok": True, "selector": found["selector"], "outcome": outcome})
 
@@ -978,10 +982,12 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        removed = self.m.registry.delete(key)
+        async with self.m._registry_lock:
+            removed = self.m.registry.delete(key)
+            if removed is not None:
+                await self.m.remove_watch(removed.id)
         if removed is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
-        await self.m.remove_watch(removed.id)
         return web.json_response({"ok": True})
 
     async def _run_analysis(self, url: str, proxy=None) -> Analysis:
@@ -1202,19 +1208,20 @@ class MiniApp:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
             spec["proxy"] = raw_px
         try:
-            record = self.m.registry.add(spec, created_by="miniapp")
+            async with self.m._registry_lock:
+                record = self.m.registry.add(spec, created_by="miniapp")
+                state_seed = {}
+                pref_engine = str(data.get("preferred_engine") or "")
+                if record.watch.engine == "auto" and pref_engine in ("impersonate", "browser"):
+                    state_seed["engine"] = pref_engine
+                if data.get("route") == "fallback":
+                    state_seed["route"] = "fallback"
+                if state_seed:
+                    self.m.store.update_watch(record.id, **state_seed)
+                await self.m.apply_watch(record.watch)
+                self.m.trigger(record.id)
         except ConfigError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
-        state_seed = {}
-        pref_engine = str(data.get("preferred_engine") or "")
-        if record.watch.engine == "auto" and pref_engine in ("impersonate", "browser"):
-            state_seed["engine"] = pref_engine
-        if data.get("route") == "fallback":
-            state_seed["route"] = "fallback"
-        if state_seed:
-            self.m.store.update_watch(record.id, **state_seed)
-        await self.m.apply_watch(record.watch)
-        self.m.trigger(record.id)
         return web.json_response({"ok": True, "key": record.key})
 
     async def handle_recent_events(self, request: web.Request) -> web.Response:
@@ -1263,26 +1270,27 @@ class MiniApp:
             return web.json_response({"ok": False, "error": f"حداکثر {fa_digits(BULK_MAX)} سایت در هر بار"}, status=400)
         done, failed = 0, []
         for key in keys:
-            record = self.m.registry.get(key=key)
-            if record is None:
-                failed.append({"key": key, "error": "سایت یافت نشد"})
-                continue
             try:
-                if action == "delete":
-                    removed = self.m.registry.delete(key)
-                    if removed is not None:
-                        await self.m.remove_watch(removed.id)
-                elif action == "check":
-                    if record.watch is None or not record.watch.enabled:
-                        failed.append({"key": key, "error": "سایت فعال نیست"})
+                async with self.m._registry_lock:
+                    record = self.m.registry.get(key=key)
+                    if record is None:
+                        failed.append({"key": key, "error": "سایت یافت نشد"})
                         continue
-                    self.m.trigger(record.id)
-                else:
-                    field, value = {"pause": ("enabled", False), "resume": ("enabled", True),
-                                    "silent_on": ("silent", True), "silent_off": ("silent", False)}[action]
-                    updated = self.m.registry.update(key, dict(record.spec, **{field: value}))
-                    if updated.watch is not None:
-                        await self.m.apply_watch(updated.watch)
+                    if action == "delete":
+                        removed = self.m.registry.delete(key)
+                        if removed is not None:
+                            await self.m.remove_watch(removed.id)
+                    elif action == "check":
+                        if record.watch is None or not record.watch.enabled:
+                            failed.append({"key": key, "error": "سایت فعال نیست"})
+                            continue
+                        self.m.trigger(record.id)
+                    else:
+                        field, value = {"pause": ("enabled", False), "resume": ("enabled", True),
+                                        "silent_on": ("silent", True), "silent_off": ("silent", False)}[action]
+                        updated = self.m.registry.update(key, dict(record.spec, **{field: value}))
+                        if updated.watch is not None:
+                            await self.m.apply_watch(updated.watch)
             except ConfigError as exc:
                 failed.append({"key": key, "error": str(exc)})
                 continue
@@ -1320,12 +1328,13 @@ class MiniApp:
                                      status=400)
         spec["name"] = str(data.get("name") or "").strip() or f"{record.label} (کپی)"
         try:
-            clone = self.m.registry.add(spec, created_by="miniapp")
+            async with self.m._registry_lock:
+                clone = self.m.registry.add(spec, created_by="miniapp")
+                if clone.watch is not None:
+                    await self.m.apply_watch(clone.watch)
+                    self.m.trigger(clone.id)
         except ConfigError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
-        if clone.watch is not None:
-            await self.m.apply_watch(clone.watch)
-            self.m.trigger(clone.id)
         return web.json_response({"ok": True, "key": clone.key, "id": clone.id, "name": clone.label})
 
     async def handle_check_all(self, request: web.Request) -> web.Response:
@@ -1504,15 +1513,16 @@ class MiniApp:
                 duplicates += 1
                 continue
             try:
-                record = self.m.registry.add(clean_spec, created_by="miniapp")
+                async with self.m._registry_lock:
+                    record = self.m.registry.add(clean_spec, created_by="miniapp")
+                    await self.m.apply_watch(record.watch)
+                    self.m.trigger(record.id)
             except ConfigError as exc:
                 invalid += 1
                 errors.append(str(exc))
                 continue
             known_ids.add(record.id)
             known.add(dedup_sig)
-            await self.m.apply_watch(record.watch)
-            self.m.trigger(record.id)
             added += 1
 
         return web.json_response({

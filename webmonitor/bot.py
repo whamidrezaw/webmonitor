@@ -866,11 +866,12 @@ class AdminBot:
     async def _save(self, chat_id: str, key: int, spec: dict):
         """Validate + store a changed definition and restart its monitoring."""
         try:
-            record = self.m.registry.update(key, spec)
+            async with self.m._registry_lock:
+                record = self.m.registry.update(key, spec)
+                await self.m.apply_watch(record.watch)
         except ConfigError as exc:
             await self.tg.send_text(chat_id, f"❌ ذخیره نشد: {esc(str(exc))}")
             return None
-        await self.m.apply_watch(record.watch)
         return record
 
     def _routed(self, w) -> bool:
@@ -1806,11 +1807,13 @@ class AdminBot:
         await self._show(chat_id, text, kb([("✅ بله، حذف شود", f"dy:{key}"), ("❌ خیر", f"c:{key}")]), edit)
 
     async def delete(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
-        record = self.m.registry.delete(key) if key is not None else None
+        async with self.m._registry_lock:
+            record = self.m.registry.delete(key) if key is not None else None
+            if record is not None:
+                await self.m.remove_watch(record.id)
         if record is None:
             await self.show_list(chat_id, edit=edit)
             return
-        await self.m.remove_watch(record.id)
         await self._show(chat_id, f"🗑 «{esc(record.label)}» حذف شد.",
                          kb([("📋 سایت‌ها", "l:0"), ("🏠 داشبورد", "m")]), edit)
 
@@ -1961,11 +1964,12 @@ class AdminBot:
         added, errors = 0, []
         for spec in specs:
             try:
-                record = self.m.registry.add(spec, created_by=uid)
+                async with self.m._registry_lock:
+                    record = self.m.registry.add(spec, created_by=uid)
+                    await self.m.apply_watch(record.watch)
             except ConfigError as exc:
                 errors.append(str(exc))
                 continue
-            await self.m.apply_watch(record.watch)
             added += 1
         note = (f"✅ {fa_digits(added)} سایت اضافه شد."
                 + (f"\n⚠️ {fa_digits(len(errors))} مورد اضافه نشد: {esc(errors[0])}" if errors else ""))
@@ -2133,18 +2137,20 @@ class AdminBot:
         last = [segment for segment in parts.path.split("/") if segment]
         spec = {"name": f"{host} — {last[-1]}" if last else host, "url": url, "type": "page",
                 "interval_seconds": 300, "track_links": True, "_review": True}
+        has_fallback = await self.m.fallback_proxy() is not None
+        fields = {"engine": "impersonate"} if self.m.impersonate.available else {}
+        if has_fallback:
+            fields["route"] = "fallback"
         try:
-            record = self.m.registry.add(spec, created_by=uid)
+            async with self.m._registry_lock:
+                record = self.m.registry.add(spec, created_by=uid)
+                if fields:
+                    self.m.store.update_watch(record.id, **fields)
+                await self.m.apply_watch(record.watch)
         except ConfigError as exc:
             await self._show(chat_id, f"❌ ذخیره نشد: {esc(str(exc))}", None, edit)
             return
         self._session(uid).pending_url = ""
-        fields = {"engine": "impersonate"} if self.m.impersonate.available else {}
-        if await self.m.fallback_proxy() is not None:
-            fields["route"] = "fallback"
-        if fields:
-            self.m.store.update_watch(record.id, **fields)
-        await self.m.apply_watch(record.watch)
         text = (f"✅ <b>«{esc(record.label)}» ثبت شد</b> — در انتظار باز شدن سایت\n{RULE}\n"
                 f"⏱ هر {human_duration(300)} با فاصلهٔ امن امتحان می‌شود (پشت‌سرهم بررسی کردن مسدودی را طولانی‌تر "
                 "می‌کند).\n🔔 به محض باز شدن، پیامی با دکمهٔ «🎯 انتخاب حالت دقیق پایش» برایتان می‌فرستیم.\n"
@@ -2380,22 +2386,23 @@ class AdminBot:
     async def _save_draft(self, chat_id: str, uid: str, draft: Draft, edit: int | None = None) -> None:
         spec = self._build_spec(draft)
         try:
-            if draft.edit_key is not None:
-                record = self.m.registry.update(draft.edit_key, spec)
-            else:
-                record = self.m.registry.add(spec, created_by=uid)
+            async with self.m._registry_lock:
+                if draft.edit_key is not None:
+                    record = self.m.registry.update(draft.edit_key, spec)
+                else:
+                    record = self.m.registry.add(spec, created_by=uid)
+                fields = {}
+                if record.watch.engine == "auto":  # start with whatever worked during the analysis
+                    fields["engine"] = draft.analysis.engine if draft.analysis.engine in ("impersonate", "browser") else None
+                if draft.route:
+                    fields["route"] = "fallback"
+                if fields:
+                    self.m.store.update_watch(record.id, **fields)
+                await self.m.apply_watch(record.watch)
         except ConfigError as exc:
             await self._show(chat_id, f"❌ ذخیره نشد: {esc(str(exc))}", kb([("⬅️ بازگشت", "ab")]), edit)
             return
         self._session(uid).draft = None
-        fields = {}
-        if record.watch.engine == "auto":  # start with whatever worked during the analysis
-            fields["engine"] = draft.analysis.engine if draft.analysis.engine in ("impersonate", "browser") else None
-        if draft.route:
-            fields["route"] = "fallback"
-        if fields:
-            self.m.store.update_watch(record.id, **fields)
-        await self.m.apply_watch(record.watch)
         await self._show(chat_id, f"✅ «{esc(record.label)}» ذخیره شد.\n⏳ اولین بررسی…", None, edit)
         result = await self.m.check_watch(record.watch)
         verb = "به‌روز شد" if draft.edit_key is not None else "اضافه شد و از همین حالا زیر نظر است"

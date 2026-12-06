@@ -15,9 +15,12 @@ import asyncio
 import importlib.util
 import json
 import logging
+import os
 import re
 import sys
+import tempfile
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -162,12 +165,13 @@ def _http_error(status: int, text: str) -> FetchError:
 class HttpFetcher:
     engine = "http"
     available = True
+    _MAX_SOCKS_SESSIONS = 16
 
     def __init__(self, config):
         self.config = config
         self.user_agent = config.user_agent
         self._session: aiohttp.ClientSession | None = None
-        self._socks: dict[str, aiohttp.ClientSession] = {}
+        self._socks: OrderedDict[str, aiohttp.ClientSession] = OrderedDict()
 
     def _new_session(self, connector=None) -> aiohttp.ClientSession:
         if connector is None:
@@ -205,9 +209,18 @@ class HttpFetcher:
                 raise FetchError("unavailable", "SOCKS proxies need the aiohttp-socks package "
                                                 "(pip install aiohttp-socks)")
             key = proxy.url_with_auth()
-            if key not in self._socks:
+            if key in self._socks:
+                self._socks.move_to_end(key)
+            else:
                 from aiohttp_socks import ProxyConnector
                 self._socks[key] = self._new_session(ProxyConnector.from_url(key))
+                while len(self._socks) > self._MAX_SOCKS_SESSIONS:
+                    _, old_session = self._socks.popitem(last=False)
+                    if old_session is not None and not old_session.closed:
+                        try:
+                            asyncio.get_running_loop().create_task(old_session.close())
+                        except RuntimeError:
+                            pass
             return self._socks[key], None
         return self._session, proxy.url_with_auth()
 
@@ -636,11 +649,29 @@ class ChallengeBrowser:
 
 # --------------------------------------------------------------------------- cookie storage helpers
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def _atomic_write_bytes(path: Path, data: bytes, *, private: bool = True) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as fh:
+            tmp_path = Path(fh.name)
+            fh.write(data)
+            fh.flush()
+        if private:
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -1144,15 +1175,17 @@ class BrowserFetcher:
         if self._challenges_active >= max_challenges or self._challenge_sem.locked():
             raise FetchError("browser", f"too many interactive challenges already open ({self._challenges_active})")
         await self._challenge_sem.acquire()
-        self._active += 1
-        self._challenges_active += 1
-        self._uses += 1
+        counted = False
         context = None
         cb: ChallengeBrowser | None = None
         succeeded = False
         unsafe_box: list[str] = []
         try:
             browser = await self._ensure()
+            self._active += 1
+            self._challenges_active += 1
+            self._uses += 1
+            counted = True
             options = self._context_options(watch)
             # Start with a fresh, interactive viewport.
             options.pop("no_viewport", None)
@@ -1184,8 +1217,9 @@ class BrowserFetcher:
                     except Exception:
                         pass
                     finally:
-                        self._active = max(0, self._active - 1)
-                        self._challenges_active = max(0, self._challenges_active - 1)
+                        if counted:
+                            self._active = max(0, self._active - 1)
+                            self._challenges_active = max(0, self._challenges_active - 1)
                         try:
                             self._challenge_sem.release()
                         except ValueError:
