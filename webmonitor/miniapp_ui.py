@@ -788,16 +788,17 @@ function toast(msg) {
 }
 function askConfirm(message) {
   return new Promise(resolve => {
-    const inTelegram = Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
-    const canShowConfirm = inTelegram && typeof tg.showConfirm === "function"
-      && (typeof tg.isVersionAtLeast !== "function" || tg.isVersionAtLeast("6.2"));
+    let settled = false;
+    const finish = ok => { if (!settled) { settled = true; resolve(!!ok); } };
+    const canShowConfirm = Boolean(tg && typeof tg.showConfirm === "function"
+      && (typeof tg.isVersionAtLeast !== "function" || tg.isVersionAtLeast("6.2")));
     if (canShowConfirm) {
       try {
-        tg.showConfirm(message, ok => resolve(!!ok));
+        tg.showConfirm(message, finish);
         return;
       } catch (_) {}
     }
-    resolve(window.confirm(message));
+    finish(window.confirm(message));
   });
 }
 function toggleSwitch(btn) {
