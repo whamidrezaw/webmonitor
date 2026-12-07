@@ -14,7 +14,7 @@ import os
 import re
 import struct
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
@@ -62,9 +62,19 @@ class AiResult:
     elapsed_s: float = 0.0
     truncated: bool = False
     error: str = ""
-    error_code: str = ""  # auth | quota | timeout | network | bad_request | empty
+    error_code: str = ""  # auth | quota | timeout | network | bad_request | not_found | model_not_found | empty
     pages_included: int = 0
     pages_total: int = 0
+    available_models: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AiModelsResult:
+    ok: bool
+    models: list[dict[str, Any]] = field(default_factory=list)
+    error: str = ""
+    error_code: str = ""  # auth | quota | timeout | network | empty
+    elapsed_s: float = 0.0
 
 
 def ai_config_fingerprint(cfg: AiUserConfig, extra: str = "") -> str:
@@ -79,14 +89,21 @@ def ai_config_fingerprint(cfg: AiUserConfig, extra: str = "") -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def validate_model_name(model: str) -> str:
-    """Strictly validate a Gemini model identifier to prevent URL path/query injection."""
+def normalize_model_name(model: str) -> str:
+    """Strip optional `models/` prefix and strictly validate a Gemini model identifier."""
     clean = str(model or "").strip()
+    if clean.lower().startswith("models/"):
+        clean = clean[7:].strip()
     if not clean:
         return DEFAULT_GEMINI_MODEL
     if ".." in clean or not _MODEL_NAME_RE.match(clean):
         raise ValueError("نام مدل Gemini نامعتبر است (فقط حروف، اعداد، نقطه، خط تیره و زیرخط مجاز است).")
     return clean
+
+
+def validate_model_name(model: str) -> str:
+    """Strictly validate a Gemini model identifier to prevent URL path/query injection."""
+    return normalize_model_name(model)
 
 
 def mask_api_key(plain: str) -> str:
@@ -495,8 +512,8 @@ async def call_gemini(
                 )
             if status == 404:
                 return AiResult(
-                    ok=False, model=model, elapsed_s=elapsed, error_code="bad_request",
-                    error=f"مدل «{model}» در Gemini API یافت نشد (خطای ۴۰۴).",
+                    ok=False, model=model, elapsed_s=elapsed, error_code="not_found",
+                    error=f"مدل «{model}» در Gemini API یافت نشد (خطای ۴۰۴). لطفاً لیست مدل‌های قابل دسترس کلید خود را دریافت و یک مدل فعال انتخاب کنید.",
                 )
             if status == 400:
                 safe_detail = _sanitize_error(raw_body, api_key)[:180]
@@ -523,14 +540,153 @@ async def call_gemini(
             await session.close()
 
 
+_SPECIALIZED_MODEL_TOKENS = (
+    "tts", "image", "imagen", "embedding", "aqa", "veo", "lyria",
+    "robotics", "computer-use", "audio", "live", "deep-research",
+)
+_MODEL_VERSION_RE = re.compile(r"gemini-(\d+)(?:\.(\d+))?", re.I)
+
+
+def _model_sort_key(item: dict[str, Any]) -> tuple:
+    mid = str(item.get("id") or "").lower()
+    is_specialized = any(tok in mid for tok in _SPECIALIZED_MODEL_TOKENS)
+    is_gemini = mid.startswith("gemini-")
+    if is_gemini and not is_specialized:
+        tier = 0
+    elif not is_specialized:
+        tier = 1
+    else:
+        tier = 2
+    m_ver = _MODEL_VERSION_RE.search(mid)
+    major = int(m_ver.group(1)) if m_ver else 0
+    minor = int(m_ver.group(2) or 0) if m_ver else 0
+    if "flash-lite" in mid or "lite" in mid:
+        family_rank = 2
+    elif "flash" in mid:
+        family_rank = 0
+    elif "pro" in mid:
+        family_rank = 1
+    else:
+        family_rank = 3
+    is_unstable = 1 if ("exp" in mid or "preview" in mid or "thinking" in mid) else 0
+    return (tier, -major, -minor, family_rank, is_unstable, mid)
+
+
+async def list_available_models(
+    session: aiohttp.ClientSession | None,
+    api_key: str,
+    *,
+    timeout_s: float = 20.0,
+) -> AiModelsResult:
+    """Dynamically list Gemini models supporting `generateContent` for a given API key (max 3 pages)."""
+    key = str(api_key or "").strip()
+    if not key:
+        return AiModelsResult(ok=False, error="کلید Gemini API تنظیم نشده است.", error_code="auth")
+
+    headers = {"x-goog-api-key": key}
+    started = time.monotonic()
+    owns_session = session is None
+    timeout = aiohttp.ClientTimeout(total=float(timeout_s), connect=10.0)
+    seen: set[str] = set()
+    models: list[dict[str, Any]] = []
+    page_token = ""
+
+    try:
+        if owns_session:
+            session = aiohttp.ClientSession(timeout=timeout)
+        for _ in range(3):
+            params = {"pageSize": "100"}
+            if page_token:
+                params["pageToken"] = page_token
+            async with session.get(GEMINI_API_BASE, headers=headers, params=params, timeout=timeout) as resp:
+                status = resp.status
+                raw_body = await resp.text()
+                elapsed = round(time.monotonic() - started, 2)
+                if status in (401, 403):
+                    return AiModelsResult(
+                        ok=False, elapsed_s=elapsed, error_code="auth",
+                        error="کلید Gemini API نامعتبر است یا دسترسی لازم را ندارد (خطای ۴۰۱/۴۰۳).",
+                    )
+                if status == 429:
+                    return AiModelsResult(
+                        ok=False, elapsed_s=elapsed, error_code="quota",
+                        error="سهمیه یا محدودیت نرخ درخواست (Rate Limit) کلید Gemini شما پر شده است (خطای ۴۲۹).",
+                    )
+                if status != 200:
+                    safe_detail = _sanitize_error(raw_body, key)[:180]
+                    return AiModelsResult(
+                        ok=False, elapsed_s=elapsed, error_code="network",
+                        error=f"خطا در دریافت لیست مدل‌ها (کد {status}): {safe_detail}",
+                    )
+                try:
+                    data = await resp.json(content_type=None)
+                except Exception:
+                    return AiModelsResult(
+                        ok=False, elapsed_s=elapsed, error_code="empty",
+                        error="پاسخ نامعتبر هنگام دریافت لیست مدل‌ها از Gemini دریافت شد.",
+                    )
+                if not isinstance(data, dict):
+                    break
+                for item in (data.get("models") or []):
+                    if not isinstance(item, dict):
+                        continue
+                    methods = item.get("supportedGenerationMethods") or []
+                    if not isinstance(methods, list) or "generateContent" not in methods:
+                        continue
+                    raw_name = str(item.get("name") or "").strip()
+                    if not raw_name:
+                        continue
+                    try:
+                        mid = normalize_model_name(raw_name)
+                    except ValueError:
+                        continue
+                    if mid in seen:
+                        continue
+                    seen.add(mid)
+                    models.append({
+                        "id": mid,
+                        "display_name": str(item.get("displayName") or mid).strip(),
+                        "input_token_limit": int(item.get("inputTokenLimit") or 0),
+                        "output_token_limit": int(item.get("outputTokenLimit") or 0),
+                    })
+                page_token = str(data.get("nextPageToken") or "").strip()
+                if not page_token:
+                    break
+        models.sort(key=_model_sort_key)
+        elapsed = round(time.monotonic() - started, 2)
+        if not models:
+            return AiModelsResult(
+                ok=False, models=[], elapsed_s=elapsed, error_code="empty",
+                error="هیچ مدل پشتیبانی‌کننده از generateContent برای این کلید یافت نشد.",
+            )
+        return AiModelsResult(ok=True, models=models, elapsed_s=elapsed)
+    except asyncio.TimeoutError:
+        return AiModelsResult(
+            ok=False, elapsed_s=round(time.monotonic() - started, 2), error_code="timeout",
+            error="دریافت لیست مدل‌ها از Gemini بیش از حد طول کشید (Timeout).",
+        )
+    except aiohttp.ClientError as exc:
+        return AiModelsResult(
+            ok=False, elapsed_s=round(time.monotonic() - started, 2), error_code="network",
+            error=f"خطای ارتباط شبکه با Gemini: {_sanitize_error(str(exc), key)}",
+        )
+    finally:
+        if owns_session and session is not None:
+            await session.close()
+
+
 async def test_api_key(
     session: aiohttp.ClientSession | None,
     api_key: str,
     model: str = DEFAULT_GEMINI_MODEL,
 ) -> AiResult:
-    """Lightweight connectivity & auth test (`maxOutputTokens=16`, `timeout=20s`)."""
+    """Lightweight connectivity & auth test (`maxOutputTokens=16`, `timeout=20s`).
+
+    If the selected model returns 404, automatically discovers available models for the key so
+    the user knows immediately that their key is valid and can pick a supported model.
+    """
     cfg = AiUserConfig(api_key=api_key, model=model)
-    return await call_gemini(
+    res = await call_gemini(
         session,
         cfg,
         system_text="Reply with OK only.",
@@ -538,6 +694,18 @@ async def test_api_key(
         timeout_s=20.0,
         max_output_tokens=16,
     )
+    if not res.ok and res.error_code == "not_found":
+        models_res = await list_available_models(session, api_key, timeout_s=20.0)
+        if models_res.ok and models_res.models:
+            return AiResult(
+                ok=False,
+                model=res.model,
+                elapsed_s=res.elapsed_s,
+                error_code="model_not_found",
+                error=f"کلید API معتبر است اما مدل فعلی («{res.model}») در دسترس نیست؛ یکی از مدل‌های قابل دسترس را انتخاب کنید.",
+                available_models=models_res.models,
+            )
+    return res
 
 
 def _strip_html_tags(raw: str) -> str:

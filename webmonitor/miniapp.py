@@ -32,7 +32,8 @@ from . import netguard
 from .ai_gemini import (
     ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, DEFAULT_GEMINI_MODEL,
     MAX_CUSTOM_PROMPT_CHARS, ai_config_fingerprint, analyze_event, analyze_site_snapshot,
-    chunk_telegram_html, mask_api_key, render_ai_html_document, test_api_key, validate_model_name,
+    chunk_telegram_html, list_available_models, mask_api_key, render_ai_html_document,
+    test_api_key, validate_model_name,
 )
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
@@ -252,6 +253,7 @@ class MiniApp:
         app.router.add_post("/api/app/channels/{id}/delete", self.handle_channel_delete)
         app.router.add_get("/api/app/ai/config", self.handle_ai_config_get)
         app.router.add_post("/api/app/ai/config", self.handle_ai_config_set)
+        app.router.add_post("/api/app/ai/models", self.handle_ai_models)
         app.router.add_post("/api/app/ai/test", self.handle_ai_test)
         app.router.add_post("/api/app/ai/analyze-event/{event_id}", self.handle_ai_analyze_event)
         app.router.add_post("/api/app/ai/analyze-site/{key}", self.handle_ai_analyze_site)
@@ -2689,6 +2691,47 @@ class MiniApp:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         return web.json_response({"ok": True, "ai": self._serialize_ai_config(uid, actor)})
 
+    async def handle_ai_models(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        if actor is not None and not actor.effective_limits().allow_ai:
+            return web.json_response({"ok": False, "error": "دسترسی به هوش مصنوعی برای حساب شما غیرفعال است"}, status=403)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        stored = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+        raw_key = str(data.get("api_key") or "").strip() or stored.api_key
+        current_model = stored.model or DEFAULT_GEMINI_MODEL
+        if not raw_key:
+            return web.json_response(
+                {"ok": False, "models": [], "current_model": current_model, "error": "ابتدا کلید Gemini API را وارد یا ذخیره کنید"},
+                status=400,
+            )
+        http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+        res = await list_available_models(http_sess, raw_key)
+        if not res.ok:
+            status_code = 401 if res.error_code == "auth" else (429 if res.error_code == "quota" else 400)
+            return web.json_response(
+                {
+                    "ok": False,
+                    "models": [],
+                    "current_model": current_model,
+                    "error": res.error,
+                    "error_code": res.error_code,
+                },
+                status=status_code,
+            )
+        return web.json_response({
+            "ok": True,
+            "models": res.models,
+            "current_model": current_model,
+            "elapsed_s": res.elapsed_s,
+        })
+
     async def handle_ai_test(self, request: web.Request) -> web.Response:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
@@ -2714,7 +2757,10 @@ class MiniApp:
         res = await test_api_key(http_sess, raw_key, model=model)
         if not res.ok:
             status_code = 401 if res.error_code == "auth" else (429 if res.error_code == "quota" else 400)
-            return web.json_response({"ok": False, "error": res.error, "error_code": res.error_code}, status=status_code)
+            body = {"ok": False, "error": res.error, "error_code": res.error_code}
+            if res.available_models:
+                body["available_models"] = res.available_models
+            return web.json_response(body, status=status_code)
         return web.json_response({
             "ok": True,
             "model": res.model,

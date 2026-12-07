@@ -847,7 +847,7 @@ class AdminBot:
     def _is_new_site(awaiting: str, text: str) -> bool:
         """A page link sent while another question is open is a new site, not the answer."""
         field_name = awaiting.rsplit(":", 1)[-1]
-        if awaiting in ("url", "search", "channel", "invite") or awaiting.startswith("cookies:") or field_name == "url":
+        if awaiting in ("url", "search", "channel", "invite", "ai_key", "ai_model", "ai_prompt") or awaiting.startswith("cookies:") or field_name == "url":
             return False
         return looks_like_site(text) and bool(normalize_input_url(text))
 
@@ -974,6 +974,8 @@ class AdminBot:
             await self.handle_channel_action(ctx, chat_id, uid, args, edit=mid)
         elif action == "ai" and args and not args[0].isdigit():
             await self.handle_ai_action(ctx, chat_id, uid, args, edit=mid)
+        elif action in ("aims", "aimp"):
+            await self.handle_ai_action(ctx, chat_id, uid, [action] + args, edit=mid)
         elif action in ("aie", "ais", "aidh", "aidm", "aipm", "aip"):
             await self.handle_ai_ondemand_action(ctx, chat_id, uid, action, args, edit=mid)
         elif action == "sa":
@@ -3027,6 +3029,22 @@ class AdminBot:
                 return
             await self.show_ai_settings(chat_id, uid, note="✅ پرامپت سفارشی ذخیره شد.")
             return
+        if awaiting == "ai_model":
+            actor = self._actor(uid)
+            if actor is not None and not actor.effective_limits().allow_ai:
+                await self.tg.send_text(chat_id, "⛔ دسترسی به هوش مصنوعی برای حساب شما غیرفعال است.")
+                return
+            from .miniapp import miniapp_secret
+            raw_m = text.strip()
+            try:
+                self.m.store.save_user_ai_config(uid, miniapp_secret(self.m.store), model=raw_m)
+            except ValueError as exc:
+                session.ask("ai_model")
+                await self.tg.send_text(chat_id, f"❌ {esc(str(exc))}", reply_markup=kb([("❌ انصراف", "ai:m")]))
+                return
+            saved_cfg = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+            await self.show_ai_settings(chat_id, uid, note=f"✅ مدل روی <code>{esc(saved_cfg.model)}</code> تنظیم شد.")
+            return
         if awaiting == "sa_sc":
             if not self._is_superadmin(uid):
                 return
@@ -3561,10 +3579,55 @@ class AdminBot:
 
     # ================================================================= Per-User Gemini AI Settings
 
+    async def _show_ai_models_page(self, chat_id: str, uid: str, *, page: int = 0, edit: int | None = None) -> None:
+        from .miniapp import miniapp_secret
+        cache = getattr(self, "_ai_models_cache", None)
+        models = list(cache.get(uid) or []) if isinstance(cache, dict) else []
+        if not models:
+            await self._show(
+                chat_id,
+                "🧠 <b>انتخاب مدل Gemini</b>\n" + RULE + "\n"
+                "لیست مدل‌ها هنوز دریافت نشده یا منقضی شده است. برای دریافت لیست زنده دکمهٔ زیر را بزنید:",
+                kb([("🔄 دریافت مدل‌های قابل دسترس", "ai:md")], [("⌨️ وارد کردن نام مدل دلخواه", "ai:mc")], [("⬅️ بازگشت", "ai:m")]),
+                edit,
+            )
+            return
+        cfg = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+        per_page = 8
+        total_pages = max(1, (len(models) + per_page - 1) // per_page)
+        page = max(0, min(page, total_pages - 1))
+        start = page * per_page
+        slice_models = models[start:start + per_page]
+        rows: list[list[tuple[str, str]]] = []
+        for offset, item in enumerate(slice_models):
+            idx = start + offset
+            mid = str(item.get("id") or "")
+            mark = "✅ " if cfg.model == mid else ""
+            rows.append([(f"{mark}{mid}", f"aims:{idx}")])
+        if total_pages > 1:
+            nav: list[tuple[str, str]] = []
+            if page > 0:
+                nav.append(("◀️ قبلی", f"aimp:{page - 1}"))
+            nav.append((f"صفحه {fa_digits(page + 1)}/{fa_digits(total_pages)}", f"aimp:{page}"))
+            if page + 1 < total_pages:
+                nav.append(("بعدی ▶️", f"aimp:{page + 1}"))
+            rows.append(nav)
+        rows.append([("🔄 بروزرسانی لیست", "ai:md"), ("⌨️ نام مدل دلخواه", "ai:mc")])
+        rows.append([("⬅️ بازگشت", "ai:m")])
+        await self._show(
+            chat_id,
+            f"🧠 <b>مدل‌های قابل دسترس کلید شما ({fa_digits(len(models))} مدل)</b>\n" + RULE + "\n"
+            f"مدل فعلی: <code>{esc(cfg.model)}</code>\n"
+            "یکی از مدل‌های زیر را انتخاب کنید:",
+            kb(*rows),
+            edit,
+        )
+
     async def handle_ai_action(self, ctx: _Callback, chat_id: str, uid: str, args: list[str],
                                edit: int | None = None) -> None:
         from .ai_gemini import (
-            ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, test_api_key,
+            ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES,
+            list_available_models, test_api_key,
         )
         from .miniapp import miniapp_secret
         sub = args[0] if args else "m"
@@ -3574,6 +3637,8 @@ class AdminBot:
             await ctx.ack("⛔ دسترسی به هوش مصنوعی برای حساب شما غیرفعال است", alert=True)
             return
         secret = miniapp_secret(self.m.store)
+        if not hasattr(self, "_ai_models_cache"):
+            self._ai_models_cache: dict[str, list[dict]] = {}
         if sub == "m":
             await self.show_ai_settings(chat_id, uid, edit=edit)
         elif sub == "k":
@@ -3589,16 +3654,62 @@ class AdminBot:
             )
         elif sub == "kd":
             self.m.store.save_user_ai_config(uid, secret, clear_api_key=True)
+            self._ai_models_cache.pop(uid, None)
             await ctx.ack("🗑 کلید حذف شد")
             await self.show_ai_settings(chat_id, uid, edit=edit, note="🗑 کلید Gemini API از حساب شما حذف شد.")
-        elif sub == "md":
+        elif sub in ("md", "mod"):
             cfg = self.m.store.get_user_ai_config(uid, secret)
-            rows = [
-                [(f"{'✅ ' if cfg.model == m else ''}{m}", f"ai:ms:{i}")]
-                for i, m in enumerate(ALLOWED_MODEL_PRESETS)
-            ]
-            rows.append([("⬅️ بازگشت", "ai:m")])
-            await self._show(chat_id, "🧠 <b>انتخاب مدل Gemini</b>\n" + RULE + f"\nمدل فعلی: <code>{esc(cfg.model)}</code>", kb(*rows), edit)
+            if not cfg.api_key:
+                await ctx.ack("⚠️ ابتدا کلید API را ثبت کنید")
+                await self._show(
+                    chat_id,
+                    "🧠 <b>انتخاب مدل Gemini</b>\n" + RULE + "\n"
+                    f"مدل فعلی: <code>{esc(cfg.model)}</code>\n"
+                    "⚠️ هنوز کلید Gemini API ثبت نکرده‌اید؛ برای دریافت لیست زندهٔ مدل‌های قابل دسترس، ابتدا کلید خود را ثبت کنید یا نام مدل را دستی وارد نمایید.",
+                    kb([("🔑 تنظیم کلید API", "ai:k")], [("⌨️ وارد کردن نام مدل دلخواه", "ai:mc")], [("⬅️ بازگشت", "ai:m")]),
+                    edit,
+                )
+                return
+            await ctx.ack("🔄 در حال دریافت لیست مدل‌های قابل دسترس…")
+            http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+            res = await list_available_models(http_sess, cfg.api_key)
+            if res.ok and res.models:
+                self._ai_models_cache[uid] = res.models
+                await self._show_ai_models_page(chat_id, uid, page=0, edit=edit)
+            else:
+                await self._show(
+                    chat_id,
+                    "🧠 <b>انتخاب مدل Gemini</b>\n" + RULE + "\n"
+                    f"❌ خطا در دریافت لیست مدل‌ها: {esc(res.error or 'خطای نامشخص')}\n"
+                    "می‌توانید دوباره تلاش کنید یا نام مدل را به‌صورت دستی وارد کنید.",
+                    kb([("🔄 تلاش مجدد", "ai:md"), ("⌨️ نام مدل دلخواه", "ai:mc")], [("⬅️ بازگشت", "ai:m")]),
+                    edit,
+                )
+        elif sub == "aimp" and len(args) > 1 and args[1].isdigit():
+            await ctx.ack()
+            await self._show_ai_models_page(chat_id, uid, page=int(args[1]), edit=edit)
+        elif sub == "aims" and len(args) > 1 and args[1].isdigit():
+            idx = int(args[1])
+            models = self._ai_models_cache.get(uid) or []
+            if 0 <= idx < len(models):
+                chosen_id = str(models[idx].get("id") or "")
+                if chosen_id:
+                    self.m.store.save_user_ai_config(uid, secret, model=chosen_id)
+                    await ctx.ack("✅ مدل ذخیره شد")
+                    await self.show_ai_settings(chat_id, uid, edit=edit, note=f"✅ مدل روی <code>{esc(chosen_id)}</code> تنظیم شد.")
+                    return
+            await ctx.ack("⚠️ لیست مدل‌ها منقضی شده؛ دوباره دریافت کنید", alert=True)
+            await self._show_ai_models_page(chat_id, uid, page=0, edit=edit)
+        elif sub == "mc":
+            self._session(uid).ask("ai_model")
+            await ctx.ack()
+            await self._show(
+                chat_id,
+                "⌨️ <b>وارد کردن نام مدل دلخواه Gemini</b>\n" + RULE + "\n"
+                "نام دقیق مدل (مثلاً <code>gemini-2.5-flash</code> یا <code>models/gemini-2.5-pro</code>) را ارسال کنید:",
+                kb([("❌ انصراف", "ai:m")]),
+                edit,
+            )
         elif sub == "ms" and len(args) > 1 and args[1].isdigit():
             idx = int(args[1])
             if 0 <= idx < len(ALLOWED_MODEL_PRESETS):
@@ -3644,11 +3755,13 @@ class AdminBot:
             await ctx.ack("🧪 در حال تست اتصال به Gemini…")
             http_sess = getattr(getattr(self.m, "http", None), "_session", None)
             res = await test_api_key(http_sess, cfg.api_key, model=cfg.model)
-            note = (
-                f"✅ اتصال به Gemini (<code>{esc(res.model)}</code>) موفق بود ({fa_digits(res.elapsed_s)} ثانیه)."
-                if res.ok
-                else f"❌ تست اتصال ناموفق: {esc(res.error)}"
-            )
+            if res.ok:
+                note = f"✅ اتصال به Gemini (<code>{esc(res.model)}</code>) موفق بود ({fa_digits(res.elapsed_s)} ثانیه)."
+            elif res.available_models:
+                self._ai_models_cache[uid] = res.available_models
+                note = f"⚠️ {esc(res.error)}\nبرای انتخاب از {fa_digits(len(res.available_models))} مدل فعال، دکمهٔ «🔄 دریافت مدل‌های قابل دسترس» را بزنید."
+            else:
+                note = f"❌ تست اتصال ناموفق: {esc(res.error)}"
             await self.show_ai_settings(chat_id, uid, edit=edit, note=note)
         else:
             await self.show_ai_settings(chat_id, uid, edit=edit)
@@ -3680,7 +3793,7 @@ class AdminBot:
         ]
         rows: list[list[tuple[str, str]]] = [
             [("🔑 تنظیم/تغییر کلید API", "ai:k"), ("🧪 تست اتصال API", "ai:t")],
-            [(f"🧠 مدل: {cfg.model}", "ai:md")],
+            [(f"🧠 مدل: {cfg.model}", "ai:md"), ("🔄 دریافت مدل‌های قابل دسترس", "ai:md")],
             [(f"🌐 زبان: {lang_lbl}", "ai:lg"), (f"🎨 سبک: {style_lbl}", "ai:st")],
             [("✍️ پرامپت سفارشی", "ai:pr"), (f"📢 خودکار: {onoff(cfg.auto_curate_enabled)}", "ai:ac")],
         ]

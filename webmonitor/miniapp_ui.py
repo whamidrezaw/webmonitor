@@ -2278,14 +2278,18 @@ function renderAiConfigSection(ai) {
       <input class="input" id="ai-key-input" type="password" dir="ltr" autocomplete="off" spellcheck="false" placeholder="${ai.has_api_key ? "کلید جدید برای جایگزینی (خالی = حفظ کلید فعلی)" : "کلید Gemini API (AIza...)"}" style="flex:1">
       ${ai.has_api_key ? `<button class="btn sm danger" type="button" data-ai-action="clear_key">🗑 حذف کلید</button>` : ""}
     </div>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
-      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+    <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
+      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px;flex:1;min-width:190px">
         <span>مدل Gemini</span>
-        <select class="input" id="ai-model-select">
+        <select class="input" id="ai-model-select" dir="ltr">
           ${presets.map(m => `<option value="${escHtml(m)}" ${!isCustomModel && curModel === m ? "selected" : ""}>${escHtml(m)}</option>`).join("")}
-          <option value="__custom__" ${isCustomModel ? "selected" : ""}>مدل دلخواه…</option>
+          <option value="__custom__" ${isCustomModel ? "selected" : ""}>مدل دلخواه (ورود دستی)…</option>
         </select>
       </label>
+      <button class="btn sm" type="button" data-ai-action="models" id="ai-models-btn">🔄 دریافت لیست مدل‌های قابل دسترس</button>
+    </div>
+    <input class="input" id="ai-model-custom" dir="ltr" autocapitalize="off" spellcheck="false" value="${isCustomModel ? escHtml(curModel) : ""}" placeholder="نام مدل دلخواه (مثلاً gemini-2.5-flash)" ${isCustomModel ? "" : "hidden"}>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
       <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
         <span>زبان خروجی</span>
         <select class="input" id="ai-lang-select">
@@ -2304,7 +2308,6 @@ function renderAiConfigSection(ai) {
         </select>
       </label>
     </div>
-    <input class="input" id="ai-model-custom" dir="ltr" autocapitalize="off" spellcheck="false" value="${isCustomModel ? escHtml(curModel) : ""}" placeholder="نام مدل دلخواه (مثلاً gemini-2.5-flash-lite)" ${isCustomModel ? "" : "hidden"}>
     <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
       <span>پرامپت سفارشی (اختیاری — حداکثر ۱۵۰۰ کاراکتر)</span>
       <textarea class="input" id="ai-prompt-input" rows="2" maxlength="1500" placeholder="مثلاً: تاریخ‌ها و لینک‌های ثبت‌نام را در بالای گزارش بیاور…">${escHtml(ai.custom_prompt || "")}</textarea>
@@ -2318,6 +2321,28 @@ function renderAiConfigSection(ai) {
       <button class="btn sm" type="button" data-ai-action="test">🧪 تست اتصال API</button>
     </div>
     <div id="ai-test-status" style="font-size:12px;color:var(--muted)" aria-live="polite"></div>`;
+}
+
+function populateAiModelSelect(models, currentModel) {
+  const sel = document.getElementById("ai-model-select");
+  const customInp = document.getElementById("ai-model-custom");
+  if (!sel || !Array.isArray(models) || !models.length) return;
+  const cur = String(currentModel || "").trim();
+  const ids = models.map(m => String((m && m.id) || "").trim()).filter(Boolean);
+  const hasCur = Boolean(cur && ids.includes(cur));
+  const opts = models.map(m => {
+    const id = String((m && m.id) || "").trim();
+    if (!id) return "";
+    const dn = String((m && m.display_name) || "").trim();
+    const label = (dn && dn.toLowerCase() !== id.toLowerCase()) ? `${dn} (${id})` : id;
+    return `<option value="${escHtml(id)}" ${hasCur && cur === id ? "selected" : ""}>${escHtml(label)}</option>`;
+  }).filter(Boolean);
+  if (cur && !hasCur) {
+    opts.push(`<option value="${escHtml(cur)}" selected>${escHtml(cur)} (فعلی)</option>`);
+  }
+  opts.push(`<option value="__custom__">مدل دلخواه (ورود دستی)…</option>`);
+  sel.innerHTML = opts.join("");
+  if (customInp) customInp.hidden = sel.value !== "__custom__";
 }
 
 document.getElementById("global-settings-body").addEventListener("change", ev => {
@@ -2371,6 +2396,20 @@ document.getElementById("global-settings-body").addEventListener("click", async 
       toast("✅ تنظیمات هوش مصنوعی ذخیره شد");
       renderAiConfigSection(res.ai || {});
       await loadState(true);
+    } else if (action === "models") {
+      const keyInp = document.getElementById("ai-key-input");
+      const stEl = document.getElementById("ai-test-status");
+      if (stEl) stEl.textContent = "⏳ در حال دریافت لیست مدل‌های قابل دسترس از Gemini API…";
+      const payload = {};
+      const typedKey = keyInp ? keyInp.value.trim() : "";
+      if (typedKey) payload.api_key = typedKey;
+      const res = await api("/api/app/ai/models", {method: "POST", body: JSON.stringify(payload)});
+      const list = Array.isArray(res.models) ? res.models : [];
+      populateAiModelSelect(list, resolvedModel || res.current_model || "");
+      haptic("success");
+      const msg = `✅ ${fa(list.length)} مدل قابل دسترس برای این کلید دریافت شد. مدل مورد نظر را انتخاب و ذخیره کنید.`;
+      toast(msg);
+      if (stEl) stEl.textContent = msg;
     } else if (action === "test") {
       const keyInp = document.getElementById("ai-key-input");
       const stEl = document.getElementById("ai-test-status");
@@ -2385,9 +2424,13 @@ document.getElementById("global-settings-body").addEventListener("click", async 
     }
   } catch (e) {
     haptic("error");
+    const avail = e && e.payload && Array.isArray(e.payload.available_models) ? e.payload.available_models : [];
+    if (action === "test" && avail.length) {
+      populateAiModelSelect(avail, resolvedModel);
+    }
     toast("❌ " + e.message);
     const stEl = document.getElementById("ai-test-status");
-    if (action === "test" && stEl) stEl.textContent = "❌ " + e.message;
+    if ((action === "test" || action === "models") && stEl) stEl.textContent = "❌ " + e.message;
   } finally {
     if (btn.isConnected) { btn.disabled = false; btn.textContent = orig; }
   }
