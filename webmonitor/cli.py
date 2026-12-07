@@ -66,7 +66,7 @@ def _all_watches(config) -> list:
     try:
         registry = WatchRegistry(store, config)
         registry.sync_from_config()
-        return registry.watches()
+        return registry.watches(all_owners=True)
     finally:
         store.close()
 

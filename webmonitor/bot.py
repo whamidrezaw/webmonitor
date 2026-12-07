@@ -912,13 +912,13 @@ class AdminBot:
         return "✅" if state.get("last_ok") else "⏳"
 
     def _record(self, key: int | None):
-        return self.m.registry.get(key=key) if key is not None else None
+        return self.m.registry.get(key=key, all_owners=True) if key is not None else None
 
     async def _save(self, chat_id: str, key: int, spec: dict):
         """Validate + store a changed definition and restart its monitoring."""
         try:
             async with self.m._registry_lock:
-                record = self.m.registry.update(key, spec)
+                record = self.m.registry.update(key, spec, all_owners=True)
                 await self.m.apply_watch(record.watch)
         except ConfigError as exc:
             await self.tg.send_text(chat_id, f"❌ ذخیره نشد: {esc(str(exc))}")
@@ -976,7 +976,7 @@ class AdminBot:
         return []
 
     async def show_menu(self, chat_id: str, edit: int | None = None, note: str = "") -> None:
-        records = self.m.registry.records()
+        records = self.m.registry.records(all_owners=True)
         store, now = self.m.store, time.time()
         health = Counter()
         for r in records:
@@ -1035,7 +1035,7 @@ class AdminBot:
         return f"{kind} · هر {human_duration(w.interval_seconds)} · 🔔 {latest}"
 
     async def show_list(self, chat_id: str, page: int = 0, edit: int | None = None, note: str = "") -> None:
-        records = self.m.registry.records()
+        records = self.m.registry.records(all_owners=True)
         pages = max(1, math.ceil(len(records) / PAGE_SIZE))
         page = min(max(page, 0), pages - 1)
         lines = [note, ""] if note else []
@@ -1063,7 +1063,7 @@ class AdminBot:
         await self._show(chat_id, "\n".join(lines), kb(*rows), edit)
 
     def _public_list(self) -> str:
-        records = self.m.registry.records()
+        records = self.m.registry.records(all_owners=True)
         lines = [f"📋 <b>سایت‌های تحت نظر</b> ({fa_digits(len(records))})", RULE]
         for index, record in enumerate(records[:40], 1):
             w = record.watch
@@ -1771,7 +1771,7 @@ class AdminBot:
             await self.show_menu(chat_id, note="⚠️ عبارت جستجو خالی بود.")
             return
         matches = await asyncio.to_thread(self.m.store.search_events, q, 12)
-        labels = {r.id: r.label for r in self.m.registry.records()}
+        labels = {r.id: r.label for r in self.m.registry.records(all_owners=True)}
         lines = [f"🔍 <b>نتایج جستجو برای «{esc(truncate(q, 50))}»</b>", RULE]
         buttons = []
         if not matches:
@@ -1906,7 +1906,7 @@ class AdminBot:
 
     async def delete(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
         async with self.m._registry_lock:
-            record = self.m.registry.delete(key) if key is not None else None
+            record = self.m.registry.delete(key, all_owners=True) if key is not None else None
             if record is not None:
                 await self.m.remove_watch(record.id)
         if record is None:
@@ -1968,7 +1968,7 @@ class AdminBot:
 
     async def confirm_cleanup_cache(self, chat_id: str, edit: int | None = None) -> None:
         """Mode 1 confirmation: Clean Fresh Start preserving all watches and channel links."""
-        watch_count = len(self.m.registry.records())
+        watch_count = len(self.m.registry.records(all_owners=True))
         page_count = sum(self.m.store.page_counts().values())
         text = (
             "🧹 <b>پاکسازی کش و تاریخچه همهٔ سایت‌ها (شروع تازه)</b>\n" + RULE + "\n"
@@ -1999,7 +1999,7 @@ class AdminBot:
 
     async def confirm_factory_reset(self, chat_id: str, *, step: int = 1, edit: int | None = None) -> None:
         """Mode 2 two-step confirmation: Factory Reset preserving admins, miniapp_secret, and config file."""
-        watch_count = len(self.m.registry.records())
+        watch_count = len(self.m.registry.records(all_owners=True))
         page_count = sum(self.m.store.page_counts().values())
         if step == 1:
             text = (
@@ -2059,7 +2059,7 @@ class AdminBot:
         await self.show_settings(chat_id, edit=edit)
 
     async def export(self, chat_id: str) -> None:
-        specs = [redact_watch_spec(record.spec) for record in self.m.registry.records()]
+        specs = [redact_watch_spec(record.spec) for record in self.m.registry.records(all_owners=True)]
         data = json.dumps({"exported": format_ts(time.time(), self.m.tz), "watches": specs}, ensure_ascii=False,
                           indent=2)
         await self.tg.send_document(
@@ -2091,7 +2091,7 @@ class AdminBot:
         if len(specs) > 200:
             await self.tg.send_text(chat_id, "❌ حداکثر ۲۰۰ سایت در هر بار درون‌ریزی مجاز است.")
             return
-        records = self.m.registry.records()
+        records = self.m.registry.records(all_owners=True)
         known_ids = {r.id for r in records}
         known = {(r.spec.get("url"), r.spec.get("selector"), r.spec.get("item_selector")) for r in records}
         new, duplicates, invalid = [], 0, 0
@@ -2166,7 +2166,7 @@ class AdminBot:
     def _duplicates(self, url: str, exclude_key: int | None = None) -> list:
         target = normalize_url(url) or url
         result = []
-        for record in self.m.registry.records():
+        for record in self.m.registry.records(all_owners=True):
             if record.key == exclude_key:
                 continue
             urls = {normalize_url(u) or u for u in (record.spec.get("url"), record.spec.get("link")) if u}
@@ -2559,7 +2559,7 @@ class AdminBot:
         try:
             async with self.m._registry_lock:
                 if draft.edit_key is not None:
-                    record = self.m.registry.update(draft.edit_key, spec)
+                    record = self.m.registry.update(draft.edit_key, spec, all_owners=True)
                 else:
                     record = self.m.registry.add(spec, created_by=uid)
                 fields = {}

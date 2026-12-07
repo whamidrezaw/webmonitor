@@ -98,14 +98,68 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS users (
+    user_id       TEXT PRIMARY KEY,
+    username      TEXT NOT NULL DEFAULT '',
+    name          TEXT NOT NULL DEFAULT '',
+    role          TEXT NOT NULL DEFAULT 'user',
+    plan          TEXT NOT NULL DEFAULT 'free',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    max_watches   INTEGER,
+    max_subpages  INTEGER,
+    min_interval  INTEGER,
+    allow_browser INTEGER,
+    allow_proxy   INTEGER,
+    created       REAL NOT NULL,
+    last_seen     REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS user_channels (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id    TEXT NOT NULL,
+    chat_id     TEXT NOT NULL UNIQUE,
+    title       TEXT NOT NULL DEFAULT '',
+    chat_type   TEXT NOT NULL DEFAULT 'channel',
+    verified_at REAL NOT NULL,
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    last_error  TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS user_settings (
+    owner_id TEXT NOT NULL,
+    key      TEXT NOT NULL,
+    value    TEXT NOT NULL,
+    PRIMARY KEY (owner_id, key)
+);
+CREATE TABLE IF NOT EXISTS invite_codes (
+    code       TEXT PRIMARY KEY,
+    plan       TEXT NOT NULL DEFAULT 'free',
+    max_uses   INTEGER NOT NULL DEFAULT 1,
+    used_count INTEGER NOT NULL DEFAULT 0,
+    created_by TEXT NOT NULL DEFAULT '',
+    expires_at REAL,
+    created    REAL NOT NULL
+);
 """
 
 _WATCH_COLUMNS = {
     "engine", "fingerprint", "crawl_fingerprint", "consecutive_errors", "first_error_at", "last_error",
     "alerted", "last_ok", "last_check", "last_crawl", "last_notified", "route",
 }
+_USER_UPDATABLE_COLUMNS = {
+    "username", "name", "role", "plan", "status",
+    "max_watches", "max_subpages", "min_interval", "allow_browser", "allow_proxy", "last_seen",
+}
 # Columns added after the first release: (table, column, type) — added to older databases on start.
-_MIGRATIONS = (("watch_state", "route", "TEXT"),)
+_MIGRATIONS = (
+    ("watch_state", "route", "TEXT"),
+    ("watches", "owner_id", "TEXT NOT NULL DEFAULT ''"),
+    ("watches", "target_chat_id", "TEXT NOT NULL DEFAULT ''"),
+    ("events", "owner_id", "TEXT NOT NULL DEFAULT ''"),
+)
+_POST_MIGRATION_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS watches_owner ON watches(owner_id, deleted)",
+    "CREATE INDEX IF NOT EXISTS events_owner_created ON events(owner_id, created)",
+    "CREATE INDEX IF NOT EXISTS user_channels_owner ON user_channels(owner_id)",
+)
 _WATCH_SETTING_PREFIXES = (
     "rate_limit_since:", "rate_limit_notified:", "timeout:", "timeout_hits:", "exit_ip:", "challenge_cooldown:", "tip:",
 )
@@ -131,6 +185,9 @@ class Store:
             if column not in columns:
                 with self.conn:
                     self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        with self.conn:
+            for idx_sql in _POST_MIGRATION_INDEXES:
+                self.conn.execute(idx_sql)
 
     def close(self) -> None:
         with self._lock:
@@ -138,21 +195,25 @@ class Store:
 
     # ------------------------------------------------------------------ events
 
-    def _insert_event(self, watch_id: str, url: str | None, event: Event) -> int:
+    def _insert_event(self, watch_id: str, url: str | None, event: Event, *, owner_id: str | None = None) -> int:
         kind, summary, payload, status = event
         now = time.time()
+        resolved_owner = owner_id
+        if resolved_owner is None:
+            row = self.conn.execute("SELECT owner_id FROM watches WHERE watch_id = ?", (watch_id,)).fetchone()
+            resolved_owner = str(row[0] or "") if row else ""
         cur = self.conn.execute(
-            "INSERT INTO events (watch_id, url, kind, created, summary, payload, status, sent_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO events (watch_id, url, kind, created, summary, payload, status, sent_at, owner_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (watch_id, url, kind, now, summary, json.dumps(payload, ensure_ascii=False), status,
-             None if status == "pending" else now),
+             None if status == "pending" else now, str(resolved_owner or "")),
         )
         return cur.lastrowid
 
     def add_event(self, watch_id: str, url: str | None, kind: str, summary: str, payload: dict,
-                  status: str = "pending") -> int:
+                  status: str = "pending", *, owner_id: str | None = None) -> int:
         with self._lock, self.conn:
-            return self._insert_event(watch_id, url, (kind, summary, payload, status))
+            return self._insert_event(watch_id, url, (kind, summary, payload, status), owner_id=owner_id)
 
     def pending_events(self, now: float | None = None) -> list[sqlite3.Row]:
         with self._lock:
@@ -211,27 +272,27 @@ class Store:
                 (attempts, next_attempt, error[:500], event_id),
             )
 
-    def recent_events(self, watch_id: str | None = None, limit: int = 20, kinds=None) -> list[sqlite3.Row]:
+    def recent_events(self, watch_id: str | None = None, limit: int = 20, kinds=None,
+                      *, owner_id: str | None = None) -> list[sqlite3.Row]:
         lim = max(1, min(5000, int(limit)))
         kind_list = list(kinds) if kinds else []
+        clauses: list[str] = []
+        params: list = []
+        if watch_id:
+            clauses.append("watch_id = ?")
+            params.append(watch_id)
+        if owner_id is not None:
+            clauses.append("owner_id = ?")
+            params.append(str(owner_id))
+        if kind_list:
+            marks = ",".join("?" * len(kind_list))
+            clauses.append(f"kind IN ({marks})")
+            params.extend(kind_list)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
-            if watch_id and kind_list:
-                marks = ",".join("?" * len(kind_list))
-                return self.conn.execute(
-                    f"SELECT * FROM events WHERE watch_id = ? AND kind IN ({marks}) ORDER BY id DESC LIMIT ?",
-                    (watch_id, *kind_list, lim),
-                ).fetchall()
-            if watch_id:
-                return self.conn.execute(
-                    "SELECT * FROM events WHERE watch_id = ? ORDER BY id DESC LIMIT ?", (watch_id, lim)
-                ).fetchall()
-            if kind_list:
-                marks = ",".join("?" * len(kind_list))
-                return self.conn.execute(
-                    f"SELECT * FROM events WHERE kind IN ({marks}) ORDER BY id DESC LIMIT ?",
-                    (*kind_list, lim),
-                ).fetchall()
-            return self.conn.execute("SELECT * FROM events ORDER BY id DESC LIMIT ?", (lim,)).fetchall()
+            return self.conn.execute(
+                f"SELECT * FROM events{where} ORDER BY id DESC LIMIT ?", (*params, lim)
+            ).fetchall()
 
     def last_event(self, watch_id: str, kinds) -> sqlite3.Row | None:
         kinds = list(kinds)
@@ -259,8 +320,12 @@ class Store:
             ).fetchall()
         return {row["watch_id"]: row for row in rows}
 
-    def get_event(self, event_id: int) -> sqlite3.Row | None:
+    def get_event(self, event_id: int, *, owner_id: str | None = None) -> sqlite3.Row | None:
         with self._lock:
+            if owner_id is not None:
+                return self.conn.execute(
+                    "SELECT * FROM events WHERE id = ? AND owner_id = ?", (event_id, str(owner_id))
+                ).fetchone()
             return self.conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
 
     def count_events(self, watch_id: str, kinds, since: float) -> int:
@@ -283,23 +348,24 @@ class Store:
             counts.setdefault(row["watch_id"], Counter())[row["kind"]] = row["n"]
         return counts
 
-    def daily_activity(self, days: int = 7, watch_id: str | None = None, now: float | None = None) -> list[dict]:
+    def daily_activity(self, days: int = 7, watch_id: str | None = None, now: float | None = None,
+                       *, owner_id: str | None = None) -> list[dict]:
         """Return oldest-to-newest 24h buckets of change and error counts over the past ``days`` days."""
         n_days = max(1, min(30, int(days)))
         cur = now if now is not None else time.time()
         since = cur - n_days * 86400
         buckets = [{"slot": i, "changes": 0, "errors": 0} for i in range(n_days)]
+        clauses = ["created >= ?"]
+        params: list = [since]
+        if watch_id:
+            clauses.append("watch_id = ?")
+            params.append(watch_id)
+        if owner_id is not None:
+            clauses.append("owner_id = ?")
+            params.append(str(owner_id))
+        where = " AND ".join(clauses)
         with self._lock:
-            if watch_id:
-                rows = self.conn.execute(
-                    "SELECT kind, created FROM events WHERE watch_id = ? AND created >= ?",
-                    (watch_id, since),
-                ).fetchall()
-            else:
-                rows = self.conn.execute(
-                    "SELECT kind, created FROM events WHERE created >= ?",
-                    (since,),
-                ).fetchall()
+            rows = self.conn.execute(f"SELECT kind, created FROM events WHERE {where}", params).fetchall()
         for row in rows:
             age_days = int(max(0.0, cur - float(row["created"])) // 86400)
             idx = (n_days - 1) - min(n_days - 1, age_days)
@@ -310,17 +376,24 @@ class Store:
                 buckets[idx]["errors"] += 1
         return buckets
 
-    def search_events(self, query: str, limit: int = 20, max_scan: int = 400) -> list[sqlite3.Row]:
+    def search_events(self, query: str, limit: int = 20, max_scan: int = 400,
+                      *, owner_id: str | None = None) -> list[sqlite3.Row]:
         """Thread-safe bounded search across recent change events (handles Persian/Unicode & SQL wildcards)."""
         q_norm = match_key((query or "").strip()).strip()
         if not q_norm:
             return []
         marks = ",".join("?" * len(_SEARCHABLE_KINDS))
+        clauses = [f"kind IN ({marks})"]
+        params: list = [*_SEARCHABLE_KINDS]
+        if owner_id is not None:
+            clauses.append("owner_id = ?")
+            params.append(str(owner_id))
+        where = " AND ".join(clauses)
         with self._lock:
             rows = self.conn.execute(
-                f"SELECT id, watch_id, url, kind, created, summary, payload, status FROM events "
-                f"WHERE kind IN ({marks}) ORDER BY id DESC LIMIT ?",
-                (*_SEARCHABLE_KINDS, max(1, int(max_scan))),
+                f"SELECT id, watch_id, url, kind, created, summary, payload, status, owner_id FROM events "
+                f"WHERE {where} ORDER BY id DESC LIMIT ?",
+                (*params, max(1, int(max_scan))),
             ).fetchall()
         matches: list[sqlite3.Row] = []
         for row in rows:
@@ -504,35 +577,68 @@ class Store:
 
     # ------------------------------------------------------------------ watch definitions (managed by the bot)
 
-    def list_specs(self, include_deleted: bool = False) -> list[sqlite3.Row]:
-        query = "SELECT * FROM watches" + ("" if include_deleted else " WHERE deleted = 0") + " ORDER BY key"
+    def list_specs(self, include_deleted: bool = False, *, owner_id: str | None = None) -> list[sqlite3.Row]:
+        clauses: list[str] = []
+        params: list = []
+        if not include_deleted:
+            clauses.append("deleted = 0")
+        if owner_id is not None:
+            clauses.append("owner_id = ?")
+            params.append(str(owner_id))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
-            return self.conn.execute(query).fetchall()
+            return self.conn.execute(f"SELECT * FROM watches{where} ORDER BY key", params).fetchall()
 
-    def get_spec(self, key: int | None = None, watch_id: str | None = None) -> sqlite3.Row | None:
+    def count_watches(self, owner_id: str) -> int:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT COUNT(*) FROM watches WHERE deleted = 0 AND owner_id = ?", (str(owner_id),)
+            ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def get_spec(self, key: int | None = None, watch_id: str | None = None,
+                 *, owner_id: str | None = None) -> sqlite3.Row | None:
         with self._lock:
             if key is not None:
+                if owner_id is not None:
+                    return self.conn.execute(
+                        "SELECT * FROM watches WHERE key = ? AND owner_id = ?", (key, str(owner_id))
+                    ).fetchone()
                 return self.conn.execute("SELECT * FROM watches WHERE key = ?", (key,)).fetchone()
+            if owner_id is not None:
+                return self.conn.execute(
+                    "SELECT * FROM watches WHERE watch_id = ? AND owner_id = ?", (watch_id, str(owner_id))
+                ).fetchone()
             return self.conn.execute("SELECT * FROM watches WHERE watch_id = ?", (watch_id,)).fetchone()
 
     def add_spec(self, watch_id: str, spec: dict, origin: str = "bot", config_hash: str | None = None,
-                 created_by: str | None = None) -> int:
+                 created_by: str | None = None, *, owner_id: str = "", target_chat_id: str = "") -> int:
         now = time.time()
         with self._lock, self.conn:
             cur = self.conn.execute(
-                "INSERT INTO watches (watch_id, spec, origin, config_hash, created, updated, created_by) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (watch_id, json.dumps(spec, ensure_ascii=False), origin, config_hash, now, now, created_by),
+                "INSERT INTO watches (watch_id, spec, origin, config_hash, created, updated, created_by, "
+                "owner_id, target_chat_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (watch_id, json.dumps(spec, ensure_ascii=False), origin, config_hash, now, now, created_by,
+                 str(owner_id or ""), str(target_chat_id or "")),
             )
             return cur.lastrowid
 
-    def save_spec(self, key: int, spec: dict, config_hash: str | None = None, undelete: bool = False) -> None:
+    def save_spec(self, key: int, spec: dict, config_hash: str | None = None, undelete: bool = False,
+                  *, target_chat_id: str | None = None) -> None:
         with self._lock, self.conn:
-            self.conn.execute(
-                "UPDATE watches SET spec = ?, updated = ?, config_hash = COALESCE(?, config_hash), "
-                "deleted = CASE WHEN ? THEN 0 ELSE deleted END WHERE key = ?",
-                (json.dumps(spec, ensure_ascii=False), time.time(), config_hash, 1 if undelete else 0, key),
-            )
+            if target_chat_id is not None:
+                self.conn.execute(
+                    "UPDATE watches SET spec = ?, updated = ?, config_hash = COALESCE(?, config_hash), "
+                    "deleted = CASE WHEN ? THEN 0 ELSE deleted END, target_chat_id = ? WHERE key = ?",
+                    (json.dumps(spec, ensure_ascii=False), time.time(), config_hash, 1 if undelete else 0,
+                     str(target_chat_id), key),
+                )
+            else:
+                self.conn.execute(
+                    "UPDATE watches SET spec = ?, updated = ?, config_hash = COALESCE(?, config_hash), "
+                    "deleted = CASE WHEN ? THEN 0 ELSE deleted END WHERE key = ?",
+                    (json.dumps(spec, ensure_ascii=False), time.time(), config_hash, 1 if undelete else 0, key),
+                )
 
     def remove_spec(self, key: int, tombstone: bool) -> None:
         """Tombstones keep watches from monitor-config.json from being imported again."""
@@ -570,6 +676,293 @@ class Store:
         with self._lock, self.conn:
             self.conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
                               "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    # ------------------------------------------------------------------ multi-tenant users, channels, settings & invites
+
+    def upsert_user(
+        self,
+        user_id: str,
+        *,
+        username: str = "",
+        name: str = "",
+        role: str = "user",
+        plan: str = "free",
+        status: str = "pending",
+        max_watches: int | None = None,
+        max_subpages: int | None = None,
+        min_interval: int | None = None,
+        allow_browser: bool | None = None,
+        allow_proxy: bool | None = None,
+    ) -> sqlite3.Row:
+        uid = str(user_id).strip()
+        now = time.time()
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO users (
+                        user_id, username, name, role, plan, status,
+                        max_watches, max_subpages, min_interval, allow_browser, allow_proxy,
+                        created, last_seen
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = CASE WHEN excluded.username != '' THEN excluded.username ELSE users.username END,
+                        name = CASE WHEN excluded.name != '' THEN excluded.name ELSE users.name END,
+                        last_seen = excluded.last_seen
+                    """,
+                    (
+                        uid, str(username or ""), str(name or ""), role, plan, status,
+                        max_watches, max_subpages, min_interval,
+                        None if allow_browser is None else (1 if allow_browser else 0),
+                        None if allow_proxy is None else (1 if allow_proxy else 0),
+                        now, now,
+                    ),
+                )
+            return self.conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+
+    def get_user(self, user_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute("SELECT * FROM users WHERE user_id = ?", (str(user_id).strip(),)).fetchone()
+
+    def list_users(self, *, status: str | None = None) -> list[sqlite3.Row]:
+        with self._lock:
+            if status is not None:
+                return self.conn.execute(
+                    "SELECT * FROM users WHERE status = ? ORDER BY created ASC", (status,)
+                ).fetchall()
+            return self.conn.execute("SELECT * FROM users ORDER BY created ASC").fetchall()
+
+    def user_count(self) -> int:
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) FROM users").fetchone()
+        return int(row[0] or 0) if row else 0
+
+    def is_multitenant_active(self) -> bool:
+        """True once more than one tenant user exists in the database."""
+        return self.user_count() > 1
+
+    def update_user(self, user_id: str, **fields) -> sqlite3.Row | None:
+        unknown = set(fields) - _USER_UPDATABLE_COLUMNS
+        if unknown:
+            raise ValueError(f"unknown user columns: {unknown}")
+        if not fields:
+            return self.get_user(user_id)
+        norm: dict = {}
+        for k, v in fields.items():
+            if k in ("allow_browser", "allow_proxy") and v is not None:
+                norm[k] = 1 if v else 0
+            else:
+                norm[k] = v
+        assignments = ", ".join(f"{col} = ?" for col in norm)
+        uid = str(user_id).strip()
+        with self._lock:
+            with self.conn:
+                self.conn.execute(f"UPDATE users SET {assignments} WHERE user_id = ?", (*norm.values(), uid))
+            return self.conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+
+    def upsert_user_channel(
+        self,
+        owner_id: str,
+        chat_id: str,
+        *,
+        title: str = "",
+        chat_type: str = "channel",
+    ) -> dict:
+        owner = str(owner_id).strip()
+        cid = str(chat_id).strip()
+        now = time.time()
+        with self._lock:
+            existing = self.conn.execute("SELECT * FROM user_channels WHERE chat_id = ?", (cid,)).fetchone()
+            if existing is not None and str(existing["owner_id"]) != owner:
+                raise ValueError("این کانال/گروه قبلاً به کاربر دیگری متصل شده است.")
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO user_channels (owner_id, chat_id, title, chat_type, verified_at, enabled, last_error)
+                    VALUES (?, ?, ?, ?, ?, 1, '')
+                    ON CONFLICT(chat_id) DO UPDATE SET
+                        title = excluded.title,
+                        chat_type = excluded.chat_type,
+                        verified_at = excluded.verified_at,
+                        enabled = 1,
+                        last_error = ''
+                    """,
+                    (owner, cid, str(title or cid), str(chat_type or "channel"), now),
+                )
+            row = self.conn.execute("SELECT * FROM user_channels WHERE chat_id = ?", (cid,)).fetchone()
+        return dict(row)
+
+    def get_channel_by_chat_id(self, chat_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self.conn.execute(
+                "SELECT * FROM user_channels WHERE chat_id = ?", (str(chat_id).strip(),)
+            ).fetchone()
+
+    def list_user_channels(self, owner_id: str, *, only_enabled: bool = False) -> list[dict]:
+        owner = str(owner_id).strip()
+        query = "SELECT * FROM user_channels WHERE owner_id = ?"
+        if only_enabled:
+            query += " AND enabled = 1"
+        query += " ORDER BY id ASC"
+        with self._lock:
+            rows = self.conn.execute(query, (owner,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def toggle_user_channel(self, owner_id: str, channel_id: int, enabled: bool) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE user_channels SET enabled = ?, last_error = CASE WHEN ? THEN '' ELSE last_error END "
+                "WHERE id = ? AND owner_id = ?",
+                (1 if enabled else 0, 1 if enabled else 0, int(channel_id), str(owner_id).strip()),
+            )
+            return (cur.rowcount or 0) > 0
+
+    def remove_user_channel(self, owner_id: str, channel_id: int) -> bool:
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "DELETE FROM user_channels WHERE id = ? AND owner_id = ?",
+                (int(channel_id), str(owner_id).strip()),
+            )
+            return (cur.rowcount or 0) > 0
+
+    def mark_channel_error(self, chat_id: str, error: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "UPDATE user_channels SET last_error = ? WHERE chat_id = ?",
+                (str(error or "")[:500], str(chat_id).strip()),
+            )
+
+    def get_user_setting(self, owner_id: str, key: str, default: str = "") -> str:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT value FROM user_settings WHERE owner_id = ? AND key = ?",
+                (str(owner_id).strip(), key),
+            ).fetchone()
+        return row[0] if row and row[0] is not None else default
+
+    def set_user_setting(self, owner_id: str, key: str, value: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "INSERT INTO user_settings (owner_id, key, value) VALUES (?, ?, ?) "
+                "ON CONFLICT(owner_id, key) DO UPDATE SET value = excluded.value",
+                (str(owner_id).strip(), key, str(value)),
+            )
+
+    def all_user_settings(self, owner_id: str) -> dict[str, str]:
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT key, value FROM user_settings WHERE owner_id = ?", (str(owner_id).strip(),)
+            ).fetchall()
+        return {row["key"]: row["value"] for row in rows}
+
+    def create_invite_code(
+        self,
+        code: str,
+        *,
+        plan: str = "free",
+        max_uses: int = 1,
+        created_by: str = "",
+        expires_at: float | None = None,
+    ) -> dict:
+        clean = str(code).strip().upper()
+        now = time.time()
+        with self._lock:
+            with self.conn:
+                self.conn.execute(
+                    "INSERT INTO invite_codes (code, plan, max_uses, used_count, created_by, expires_at, created) "
+                    "VALUES (?, ?, ?, 0, ?, ?, ?)",
+                    (clean, plan, max(1, int(max_uses)), str(created_by or ""), expires_at, now),
+                )
+            row = self.conn.execute("SELECT * FROM invite_codes WHERE code = ?", (clean,)).fetchone()
+        return dict(row)
+
+    def get_invite_code(self, code: str) -> dict | None:
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM invite_codes WHERE code = ?", (str(code or "").strip().upper(),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_invite_codes(self) -> list[dict]:
+        with self._lock:
+            rows = self.conn.execute("SELECT * FROM invite_codes ORDER BY created DESC").fetchall()
+        return [dict(r) for r in rows]
+
+    def redeem_invite_code(self, code: str, *, now: float | None = None) -> dict:
+        """Atomically validate and consume one use of an invite code. Raises `ValueError` if invalid/expired/used."""
+        clean = str(code or "").strip().upper()
+        cur_ts = time.time() if now is None else float(now)
+        with self._lock:
+            with self.conn:
+                row = self.conn.execute("SELECT * FROM invite_codes WHERE code = ?", (clean,)).fetchone()
+                if row is None:
+                    raise ValueError("کد دعوت معتبر نیست.")
+                if row["expires_at"] is not None and cur_ts > float(row["expires_at"]):
+                    raise ValueError("کد دعوت منقضی شده است.")
+                if int(row["used_count"]) >= int(row["max_uses"]):
+                    raise ValueError("ظرفیت استفاده از این کد دعوت تکمیل شده است.")
+                self.conn.execute(
+                    "UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?", (clean,)
+                )
+            updated = self.conn.execute("SELECT * FROM invite_codes WHERE code = ?", (clean,)).fetchone()
+        return dict(updated)
+
+    def migrate_to_multitenant(
+        self,
+        primary_owner_id: str,
+        legacy_channels: list[str] | None = None,
+    ) -> dict[str, int]:
+        """Zero-loss, idempotent migration of legacy single-tenant data to `primary_owner_id` (superadmin)."""
+        from .tenants import USER_SCOPED_SETTINGS
+
+        owner = str(primary_owner_id or "").strip()
+        if not owner:
+            return {"users_created": 0, "watches_migrated": 0, "events_migrated": 0,
+                    "settings_migrated": 0, "channels_migrated": 0}
+        now = time.time()
+        stats = {
+            "users_created": 0,
+            "watches_migrated": 0,
+            "events_migrated": 0,
+            "settings_migrated": 0,
+            "channels_migrated": 0,
+        }
+        with self._lock, self.conn:
+            cur_u = self.conn.execute(
+                "INSERT OR IGNORE INTO users (user_id, username, name, role, plan, status, created, last_seen) "
+                "VALUES (?, '', 'SuperAdmin', 'superadmin', 'superadmin', 'active', ?, ?)",
+                (owner, now, now),
+            )
+            stats["users_created"] = max(0, cur_u.rowcount or 0)
+
+            cur_w = self.conn.execute("UPDATE watches SET owner_id = ? WHERE owner_id = ''", (owner,))
+            stats["watches_migrated"] = max(0, cur_w.rowcount or 0)
+
+            cur_e = self.conn.execute("UPDATE events SET owner_id = ? WHERE owner_id = ''", (owner,))
+            stats["events_migrated"] = max(0, cur_e.rowcount or 0)
+
+            for key in USER_SCOPED_SETTINGS:
+                row = self.conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+                if row is not None and row[0] is not None:
+                    cur_s = self.conn.execute(
+                        "INSERT OR IGNORE INTO user_settings (owner_id, key, value) VALUES (?, ?, ?)",
+                        (owner, key, str(row[0])),
+                    )
+                    stats["settings_migrated"] += max(0, cur_s.rowcount or 0)
+
+            for raw_cid in (legacy_channels or []):
+                cid = str(raw_cid or "").strip()
+                if not cid or cid == owner or cid == "console":
+                    continue
+                ctype = "channel" if cid.startswith("-100") else ("group" if cid.startswith("-") else "channel")
+                cur_c = self.conn.execute(
+                    "INSERT OR IGNORE INTO user_channels "
+                    "(owner_id, chat_id, title, chat_type, verified_at, enabled, last_error) "
+                    "VALUES (?, ?, ?, ?, ?, 1, '')",
+                    (owner, cid, cid, ctype, now),
+                )
+                stats["channels_migrated"] += max(0, cur_c.rowcount or 0)
+        return stats
 
     # ------------------------------------------------------------------ health & backup
 

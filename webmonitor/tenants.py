@@ -1,0 +1,307 @@
+"""Multi-tenant SaaS policies: roles, plans, quotas, invite codes, and dual channel verification."""
+
+from __future__ import annotations
+
+import ipaddress
+import secrets
+from dataclasses import dataclass
+from urllib.parse import urlsplit
+
+from .netguard import is_public_ip
+from .util import fa_digits
+
+ROLES = ("superadmin", "user")
+USER_STATUSES = ("active", "pending", "suspended")
+SIGNUP_MODES = ("approval", "open")
+DEFAULT_SIGNUP_MODE = "approval"
+
+# Settings that belong to each tenant individually (migrated to user_settings for primary owner).
+USER_SCOPED_SETTINGS = (
+    "quiet_hours",
+    "default_report_style",
+    "auto_screenshot",
+    "daily_report",
+    "system_messages",
+    "channels_disconnected",
+)
+
+
+class QuotaError(ValueError):
+    """Raised when a tenant exceeds their plan/account limits or lacks permission."""
+
+
+class ChannelVerificationError(ValueError):
+    """Raised when dual channel ownership verification fails."""
+
+
+@dataclass(frozen=True)
+class PlanLimits:
+    plan: str
+    max_watches: int       # 0 = unlimited
+    max_subpages: int      # 0 = unlimited
+    min_interval: int      # seconds
+    allow_browser: bool
+    allow_proxy: bool
+
+
+PLANS: dict[str, PlanLimits] = {
+    "free": PlanLimits(
+        plan="free",
+        max_watches=3,
+        max_subpages=15,
+        min_interval=300,
+        allow_browser=False,
+        allow_proxy=False,
+    ),
+    "pro": PlanLimits(
+        plan="pro",
+        max_watches=20,
+        max_subpages=100,
+        min_interval=60,
+        allow_browser=True,
+        allow_proxy=False,
+    ),
+    "superadmin": PlanLimits(
+        plan="superadmin",
+        max_watches=0,
+        max_subpages=0,
+        min_interval=15,
+        allow_browser=True,
+        allow_proxy=True,
+    ),
+}
+
+
+@dataclass
+class TenantUser:
+    user_id: str
+    username: str = ""
+    name: str = ""
+    role: str = "user"
+    plan: str = "free"
+    status: str = "pending"
+    max_watches: int | None = None
+    max_subpages: int | None = None
+    min_interval: int | None = None
+    allow_browser: bool | None = None
+    allow_proxy: bool | None = None
+    created: float = 0.0
+    last_seen: float = 0.0
+
+    @property
+    def is_superadmin(self) -> bool:
+        return self.role == "superadmin"
+
+    @property
+    def is_active(self) -> bool:
+        return self.status == "active"
+
+    def effective_limits(self) -> PlanLimits:
+        base = PLANS["superadmin"] if self.is_superadmin else PLANS.get(self.plan, PLANS["free"])
+        if self.is_superadmin:
+            return base
+        return PlanLimits(
+            plan=base.plan,
+            max_watches=base.max_watches if self.max_watches is None else int(self.max_watches),
+            max_subpages=base.max_subpages if self.max_subpages is None else int(self.max_subpages),
+            min_interval=base.min_interval if self.min_interval is None else int(self.min_interval),
+            allow_browser=base.allow_browser if self.allow_browser is None else bool(self.allow_browser),
+            allow_proxy=base.allow_proxy if self.allow_proxy is None else bool(self.allow_proxy),
+        )
+
+    @classmethod
+    def from_row(cls, row) -> TenantUser:
+        return cls(
+            user_id=str(row["user_id"]),
+            username=str(row["username"] or ""),
+            name=str(row["name"] or ""),
+            role=str(row["role"] or "user"),
+            plan=str(row["plan"] or "free"),
+            status=str(row["status"] or "pending"),
+            max_watches=row["max_watches"],
+            max_subpages=row["max_subpages"],
+            min_interval=row["min_interval"],
+            allow_browser=None if row["allow_browser"] is None else bool(row["allow_browser"]),
+            allow_proxy=None if row["allow_proxy"] is None else bool(row["allow_proxy"]),
+            created=float(row["created"] or 0.0),
+            last_seen=float(row["last_seen"] or 0.0),
+        )
+
+
+def generate_invite_code(prefix: str = "WM") -> str:
+    """Generate a human-friendly, high-entropy invite code (e.g. WM-A1B2-C3D4)."""
+    raw = secrets.token_hex(4).upper()
+    return f"{prefix}-{raw[:4]}-{raw[4:]}"
+
+
+def _is_private_or_loopback_proxy_host(proxy_value) -> bool:
+    """Return True if a proxy URL/dict points to localhost or a non-public IP."""
+    if isinstance(proxy_value, dict):
+        raw = str(proxy_value.get("server") or "").strip()
+    else:
+        raw = str(proxy_value or "").strip()
+    if not raw:
+        return False
+    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return True
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return not is_public_ip(ip)
+
+
+def check_watch_quota(user: TenantUser, current_watch_count: int) -> None:
+    """Verify the user is active and has room to add another watch."""
+    if user.status == "pending":
+        raise QuotaError("حساب کاربری شما هنوز در انتظار تأیید مدیر سیستم است.")
+    if user.status != "active":
+        raise QuotaError("حساب کاربری شما غیرفعال یا مسدود شده است.")
+    limits = user.effective_limits()
+    if limits.max_watches > 0 and current_watch_count >= limits.max_watches:
+        raise QuotaError(
+            f"سقف تعداد سایت‌های پلن شما ({fa_digits(limits.max_watches)} سایت) پر شده است. "
+            "برای افزودن سایت جدید، یکی از سایت‌های قبلی را حذف کنید یا پلن خود را ارتقا دهید."
+        )
+
+
+def enforce_watch_limits(
+    user: TenantUser,
+    spec: dict,
+    *,
+    is_new: bool = False,
+    current_watch_count: int = 0,
+) -> dict:
+    """Validate a watch spec against a tenant's plan & security limits. Raises `QuotaError` on violation."""
+    if user.status == "pending":
+        raise QuotaError("حساب کاربری شما هنوز در انتظار تأیید مدیر سیستم است.")
+    if user.status != "active":
+        raise QuotaError("حساب کاربری شما غیرفعال یا مسدود شده است.")
+    if is_new:
+        check_watch_quota(user, current_watch_count)
+
+    limits = user.effective_limits()
+
+    # 1. Minimum check interval
+    interval = spec.get("interval_seconds")
+    if interval is not None:
+        try:
+            interval_i = int(interval)
+        except (TypeError, ValueError):
+            interval_i = 0
+        if interval_i < limits.min_interval:
+            raise QuotaError(
+                f"حداقل بازهٔ بررسی در پلن شما {fa_digits(limits.min_interval)} ثانیه است."
+            )
+
+    # 2. Engine / Browser restriction
+    engine = str(spec.get("engine") or "auto").strip().lower()
+    if engine == "browser" and not limits.allow_browser:
+        raise QuotaError("موتور مرورگر (Browser) در پلن فعلی شما فعال نیست.")
+
+    # 3. Crawl subpage limit
+    crawl = spec.get("crawl")
+    if isinstance(crawl, dict) and limits.max_subpages > 0:
+        max_pages = crawl.get("max_pages")
+        if max_pages is not None:
+            try:
+                max_pages_i = int(max_pages)
+            except (TypeError, ValueError):
+                max_pages_i = 0
+            if max_pages_i > limits.max_subpages:
+                raise QuotaError(
+                    f"حداکثر تعداد زیرصفحه در پلن شما {fa_digits(limits.max_subpages)} صفحه است."
+                )
+
+    # 4. Proxy restriction & SSRF/loopback proxy guard for non-superadmins
+    proxy = spec.get("proxy")
+    has_proxy = bool(proxy and (not isinstance(proxy, dict) or proxy.get("server")))
+    if has_proxy:
+        if not limits.allow_proxy:
+            raise QuotaError("استفاده از پروکسی اختصاصی در پلن فعلی شما مجاز نیست.")
+        if not user.is_superadmin and _is_private_or_loopback_proxy_host(proxy):
+            raise QuotaError("استفاده از پروکسی محلی یا شبکهٔ داخلی (loopback/private) مجاز نیست.")
+
+    return spec
+
+
+async def verify_and_bind_channel(
+    tg,
+    store,
+    *,
+    owner_id: str,
+    chat_id: str,
+    bot_id: str | int | None = None,
+) -> dict:
+    """Dual-verify that BOTH the bot and the requesting user are admins of `chat_id`, then bind it.
+
+    Anti-hijacking guarantees:
+    1. Rejects if `chat_id` (or its resolved numeric ID) is already bound to another `owner_id`.
+    2. Verifies via `getChatMember` that the bot is an administrator (and has `can_post_messages=True` in channels).
+    3. Verifies via `getChatMember` that the requesting user is `creator` or `administrator`.
+    """
+    owner = str(owner_id or "").strip()
+    raw_chat = str(chat_id or "").strip()
+    if not owner or not owner.lstrip("-").isdigit():
+        raise ChannelVerificationError("شناسهٔ کاربری معتبر نیست.")
+    if not raw_chat:
+        raise ChannelVerificationError("شناسهٔ کانال یا گروه را وارد کنید.")
+
+    existing = store.get_channel_by_chat_id(raw_chat)
+    if existing is not None and str(existing["owner_id"]) != owner:
+        raise ChannelVerificationError("این کانال/گروه قبلاً به کاربر دیگری متصل شده است.")
+
+    try:
+        chat_info = await tg.call("getChat", {"chat_id": raw_chat})
+    except Exception as exc:
+        raise ChannelVerificationError(f"کانال/گروه یافت نشد یا ربات به آن دسترسی ندارد: {exc}") from exc
+
+    resolved_chat_id = str(chat_info.get("id", raw_chat)).strip()
+    chat_type = str(chat_info.get("type") or "").strip().lower()
+    title = str(chat_info.get("title") or chat_info.get("username") or resolved_chat_id).strip()
+    if chat_type not in ("channel", "group", "supergroup"):
+        raise ChannelVerificationError("فقط کانال، گروه یا سوپرگروه قابل اتصال هستند.")
+
+    existing_resolved = store.get_channel_by_chat_id(resolved_chat_id)
+    if existing_resolved is not None and str(existing_resolved["owner_id"]) != owner:
+        raise ChannelVerificationError("این کانال/گروه قبلاً به کاربر دیگری متصل شده است.")
+
+    if bot_id is None:
+        try:
+            me = await tg.call("getMe", {})
+            bot_id = me.get("id")
+        except Exception as exc:
+            raise ChannelVerificationError(f"خطا در دریافت شناسهٔ ربات: {exc}") from exc
+    if not bot_id:
+        raise ChannelVerificationError("شناسهٔ ربات در دسترس نیست.")
+
+    # 1. Verify bot is admin with posting rights
+    try:
+        bot_member = await tg.call("getChatMember", {"chat_id": resolved_chat_id, "user_id": int(bot_id)})
+    except Exception as exc:
+        raise ChannelVerificationError(f"بررسی دسترسی ربات در کانال ناموفق بود: {exc}") from exc
+    bot_status = str(bot_member.get("status") or "").lower()
+    if bot_status not in ("administrator", "creator"):
+        raise ChannelVerificationError("ربات باید ادمین این کانال/گروه باشد.")
+    if chat_type == "channel" and bot_status == "administrator" and not bot_member.get("can_post_messages", False):
+        raise ChannelVerificationError("ربات در این کانال مجوز ارسال پیام (Post Messages) ندارد.")
+
+    # 2. Verify requesting user is creator or administrator (anti-hijacking)
+    try:
+        user_member = await tg.call("getChatMember", {"chat_id": resolved_chat_id, "user_id": int(owner)})
+    except Exception as exc:
+        raise ChannelVerificationError(f"بررسی عضویت شما در کانال ناموفق بود: {exc}") from exc
+    user_status = str(user_member.get("status") or "").lower()
+    if user_status not in ("creator", "administrator"):
+        raise ChannelVerificationError("شما مالک یا ادمین این کانال/گروه نیستید؛ اتصال رد شد.")
+
+    return store.upsert_user_channel(
+        owner_id=owner,
+        chat_id=resolved_chat_id,
+        title=title,
+        chat_type=chat_type,
+    )

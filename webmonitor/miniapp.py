@@ -484,7 +484,7 @@ class MiniApp:
             return err
         now = time.time()
         store = self.m.store
-        records = self.m.registry.records()
+        records = self.m.registry.records(all_owners=True)
         counts_24h = store.event_counts_since(now - 86400)
         page_counts = store.page_counts()
         watch_states = store.all_watch_states()
@@ -530,7 +530,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت پیدا نشد"}, status=404)
         now = time.time()
@@ -574,7 +574,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         started = time.monotonic()
@@ -589,7 +589,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         w = record.watch
@@ -625,7 +625,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -694,7 +694,7 @@ class MiniApp:
             err = self._require_auth(request)
             if err is not None:
                 return err
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         path = self.m._shot_path(record.id, digest)
@@ -723,7 +723,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -826,7 +826,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -910,7 +910,7 @@ class MiniApp:
                 pass
         try:
             async with self.m._registry_lock:
-                updated = self.m.registry.update(key, spec)
+                updated = self.m.registry.update(key, spec, all_owners=True)
                 state_updates = {}
                 if "engine" in data:
                     state_updates["engine"] = None if spec.get("engine") == "auto" else spec.get("engine")
@@ -931,7 +931,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         found = getattr(self.m, "_suggestions", {}).get(record.id)
@@ -942,7 +942,7 @@ class MiniApp:
         spec["selector"] = found["selector"]
         try:
             async with self.m._registry_lock:
-                updated = self.m.registry.update(key, spec)
+                updated = self.m.registry.update(key, spec, all_owners=True)
                 self.m._suggestions.pop(record.id, None)
                 await self.m.apply_watch(updated.watch)
         except ConfigError as exc:
@@ -957,7 +957,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         await self.m.reset_watch_runtime(record.id, clear_cookies=True)
@@ -970,7 +970,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -998,7 +998,7 @@ class MiniApp:
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
         async with self.m._registry_lock:
-            removed = self.m.registry.delete(key)
+            removed = self.m.registry.delete(key, all_owners=True)
             if removed is not None:
                 await self.m.remove_watch(removed.id)
         if removed is None:
@@ -1252,7 +1252,7 @@ class MiniApp:
         except ValueError:
             return web.json_response({"ok": False, "error": "تعداد نامعتبر"}, status=400)
         rows = await asyncio.to_thread(self.m.store.recent_events, None, limit, _EVENT_KIND_FILTERS.get(kind))
-        records = {r.id: r for r in self.m.registry.records()}
+        records = {r.id: r for r in self.m.registry.records(all_owners=True)}
         events = []
         for row in rows:
             item = self._serialize_event(row)
@@ -1287,12 +1287,12 @@ class MiniApp:
         for key in keys:
             try:
                 async with self.m._registry_lock:
-                    record = self.m.registry.get(key=key)
+                    record = self.m.registry.get(key=key, all_owners=True)
                     if record is None:
                         failed.append({"key": key, "error": "سایت یافت نشد"})
                         continue
                     if action == "delete":
-                        removed = self.m.registry.delete(key)
+                        removed = self.m.registry.delete(key, all_owners=True)
                         if removed is not None:
                             await self.m.remove_watch(removed.id)
                     elif action == "check":
@@ -1303,7 +1303,7 @@ class MiniApp:
                     else:
                         field, value = {"pause": ("enabled", False), "resume": ("enabled", True),
                                         "silent_on": ("silent", True), "silent_off": ("silent", False)}[action]
-                        updated = self.m.registry.update(key, dict(record.spec, **{field: value}))
+                        updated = self.m.registry.update(key, dict(record.spec, **{field: value}), all_owners=True)
                         if updated.watch is not None:
                             await self.m.apply_watch(updated.watch)
             except ConfigError as exc:
@@ -1320,7 +1320,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -1559,7 +1559,7 @@ class MiniApp:
     def _build_export_bundle(self, *, redact: bool = True) -> tuple[str, dict, int]:
         specs = [
             redact_watch_spec(record.spec) if redact else dict(record.spec)
-            for record in self.m.registry.records()
+            for record in self.m.registry.records(all_owners=True)
         ]
         stamp = time.strftime("%Y%m%d-%H%M")
         bundle = {"exported": format_ts(time.time(), self.m.tz), "watches": specs}
@@ -1634,7 +1634,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         page_count = self.m.store.page_count_for(record.id)
@@ -1660,7 +1660,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         err = self._verify_download_request(request, f"site_archive:{record.id}")
@@ -1713,7 +1713,7 @@ class MiniApp:
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key)
+        record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         if not hasattr(self.m.notifier, "send_document"):
@@ -1786,7 +1786,7 @@ class MiniApp:
         if len(specs) > 200:
             return web.json_response({"ok": False, "error": "حداکثر ۲۰۰ سایت در هر بار درون‌ریزی مجاز است"}, status=400)
 
-        records = self.m.registry.records()
+        records = self.m.registry.records(all_owners=True)
         known_ids = {r.id for r in records}
         known = {(r.spec.get("url"), r.spec.get("selector"), r.spec.get("item_selector")) for r in records}
         added, duplicates, invalid = 0, 0, 0

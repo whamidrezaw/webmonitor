@@ -299,9 +299,12 @@ class Monitor:
         if self._fixed_watches is not None:
             watches = list(self._fixed_watches)
         else:
-            for note in self.registry.sync_from_config():
+            primary_owner = self.registry._primary_owner_id()
+            if primary_owner:
+                self.store.migrate_to_multitenant(primary_owner, legacy_channels=self.config.telegram.chat_ids)
+            for note in self.registry.sync_from_config(primary_owner_id=primary_owner):
                 log.info("%s", note)
-            records = self.registry.records()
+            records = self.registry.records(all_owners=True)
             for record in records:
                 if record.watch is None:
                     log.error("Watch %r is invalid and is skipped: %s", record.id, record.error)
@@ -595,7 +598,7 @@ class Monitor:
                         name="stagger-wake",
                     )
             return {
-                "watches_kept": len(self.registry.records()),
+                "watches_kept": len(self.registry.records(all_owners=True)),
                 "enabled_watches": len(enabled_watches),
                 "pages": db_counts.get("pages", 0),
                 "seen_items": db_counts.get("seen_items", 0),
@@ -790,7 +793,7 @@ class Monitor:
         """The registry key of a watch (used in panel buttons), None outside the service."""
         if self._fixed_watches is not None:
             return None
-        record = self.registry.get(watch_id=w.id)
+        record = self.registry.get(watch_id=w.id, all_owners=True)
         return record.key if record is not None else None
 
     def _on_failure(self, w, exc: Exception) -> str:
@@ -2000,10 +2003,10 @@ class Monitor:
         """A site added while it could not be opened is reachable now: offer the precise set-up."""
         if self._fixed_watches is not None:
             return
-        record = self.registry.get(watch_id=w.id)
+        record = self.registry.get(watch_id=w.id, all_owners=True)
         if record is None or not record.spec.get("_review"):
             return
-        self.registry.update(record.key, {k: v for k, v in record.spec.items() if k != "_review"})
+        self.registry.update(record.key, {k: v for k, v in record.spec.items() if k != "_review"}, all_owners=True)
         header = f"✅ <b>«{esc(w.label)}» حالا باز می‌شود</b>"
         blocks = ["این سایت هنگام افزودن باز نمی‌شد، برای همین «کل صفحه» زیر نظر گرفته شد و نسخهٔ مرجع آن الان "
                   "ذخیره شد. حالا می‌توانید حالت دقیق پایش را انتخاب کنید — مثلاً «🎓 آزمون‌های گوته: ظرفیت و "
@@ -2346,7 +2349,7 @@ class Monitor:
         return admins
 
     def _export_watches_bundle(self) -> tuple[str, bytes, int]:
-        specs = [redact_watch_spec(record.spec) for record in self.registry.records()]
+        specs = [redact_watch_spec(record.spec) for record in self.registry.records(all_owners=True)]
         stamp = time.strftime("%Y%m%d-%H%M")
         body = json.dumps(
             {"exported": fa_datetime(time.time(), self.tz), "watches": specs},
