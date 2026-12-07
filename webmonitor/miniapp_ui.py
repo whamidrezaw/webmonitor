@@ -3122,7 +3122,7 @@ document.getElementById("channels-modal-body").addEventListener("click", async e
       renderChannelsModal(fresh.channels || []);
       await loadState(true);
     } else if (action === "delete") {
-      await api(`/api/app/channels/${id}`, {method: "DELETE"});
+      await api(`/api/app/channels/${id}/delete`, {method: "POST"});
       haptic("success");
       toast("🗑 کانال حذف شد");
       const fresh = await api("/api/app/channels");

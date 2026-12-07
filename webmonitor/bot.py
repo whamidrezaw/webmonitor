@@ -750,27 +750,40 @@ class AdminBot:
         return kb([("🛠 باز کردن پنل در چت خصوصی", f"https://t.me/{self.username}?start=panel")])
 
     async def _on_group_message(self, message: dict, chat_id: str, uid: str) -> None:
-        """Commands in the notification group: /status, /list, /check (admins), /help."""
+        """Commands in registered notification groups: /status, /list, /check (admins), /help."""
         parsed = self._command((message.get("text") or "").strip())
         if parsed is None:
             return
+        ch = self.m.store.get_channel_by_chat_id(chat_id)
+        if chat_id not in self.cfg.chat_ids and ch is None:
+            return  # fail-closed: ignore commands from unregistered groups/channels
+        channel_owner = str(ch["owner_id"] or "").strip() if ch is not None else ""
         sender_chat = str((message.get("sender_chat") or {}).get("id", ""))
-        admin = sender_chat == chat_id or await self.is_admin(uid)  # anonymous admins post as the group
-        if chat_id not in self.cfg.chat_ids and not admin:
-            return
-        await self._group_command(chat_id, parsed[0], admin)
+        admin = (
+            sender_chat == chat_id
+            or await self.is_admin(uid)
+            or (bool(channel_owner) and uid == channel_owner)
+        )
+        await self._group_command(chat_id, parsed[0], admin, owner_id=channel_owner or None)
 
-    async def _group_command(self, chat_id: str, command: str, admin: bool) -> None:
+    async def _group_command(self, chat_id: str, command: str, admin: bool, *, owner_id: str | None = None) -> None:
         if command == "/status":
-            await self._send_long(chat_id, *self.m.status_report(), markup=self._private_button())
+            await self._send_long(chat_id, *self.m.status_report(owner_id=owner_id), markup=self._private_button())
         elif command == "/list":
             await self.tg.send_text(chat_id, self._public_list(chat_id), reply_markup=self._private_button())
         elif command == "/check":
             if not admin:
                 await self.tg.send_text(chat_id, "⛔ بررسی فوری فقط برای مدیران است.")
                 return
-            self.m.trigger_all()
-            await self.tg.send_text(chat_id, f"⏳ بررسی فوری {fa_digits(len(self.m.watches))} سایت شروع شد؛ "
+            if owner_id:
+                recs = [r for r in self.m.registry.records(owner_id=owner_id) if r.watch and r.watch.enabled]
+                for rec in recs:
+                    self.m.trigger(rec.id)
+                count = len(recs)
+            else:
+                self.m.trigger_all()
+                count = len(self.m.watches)
+            await self.tg.send_text(chat_id, f"⏳ بررسی فوری {fa_digits(count)} سایت شروع شد؛ "
                                              "هر تغییری همین‌جا اعلام می‌شود.")
         elif command in ("/help", "/start", "/panel", "/menu", "/add"):
             await self.tg.send_text(
@@ -1327,8 +1340,10 @@ class AdminBot:
         ch = self.m.store.get_channel_by_chat_id(chat_id) if chat_id else None
         if ch is not None and str(ch["owner_id"] or "").strip():
             records = self.m.registry.records(owner_id=str(ch["owner_id"]))
-        else:
+        elif chat_id and chat_id in self.cfg.chat_ids and not self.m.store.is_multitenant_active():
             records = self.m.registry.records(all_owners=True)
+        else:
+            records = []
         lines = [f"📋 <b>سایت‌های تحت نظر</b> ({fa_digits(len(records))})", RULE]
         for index, record in enumerate(records[:40], 1):
             w = record.watch

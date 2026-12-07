@@ -301,6 +301,39 @@ class Phase4AMultiTenantBotTests(unittest.IsolatedAsyncioTestCase):
         for cb in all_cbs:
             self.assertLessEqual(len(cb.encode("utf-8")), 64, f"callback_data exceeds 64 bytes: {cb!r}")
 
+    async def test_unknown_group_anonymous_admin_commands_fail_closed(self):
+        """Regression test: /list, /status, /check from an unregistered group with sender_chat == chat_id must fail closed."""
+        self.monitor.store.upsert_user("1001", name="User A", role="user", plan="free", status="active")
+        rec_a = self.monitor.registry.for_owner("1001").add(
+            {"id": "wa_priv", "name": "Private Alpha Site", "url": "https://alpha.example.com/", "type": "page"}
+        )
+        self.monitor._by_id = {rec_a.id: rec_a.watch}
+        triggered: list[str] = []
+        self.monitor.trigger = lambda wid: triggered.append(wid)
+        self.monitor.trigger_all = lambda: triggered.append("ALL")
+
+        unknown_group = "-100999888777"
+        for cmd in ("/list", "/status", "/check"):
+            upd = {
+                "message": {
+                    "chat": {"id": int(unknown_group), "type": "supergroup"},
+                    "from": {"id": 1087968824, "is_bot": True, "first_name": "Group"},
+                    "sender_chat": {"id": int(unknown_group), "type": "supergroup"},
+                    "text": cmd,
+                }
+            }
+            await self.bot.handle_update(upd)
+
+        self.assertEqual(triggered, [], "Unknown group /check must not trigger any checks")
+        self.assertFalse(
+            any(cid == unknown_group for cid, _, _ in self.tg.texts),
+            "Unknown group commands must not send any response or leak watch data",
+        )
+        # Direct _public_list for unknown chat must also fail closed with 0 watches
+        pub = self.bot._public_list(unknown_group)
+        self.assertNotIn("Private Alpha Site", pub)
+        self.assertIn("هنوز سایتی اضافه نشده", pub)
+
 
 if __name__ == "__main__":
     unittest.main()
