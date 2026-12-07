@@ -738,8 +738,10 @@ class Store:
         return int(row[0] or 0) if row else 0
 
     def is_multitenant_active(self) -> bool:
-        """True once more than one tenant user exists in the database."""
-        return self.user_count() > 1
+        """True once at least one non-superadmin tenant user exists in the database."""
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) FROM users WHERE role != 'superadmin'").fetchone()
+        return int(row[0] or 0) > 0 if row else False
 
     def update_user(self, user_id: str, **fields) -> sqlite3.Row | None:
         unknown = set(fields) - _USER_UPDATABLE_COLUMNS

@@ -103,7 +103,7 @@ class WatchRegistry:
                     return s
             for cid in (getattr(tg, "chat_ids", None) or ()):
                 s = str(cid or "").strip()
-                if s and not s.startswith("-"):
+                if s and s.isdigit():
                     return s
         admins = self.store.admin_ids() if hasattr(self.store, "admin_ids") else []
         return str(admins[0]) if admins else ""
