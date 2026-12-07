@@ -698,6 +698,36 @@ function triggerBlobDownload(filename, content, mimeType) {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1500);
 }
+async function deliverMiniAppFile({downloadUrl, filename, content, mimeType, sendToChat, browserToast}) {
+  const inTelegram = Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
+  const absUrl = downloadUrl ? new URL(downloadUrl, window.location.origin).href : "";
+  if (inTelegram) {
+    if (absUrl.startsWith("https://") && typeof tg.downloadFile === "function") {
+      try {
+        tg.downloadFile({url: absUrl, file_name: filename}, accepted => {
+          if (accepted === false) {
+            toast("دانلود لغو شد");
+          } else {
+            haptic("success");
+            toast("⬇️ دانلود فایل آغاز شد");
+          }
+        });
+        return;
+      } catch (_) {
+        // Older or incompatible WebView: fall back to sending the file in the bot chat.
+      }
+    }
+    if (typeof sendToChat === "function") {
+      await sendToChat();
+      haptic("success");
+      toast("📨 فایل به چت تلگرام شما ارسال شد");
+      return;
+    }
+  }
+  triggerBlobDownload(filename, content, mimeType);
+  haptic("success");
+  toast(browserToast || "⬇️ فایل دانلود شد");
+}
 function renderActivitySvg(buckets, titleText) {
   if (!Array.isArray(buckets) || !buckets.length) return "";
   const totalChanges = buckets.reduce((acc, b) => acc + (b.changes || 0), 0);
@@ -1069,9 +1099,14 @@ async function downloadEventReport(eventId, btn) {
   if (btn) { btn.disabled = true; btn.textContent = "⏳ آماده‌سازی…"; }
   try {
     const res = await api(`/api/app/event/${eventId}/report`);
-    triggerBlobDownload(res.filename || `event-${eventId}.html`, res.html, "text/html;charset=utf-8");
-    haptic("success");
-    toast("📄 فایل گزارش HTML دانلود شد");
+    await deliverMiniAppFile({
+      downloadUrl: res.download_url || "",
+      filename: res.filename || `event-${eventId}.html`,
+      content: res.html,
+      mimeType: "text/html;charset=utf-8",
+      sendToChat: () => api(`/api/app/event/${eventId}/report`, {method: "POST", body: JSON.stringify({send_to_chat: true})}),
+      browserToast: "📄 فایل گزارش HTML دانلود شد",
+    });
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
@@ -1998,9 +2033,14 @@ async function exportWatchesJson(btn) {
   btn.textContent = "⏳ آماده‌سازی…";
   try {
     const res = await api("/api/app/export?redact=1");
-    triggerBlobDownload(res.filename || "watches-backup.json", JSON.stringify(res.bundle, null, 2), "application/json;charset=utf-8");
-    haptic("success");
-    toast(`📤 پشتیبان ${fa(res.count)} سایت دانلود شد`);
+    await deliverMiniAppFile({
+      downloadUrl: res.download_url || "",
+      filename: res.filename || "watches-backup.json",
+      content: JSON.stringify(res.bundle, null, 2),
+      mimeType: "application/json;charset=utf-8",
+      sendToChat: () => api("/api/app/export", {method: "POST", body: JSON.stringify({send_to_chat: true})}),
+      browserToast: `📤 پشتیبان ${fa(res.count)} سایت دانلود شد`,
+    });
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);

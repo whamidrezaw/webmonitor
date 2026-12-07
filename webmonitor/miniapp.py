@@ -249,7 +249,11 @@ class MiniApp:
         app.router.add_post("/api/app/settings", self.handle_settings)
         app.router.add_get("/api/app/search", self.handle_search)
         app.router.add_get("/api/app/event/{event_id}/report", self.handle_event_report)
+        app.router.add_post("/api/app/event/{event_id}/report", self.handle_event_report_send)
+        app.router.add_get("/api/app/event/{event_id}/report/download", self.handle_event_report_download)
         app.router.add_get("/api/app/export", self.handle_export)
+        app.router.add_post("/api/app/export", self.handle_export_send)
+        app.router.add_get("/api/app/export/download", self.handle_export_download)
         app.router.add_post("/api/app/import", self.handle_import)
         app.router.add_get("/api/app/challenge/{token}/frame", self.handle_challenge_frame)
         app.router.add_post("/api/app/challenge/{token}/action", self.handle_challenge_action)
@@ -1411,11 +1415,21 @@ class MiniApp:
         rows = await asyncio.to_thread(self.m.store.search_events, q, 25)
         return web.json_response({"ok": True, "results": [self._serialize_event(r) for r in rows]})
 
-    async def handle_event_report(self, request: web.Request) -> web.Response:
-        """Render a standalone interactive dark/light HTML diff document for one historical event."""
-        err = self._require_auth(request)
-        if err is not None:
-            return err
+    def _verify_download_request(self, request: web.Request, scope: str) -> web.Response | None:
+        """Authorize a scoped ?t=dl.... download request, or fall back to normal header auth."""
+        token_q = (request.query.get("t") or "").strip()
+        if token_q:
+            uid = verify_download_token(token_q, miniapp_secret(self.m.store), scope)
+            if uid:
+                if self._is_authorized_user(uid):
+                    return None
+                if (uid == "local" and not self.m.config.telegram.token
+                        and not any(request.headers.get(h) for h in _PROXY_HEADERS)
+                        and netguard.is_direct_loopback(getattr(request, "remote", None), request.headers)):
+                    return None
+        return self._require_auth(request)
+
+    def _build_event_report(self, request: web.Request) -> tuple[int, str, str, str] | web.Response:
         try:
             event_id = int(request.match_info["event_id"])
         except (KeyError, TypeError, ValueError):
@@ -1433,31 +1447,149 @@ class MiniApp:
         doc_title = payload.get("doc_title") or f"گزارش رویداد #{event_id}"
         html_doc = render_document(doc_title, payload.get("header") or "", blocks)
         filename = f"event-{event_id}-{time.strftime('%Y%m%d-%H%M')}.html"
+        return event_id, filename, html_doc, doc_title
+
+    async def handle_event_report(self, request: web.Request) -> web.Response:
+        """Render a standalone interactive dark/light HTML diff document for one historical event."""
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        built = self._build_event_report(request)
+        if isinstance(built, web.Response):
+            return built
+        event_id, filename, html_doc, _ = built
+        dl_token = make_download_token(miniapp_secret(self.m.store), uid_or_err or "local", f"event_report:{event_id}")
         return web.json_response({
             "ok": True,
             "id": event_id,
             "filename": filename,
+            "download_url": f"/api/app/event/{event_id}/report/download?t={dl_token}",
             "html": html_doc,
         })
 
-    async def handle_export(self, request: web.Request) -> web.Response:
-        """Export all watch definitions as a portable JSON bundle (redacting proxy/auth secrets by default)."""
-        err = self._require_auth(request)
+    async def handle_event_report_download(self, request: web.Request) -> web.Response:
+        """Serve an event HTML report as an attachment (for Telegram.WebApp.downloadFile)."""
+        try:
+            event_id = int(request.match_info["event_id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ رویداد نامعتبر است"}, status=400)
+        err = self._verify_download_request(request, f"event_report:{event_id}")
         if err is not None:
             return err
-        redact = request.query.get("redact", "1") != "0"
+        built = self._build_event_report(request)
+        if isinstance(built, web.Response):
+            return built
+        _, filename, html_doc, _ = built
+        return web.Response(
+            text=html_doc,
+            content_type="text/html",
+            charset="utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox",
+            },
+        )
+
+    async def handle_event_report_send(self, request: web.Request) -> web.Response:
+        """Fallback for Telegram clients without downloadFile: send the HTML report to the admin's chat."""
+        csrf_err = _check_csrf(request)
+        if csrf_err:
+            return web.json_response({"ok": False, "error": csrf_err}, status=403)
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        built = self._build_event_report(request)
+        if isinstance(built, web.Response):
+            return built
+        event_id, filename, html_doc, doc_title = built
+        if not hasattr(self.m.notifier, "send_document"):
+            return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
+        target_chat = uid_or_err if (uid_or_err and uid_or_err != "local") else ((self.m._backup_targets() or [None])[0])
+        if not target_chat:
+            return web.json_response({"ok": False, "error": "چت مقصد برای ارسال فایل مشخص نیست"}, status=400)
+        try:
+            await self.m.notifier.send_document(
+                target_chat,
+                filename,
+                html_doc.encode("utf-8"),
+                f"📄 {esc(truncate(doc_title, 180))}",
+                content_type="text/html",
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+        return web.json_response({"ok": True, "id": event_id, "filename": filename, "sent_to_chat": True})
+
+    def _build_export_bundle(self, *, redact: bool = True) -> tuple[str, dict, int]:
         specs = [
             redact_watch_spec(record.spec) if redact else dict(record.spec)
             for record in self.m.registry.records()
         ]
         stamp = time.strftime("%Y%m%d-%H%M")
         bundle = {"exported": format_ts(time.time(), self.m.tz), "watches": specs}
+        return f"watches-{stamp}.json", bundle, len(specs)
+
+    async def handle_export(self, request: web.Request) -> web.Response:
+        """Export all watch definitions as a portable JSON bundle (redacting proxy/auth secrets by default)."""
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        redact = request.query.get("redact", "1") != "0"
+        filename, bundle, count = self._build_export_bundle(redact=redact)
+        dl_token = make_download_token(miniapp_secret(self.m.store), uid_or_err or "local", "export_watches")
         return web.json_response({
             "ok": True,
-            "count": len(specs),
-            "filename": f"watches-{stamp}.json",
+            "count": count,
+            "filename": filename,
+            "download_url": f"/api/app/export/download?t={dl_token}",
             "bundle": bundle,
         })
+
+    async def handle_export_download(self, request: web.Request) -> web.Response:
+        """Serve the redacted watches JSON backup as an attachment (for Telegram.WebApp.downloadFile)."""
+        err = self._verify_download_request(request, "export_watches")
+        if err is not None:
+            return err
+        filename, bundle, _ = self._build_export_bundle(redact=True)
+        body = json.dumps(bundle, ensure_ascii=False, indent=2)
+        return web.Response(
+            text=body,
+            content_type="application/json",
+            charset="utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "Cache-Control": "private, no-store",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def handle_export_send(self, request: web.Request) -> web.Response:
+        """Fallback for Telegram clients without downloadFile: send the redacted JSON backup to the admin's chat."""
+        csrf_err = _check_csrf(request)
+        if csrf_err:
+            return web.json_response({"ok": False, "error": csrf_err}, status=403)
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        if not hasattr(self.m.notifier, "send_document"):
+            return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
+        target_chat = uid_or_err if (uid_or_err and uid_or_err != "local") else ((self.m._backup_targets() or [None])[0])
+        if not target_chat:
+            return web.json_response({"ok": False, "error": "چت مقصد برای ارسال فایل مشخص نیست"}, status=400)
+        filename, bundle, count = self._build_export_bundle(redact=True)
+        body = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
+        try:
+            await self.m.notifier.send_document(
+                target_chat,
+                filename,
+                body,
+                f"💾 پشتیبان {fa_digits(count)} سایت (JSON).",
+                content_type="application/json",
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+        return web.json_response({"ok": True, "count": count, "filename": filename, "sent_to_chat": True})
 
     async def handle_import(self, request: web.Request) -> web.Response:
         """Import a JSON backup bundle of watches with deduplication and SSRF host validation."""
