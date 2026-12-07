@@ -8,11 +8,14 @@ data/
 *.db
 *.db-shm
 *.db-wal
+*.log
+*.jsonl
 
 # Secrets & local overrides
 .env
 .env.*
 monitor-config.json
+AGENTS.local.md
 *.bak
 *.tmp
 .welle*
