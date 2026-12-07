@@ -974,6 +974,8 @@ class AdminBot:
             await self.handle_channel_action(ctx, chat_id, uid, args, edit=mid)
         elif action == "ai" and args and not args[0].isdigit():
             await self.handle_ai_action(ctx, chat_id, uid, args, edit=mid)
+        elif action in ("aie", "ais", "aidh", "aidm", "aipm", "aip"):
+            await self.handle_ai_ondemand_action(ctx, chat_id, uid, action, args, edit=mid)
         elif action == "sa":
             await self.handle_superadmin_action(ctx, chat_id, uid, args, edit=mid)
         elif action == "enm":
@@ -1476,10 +1478,11 @@ class AdminBot:
                          [("✅ حل شد (ذخیره کوکی)", f"ck:{tok}:ok"), ("❌ لغو چالش", f"cc:{tok}")]]
             rows += [[("🔄 بررسی الان", f"k:{key}"), ("👁 پیش‌نمایش", f"v:{key}")],
                      [("📸 عکس صفحه", f"ss:{key}"), ("🧪 تست دسترسی", f"dg:{key}")],
-                     [("📦 دانلود کل سایت (ZIP)", f"zip:{key}"), ("📜 تاریخچه", f"h:{key}")],
-                     [("📢 کانال مقصد", f"sc:{key}"), ("🍪 ارسال کوکی", f"cku:{key}")],
-                     [("✏️ ویرایش", f"e:{key}"), ("🧹 ریست حافظه", f"rs:{key}")],
-                     [("▶️ ادامهٔ پایش" if not record.watch.enabled else "⏸ توقف", f"t:{key}"), ("🗑 حذف", f"d:{key}")]]
+                     [("📦 دانلود کل سایت (ZIP)", f"zip:{key}"), ("✨ تحلیل با AI", f"ais:{key}")],
+                     [("📜 تاریخچه", f"h:{key}"), ("📢 کانال مقصد", f"sc:{key}")],
+                     [("🍪 ارسال کوکی", f"cku:{key}"), ("✏️ ویرایش", f"e:{key}")],
+                     [("🧹 ریست حافظه", f"rs:{key}"), ("▶️ ادامهٔ پایش" if not record.watch.enabled else "⏸ توقف", f"t:{key}")],
+                     [("🗑 حذف", f"d:{key}")]]
             if self._is_superadmin(owner):
                 rows.insert(-1, [("🌐 تست IP خروجی", f"eip:{key}")])
         else:
@@ -1642,6 +1645,7 @@ class AdminBot:
             lines.append("هنوز رویدادی ثبت نشده است.")
         buttons = []
         full_buttons = []
+        ai_buttons = []
         for row in rows:
             mark = STATUS_MARKS.get(row["status"], "")
             lines.append(f"• {format_short(row['created'], self.m.tz)} — {KIND_NAMES.get(row['kind'], row['kind'])}: "
@@ -1650,15 +1654,19 @@ class AdminBot:
                 buttons.append((f"📄 #{fa_digits(row['id'])}", f"+r:{row['id']}"))
             if row["kind"] in DIGESTABLE and len(full_buttons) < 3:
                 full_buttons.append((f"📋 #{fa_digits(row['id'])}", f"+fd:{row['id']}"))
+            if row["kind"] in DIGESTABLE and len(ai_buttons) < 3:
+                ai_buttons.append((f"✨ AI #{fa_digits(row['id'])}", f"aie:{row['id']}"))
         if buttons:
             lines += ["", "برای دیدن گزارش کامل هر رویداد، دکمه‌اش را بزنید."]
         if full_buttons:
-            lines.append("📋 دکمه‌های پایین = diff کامل (فایل HTML).")
+            lines.append("📋 دکمه‌های پایین = diff کامل (فایل HTML) · ✨ = تحلیل هوشمند با AI.")
         if any(row["status"] == "filtered" for row in rows):
             lines.append("🔇 = به خاطر نداشتن کلمهٔ کلیدی ارسال نشد")
         markup_rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
         if full_buttons:
             markup_rows += [full_buttons[i:i + 3] for i in range(0, len(full_buttons), 3)]
+        if ai_buttons:
+            markup_rows += [ai_buttons[i:i + 3] for i in range(0, len(ai_buttons), 3)]
         markup_rows.append([("⬅️ بازگشت به کارت", f"c:{key}")])
         await self._show(chat_id, "\n".join(lines), kb(*markup_rows), edit)
 
@@ -3663,3 +3671,144 @@ class AdminBot:
             rows.append([("🗑 حذف کلید API", "ai:kd")])
         rows.append([("⬅️ تنظیمات", "st"), ("🏠 داشبورد", "m")])
         await self._show(chat_id, "\n".join(lines), kb(*rows), edit)
+
+    async def handle_ai_ondemand_action(
+        self, ctx: _Callback, chat_id: str, uid: str, action: str, args: list[str], edit: int | None = None
+    ) -> None:
+        from .ai_gemini import (
+            ai_config_fingerprint, analyze_event, analyze_site_snapshot,
+            chunk_telegram_html, render_ai_html_document,
+        )
+        from .miniapp import miniapp_secret
+        owner = self._owner(chat_id, uid)
+        actor = self._actor(owner)
+        if actor is not None and not actor.effective_limits().allow_ai:
+            await ctx.ack("⛔ دسترسی به هوش مصنوعی غیرفعال است", alert=True)
+            return
+        secret = miniapp_secret(self.m.store)
+        http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+
+        if action in ("aie", "ais"):
+            cfg = self.m.store.get_user_ai_config(owner, secret)
+            if not cfg.api_key:
+                await ctx.ack("⚠️ ابتدا کلید Gemini API را در تنظیمات ثبت کنید", alert=True)
+                await self.show_ai_settings(chat_id, owner, edit=edit)
+                return
+            await ctx.ack("✨ در حال تحلیل با Gemini…")
+            if action == "aie" and args and args[0].isdigit():
+                eid = int(args[0])
+                owner_f = None if self._use_legacy_scope(owner) else owner
+                row = self.m.store.get_event(eid, owner_id=owner_f)
+                if row is None:
+                    await self.tg.send_text(chat_id, "❌ رویداد یافت نشد.")
+                    return
+                fp = ai_config_fingerprint(cfg, f"ev:{eid}")
+                saved = self.m.store.get_latest_ai_analysis(owner, "event", str(eid), fingerprint=fp)
+                if saved is None:
+                    rec = self.m.registry.get(watch_id=row["watch_id"], all_owners=True)
+                    w_label = rec.label if rec is not None else str(row["watch_id"] or "")
+                    w_url = (rec.watch.page_url if (rec and rec.watch) else "") or str(row["url"] or "")
+                    res = await analyze_event(http_sess, cfg, event=row, watch_label=w_label, watch_url=w_url)
+                    if not res.ok:
+                        await self.tg.send_text(chat_id, f"❌ تحلیل AI ناموفق بود:\n{esc(res.error)}")
+                        return
+                    saved = self.m.store.save_ai_analysis(
+                        owner, "event", str(eid),
+                        fingerprint=fp, title=f"تحلیل رویداد #{eid} — {w_label}",
+                        model=res.model, markdown=res.markdown, telegram_html=res.telegram_html,
+                        truncated=res.truncated, meta={"watch_id": str(row["watch_id"] or ""), "url": w_url},
+                    )
+            elif action == "ais" and args and args[0].isdigit():
+                skey = int(args[0])
+                record = self._record(skey, uid=owner)
+                if record is None or record.watch is None:
+                    await self.tg.send_text(chat_id, "❌ سایت یافت نشد.")
+                    return
+                ws = self.m.store.watch_state(record.id)
+                total_pages = int(self.m.store.page_counts().get(record.id, 0) or 0)
+                fp = ai_config_fingerprint(cfg, f"site:{record.id}:{ws.get('last_ok') or 0}:{ws.get('last_crawl') or 0}:{total_pages}")
+                saved = self.m.store.get_latest_ai_analysis(owner, "site", record.id, fingerprint=fp)
+                if saved is None:
+                    owner_f = None if self._use_legacy_scope(owner) else owner
+                    evs = self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_f)
+                    pages_iter = self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)
+                    res = await analyze_site_snapshot(
+                        http_sess, cfg, watch=record.watch, pages_iter=pages_iter,
+                        latest_events=evs, total_pages=total_pages,
+                    )
+                    if not res.ok:
+                        await self.tg.send_text(chat_id, f"❌ تحلیل AI ناموفق بود:\n{esc(res.error)}")
+                        return
+                    saved = self.m.store.save_ai_analysis(
+                        owner, "site", record.id,
+                        fingerprint=fp, title=f"گزارش جامع AI — {record.label}",
+                        model=res.model, markdown=res.markdown, telegram_html=res.telegram_html,
+                        truncated=res.truncated,
+                        meta={"watch_id": record.id, "url": record.watch.page_url,
+                              "pages_included": res.pages_included, "pages_total": res.pages_total},
+                    )
+            else:
+                return
+            aid = int(saved["id"])
+            full_html = f"✨ <b>{esc(saved['title'])}</b>\n" + RULE + "\n" + (saved["telegram_html"] or esc(saved["markdown"]))
+            chunks = chunk_telegram_html(full_html, limit=3900)
+            action_kb = kb(
+                [("📄 فایل HTML", f"aidh:{aid}"), ("📝 فایل MD", f"aidm:{aid}")],
+                [("📢 ارسال به کانال…", f"aipm:{aid}"), ("🏠 داشبورد", "m")],
+            )
+            for idx, ch_txt in enumerate(chunks):
+                await self.tg.send_text(chat_id, ch_txt, reply_markup=(action_kb if idx == len(chunks) - 1 else None))
+            return
+
+        if action in ("aidh", "aidm") and args and args[0].isdigit():
+            aid = int(args[0])
+            saved = self.m.store.get_ai_analysis(aid, owner_id=owner)
+            if saved is None:
+                await ctx.ack("❌ تحلیل یافت نشد", alert=True)
+                return
+            await ctx.ack("📤 در حال ارسال فایل…")
+            if action == "aidm":
+                fname = f"ai-report-{aid}.md"
+                raw = f"# {saved['title']}\n\n{saved['markdown']}".encode("utf-8")
+            else:
+                fname = f"ai-report-{aid}.html"
+                raw = render_ai_html_document(
+                    saved["title"], saved["markdown"],
+                    meta={"مدل": saved["model"], "آدرس": str((saved.get("meta") or {}).get("url") or "")},
+                ).encode("utf-8")
+            await self.tg.send_document(chat_id, fname, raw, caption=f"✨ <b>{esc(truncate(saved['title'], 180))}</b>")
+            return
+
+        if action == "aipm" and args and args[0].isdigit():
+            aid = int(args[0])
+            saved = self.m.store.get_ai_analysis(aid, owner_id=owner)
+            if saved is None:
+                await ctx.ack("❌ تحلیل یافت نشد", alert=True)
+                return
+            chans = [c for c in self.m.store.list_user_channels(owner) if c.get("enabled", 1)]
+            rows = [[(f"📢 {truncate(c['title'] or c['chat_id'], 34)}", f"aip:{aid}:{c['id']}")] for c in chans]
+            if not rows:
+                await ctx.ack("⚠️ هیچ کانال فعالی متصل نیست", alert=True)
+                return
+            rows.append([("❌ انصراف", "m")])
+            await self._show(chat_id, f"📢 <b>انتخاب کانال مقصد برای انتشار:</b>\n{esc(saved['title'])}", kb(*rows), edit)
+            return
+
+        if action == "aip" and len(args) >= 2 and args[0].isdigit() and args[1].isdigit():
+            aid, ch_row_id = int(args[0]), int(args[1])
+            saved = self.m.store.get_ai_analysis(aid, owner_id=owner)
+            if saved is None:
+                await ctx.ack("❌ تحلیل یافت نشد", alert=True)
+                return
+            ch = next((c for c in self.m.store.list_user_channels(owner) if int(c["id"]) == ch_row_id and c.get("enabled", 1)), None)
+            if ch is None:
+                await ctx.ack("⛔ کانال معتبر نیست", alert=True)
+                return
+            await ctx.ack("📢 در حال انتشار در کانال…")
+            full_html = f"✨ <b>{esc(saved['title'])}</b>\n\n" + (saved["telegram_html"] or esc(saved["markdown"]))
+            for ch_txt in chunk_telegram_html(full_html, limit=3900):
+                try:
+                    await self.tg.send_text(ch["chat_id"], ch_txt)
+                except Exception:
+                    await self.tg.send_text(ch["chat_id"], re.sub(r"<[^>]+>", "", ch_txt), parse_mode=None)
+            await self.tg.send_text(chat_id, f"✅ گزارش هوشمند در کانال «<b>{esc(ch['title'] or ch['chat_id'])}</b>» منتشر شد.")

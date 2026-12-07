@@ -63,6 +63,20 @@ class AiResult:
     truncated: bool = False
     error: str = ""
     error_code: str = ""  # auth | quota | timeout | network | bad_request | empty
+    pages_included: int = 0
+    pages_total: int = 0
+
+
+def ai_config_fingerprint(cfg: AiUserConfig, extra: str = "") -> str:
+    """Stable short hash of AI settings + optional source state for cache lookups."""
+    raw = "|".join([
+        str(cfg.model or ""),
+        str(cfg.language or ""),
+        str(cfg.style or ""),
+        str(cfg.custom_prompt or ""),
+        str(extra or ""),
+    ])
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def validate_model_name(model: str) -> str:
@@ -523,4 +537,167 @@ async def test_api_key(
         user_content="ping",
         timeout_s=20.0,
         max_output_tokens=16,
+    )
+
+
+def _strip_html_tags(raw: str) -> str:
+    txt = re.sub(r"<br\s*/?>", "\n", str(raw or ""), flags=re.I)
+    txt = re.sub(r"<[^>]+>", "", txt)
+    return html_lib.unescape(txt).strip()
+
+
+def _format_snapshot_text(snapshot_raw: str) -> str:
+    raw = str(snapshot_raw or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("{") or raw.startswith("["):
+        import json
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                lines = obj.get("lines")
+                if isinstance(lines, list):
+                    return "\n".join(str(x) for x in lines if x)
+                text = obj.get("text")
+                if isinstance(text, str):
+                    return text
+            elif isinstance(obj, list):
+                return "\n".join(str(x) for x in obj[:200])
+        except Exception:
+            pass
+    return raw
+
+
+async def analyze_event(
+    session: aiohttp.ClientSession | None,
+    cfg: AiUserConfig,
+    *,
+    event: dict | Any,
+    watch_label: str = "",
+    watch_url: str = "",
+    timeout_s: float = 45.0,
+) -> AiResult:
+    """Analyze & organize a single change event with Gemini using strict input truncation."""
+    import json
+    payload_raw = event["payload"] if hasattr(event, "__getitem__") else ""
+    try:
+        payload = json.loads(payload_raw) if isinstance(payload_raw, str) else (payload_raw or {})
+    except Exception:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    summary = str(event["summary"] or "") if hasattr(event, "__getitem__") else ""
+    ev_url = str(event["url"] or watch_url or "") if hasattr(event, "__getitem__") else str(watch_url or "")
+    header = _strip_html_tags(str(payload.get("header") or ""))
+    blocks = [_strip_html_tags(str(b)) for b in (payload.get("blocks") or []) if b]
+    parts = [
+        f"سایت: {watch_label or 'نامشخص'}",
+        f"آدرس: {ev_url}",
+    ]
+    if summary:
+        parts.append(f"خلاصهٔ اولیه: {summary}")
+    if header:
+        parts.append(f"سرتیتر:\n{header}")
+    if blocks:
+        parts.append("جزئیات تغییرات:\n" + "\n---\n".join(blocks))
+    raw_content = "\n\n".join(parts)
+    wrapped, truncated = wrap_untrusted_data(raw_content, max_chars=MAX_EVENT_INPUT_CHARS)
+    system_text = build_system_instruction(cfg, mode="event")
+    return await call_gemini(
+        session,
+        cfg,
+        system_text=system_text,
+        user_content=wrapped,
+        timeout_s=timeout_s,
+        max_output_tokens=2048,
+        truncated=truncated,
+    )
+
+
+async def analyze_site_snapshot(
+    session: aiohttp.ClientSession | None,
+    cfg: AiUserConfig,
+    *,
+    watch: Any,
+    pages_iter,
+    latest_events: list | None = None,
+    total_pages: int = 0,
+    timeout_s: float = 45.0,
+) -> AiResult:
+    """Stream stored pages up to `MAX_SITE_INPUT_CHARS` (anti-OOM) and produce an organized site report."""
+    w_label = getattr(watch, "label", "") or getattr(watch, "name", "") or getattr(watch, "id", "") or "سایت"
+    w_url = getattr(watch, "page_url", "") or getattr(watch, "url", "")
+    buf: list[str] = [f"سایت: {w_label}\nآدرس اصلی: {w_url}"]
+    used_chars = len(buf[0])
+    pages_included = 0
+    seen_total = 0
+    truncated = False
+
+    if latest_events:
+        ev_lines = []
+        for ev in latest_events[:5]:
+            s = str(ev["summary"] or "").strip() if hasattr(ev, "__getitem__") else str(ev)
+            if s:
+                ev_lines.append(f"- {s[:240]}")
+        if ev_lines:
+            ev_sec = "آخرین رویدادها:\n" + "\n".join(ev_lines)
+            buf.append(ev_sec)
+            used_chars += len(ev_sec) + 2
+
+    for page_url, page_title, snapshot_raw, _last_changed in pages_iter:
+        seen_total += 1
+        if used_chars >= MAX_SITE_INPUT_CHARS:
+            truncated = True
+            if total_pages > 0:
+                break
+            continue
+        text = _format_snapshot_text(snapshot_raw)
+        if not text:
+            continue
+        header = f"=== صفحه: {page_title or page_url}\nURL: {page_url} ===\n"
+        remaining = MAX_SITE_INPUT_CHARS - used_chars - len(header) - 4
+        if remaining <= 80:
+            truncated = True
+            if total_pages > 0:
+                break
+            continue
+        if len(text) > remaining:
+            text = text[:remaining] + "\n[...]"
+            truncated = True
+        entry = header + text
+        buf.append(entry)
+        used_chars += len(entry) + 2
+        pages_included += 1
+
+    final_total = max(int(total_pages or 0), seen_total, pages_included)
+    if pages_included == 0 and not latest_events:
+        return AiResult(
+            ok=False, error="هنوز محتوایی برای این سایت ذخیره نشده است.",
+            error_code="empty", pages_included=0, pages_total=final_total,
+        )
+    if pages_included < final_total:
+        truncated = True
+    raw_content = "\n\n".join(buf)
+    wrapped, wrap_trunc = wrap_untrusted_data(raw_content, max_chars=MAX_SITE_INPUT_CHARS)
+    system_text = build_system_instruction(cfg, mode="site")
+    res = await call_gemini(
+        session,
+        cfg,
+        system_text=system_text,
+        user_content=wrapped,
+        timeout_s=timeout_s,
+        max_output_tokens=2048,
+        truncated=(truncated or wrap_trunc),
+    )
+    return AiResult(
+        ok=res.ok,
+        markdown=res.markdown,
+        telegram_html=res.telegram_html,
+        model=res.model,
+        elapsed_s=res.elapsed_s,
+        truncated=(truncated or wrap_trunc or res.truncated),
+        error=res.error,
+        error_code=res.error_code,
+        pages_included=pages_included,
+        pages_total=final_total,
     )

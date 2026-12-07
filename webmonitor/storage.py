@@ -139,6 +139,21 @@ CREATE TABLE IF NOT EXISTS invite_codes (
     expires_at REAL,
     created    REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS ai_analyses (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id      TEXT NOT NULL,
+    source_kind   TEXT NOT NULL,
+    source_id     TEXT NOT NULL,
+    fingerprint   TEXT NOT NULL DEFAULT '',
+    title         TEXT NOT NULL,
+    model         TEXT NOT NULL,
+    markdown      TEXT NOT NULL,
+    telegram_html TEXT NOT NULL,
+    truncated     INTEGER NOT NULL DEFAULT 0,
+    meta_json     TEXT NOT NULL DEFAULT '{}',
+    created       REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ai_analyses_owner_src ON ai_analyses(owner_id, source_kind, source_id, created DESC);
 """
 
 _WATCH_COLUMNS = {
@@ -970,6 +985,142 @@ class Store:
             self.set_user_setting(uid, "ai_auto_curate", "on" if auto_curate_enabled else "off")
         return self.get_user_ai_config(uid, secret)
 
+    # ------------------------------------------------------------------ AI analyses cache (per-owner)
+
+    @staticmethod
+    def _row_to_ai_analysis(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        try:
+            meta = json.loads(row["meta_json"] or "{}")
+            if not isinstance(meta, dict):
+                meta = {}
+        except Exception:
+            meta = {}
+        return {
+            "id": int(row["id"]),
+            "owner_id": str(row["owner_id"]),
+            "source_kind": str(row["source_kind"]),
+            "source_id": str(row["source_id"]),
+            "fingerprint": str(row["fingerprint"] or ""),
+            "title": str(row["title"] or ""),
+            "model": str(row["model"] or ""),
+            "markdown": str(row["markdown"] or ""),
+            "telegram_html": str(row["telegram_html"] or ""),
+            "truncated": bool(row["truncated"]),
+            "meta": meta,
+            "created": float(row["created"] or 0.0),
+        }
+
+    def save_ai_analysis(
+        self,
+        owner_id: str,
+        source_kind: str,
+        source_id: str,
+        *,
+        fingerprint: str = "",
+        title: str = "",
+        model: str = "",
+        markdown: str = "",
+        telegram_html: str = "",
+        truncated: bool = False,
+        meta: dict | None = None,
+        max_keep: int = 50,
+    ) -> dict:
+        uid = str(owner_id or "").strip()
+        if not uid:
+            raise ValueError("owner_id is required")
+        now = time.time()
+        meta_s = json.dumps(meta or {}, ensure_ascii=False)
+        with self._lock:
+            with self.conn:
+                cur = self.conn.execute(
+                    """
+                    INSERT INTO ai_analyses
+                        (owner_id, source_kind, source_id, fingerprint, title, model, markdown, telegram_html, truncated, meta_json, created)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (uid, str(source_kind), str(source_id), str(fingerprint or ""), str(title or ""),
+                     str(model or ""), str(markdown or ""), str(telegram_html or ""),
+                     1 if truncated else 0, meta_s, now),
+                )
+                aid = cur.lastrowid
+                keep = max(1, int(max_keep))
+                self.conn.execute(
+                    """
+                    DELETE FROM ai_analyses
+                    WHERE owner_id = ? AND id NOT IN (
+                        SELECT id FROM ai_analyses WHERE owner_id = ? ORDER BY created DESC, id DESC LIMIT ?
+                    )
+                    """,
+                    (uid, uid, keep),
+                )
+            row = self.conn.execute("SELECT * FROM ai_analyses WHERE id = ?", (aid,)).fetchone()
+        return self._row_to_ai_analysis(row)  # type: ignore[return-value]
+
+    def get_latest_ai_analysis(
+        self,
+        owner_id: str,
+        source_kind: str,
+        source_id: str,
+        *,
+        fingerprint: str | None = None,
+    ) -> dict | None:
+        uid = str(owner_id or "").strip()
+        with self._lock:
+            if fingerprint is not None:
+                row = self.conn.execute(
+                    """
+                    SELECT * FROM ai_analyses
+                    WHERE owner_id = ? AND source_kind = ? AND source_id = ? AND fingerprint = ?
+                    ORDER BY created DESC, id DESC LIMIT 1
+                    """,
+                    (uid, str(source_kind), str(source_id), str(fingerprint)),
+                ).fetchone()
+            else:
+                row = self.conn.execute(
+                    """
+                    SELECT * FROM ai_analyses
+                    WHERE owner_id = ? AND source_kind = ? AND source_id = ?
+                    ORDER BY created DESC, id DESC LIMIT 1
+                    """,
+                    (uid, str(source_kind), str(source_id)),
+                ).fetchone()
+        return self._row_to_ai_analysis(row)
+
+    def get_ai_analysis(self, analysis_id: int, *, owner_id: str) -> dict | None:
+        uid = str(owner_id or "").strip()
+        if not uid:
+            return None
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT * FROM ai_analyses WHERE id = ? AND owner_id = ?",
+                (int(analysis_id), uid),
+            ).fetchone()
+        return self._row_to_ai_analysis(row)
+
+    def iter_pages_for_ai(self, watch_id: str, *, primary_url: str = ""):
+        """Yield `(url, title, snapshot, last_changed)` ordered by primary URL first then most recently changed."""
+        with self._lock:
+            rows = self.conn.execute(
+                """
+                SELECT url, title, snapshot, last_changed
+                FROM pages
+                WHERE watch_id = ?
+                ORDER BY CASE WHEN url = ? THEN 0 ELSE 1 END,
+                         COALESCE(last_changed, 0) DESC,
+                         COALESCE(last_seen, 0) DESC
+                """,
+                (watch_id, str(primary_url or "")),
+            ).fetchall()
+        for row in rows:
+            yield (
+                str(row["url"] or ""),
+                str(row["title"] or ""),
+                str(row["snapshot"] or ""),
+                float(row["last_changed"] or 0.0),
+            )
+
     def all_user_settings(self, owner_id: str) -> dict[str, str]:
         with self._lock:
             rows = self.conn.execute(
@@ -1177,6 +1328,7 @@ class Store:
                     for table in ("pages", "seen_items", "watch_state", "events"):
                         cur = self.conn.execute(f"DELETE FROM {table}")
                         counts[table] = max(0, cur.rowcount or 0)
+                    self.conn.execute("DELETE FROM ai_analyses")
                     like_clauses = " OR ".join("key LIKE ?" for _ in _WATCH_SETTING_PREFIXES)
                     params = [f"{prefix}%" for prefix in _WATCH_SETTING_PREFIXES]
                     cur = self.conn.execute(f"DELETE FROM settings WHERE {like_clauses}", params)
@@ -1202,6 +1354,7 @@ class Store:
                     else:
                         cur_ev = self.conn.execute("DELETE FROM events WHERE owner_id = ?", (scoped,))
                         counts["events"] = max(0, cur_ev.rowcount or 0)
+                    self.conn.execute("DELETE FROM ai_analyses WHERE owner_id = ?", (scoped,))
             try:
                 self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.Error:
@@ -1246,6 +1399,7 @@ class Store:
                     for table in ("pages", "seen_items", "watch_state", "events"):
                         cur = self.conn.execute(f"DELETE FROM {table}")
                         counts[table] = max(0, cur.rowcount or 0)
+                    self.conn.execute("DELETE FROM ai_analyses")
                     cur_set = self.conn.execute("DELETE FROM settings WHERE key != 'miniapp_secret'")
                     counts["settings"] = max(0, cur_set.rowcount or 0)
                     self.conn.execute("DELETE FROM user_settings")
@@ -1289,10 +1443,12 @@ class Store:
                     else:
                         cur_ev = self.conn.execute("DELETE FROM events WHERE owner_id = ?", (scoped,))
                         counts["events"] = max(0, cur_ev.rowcount or 0)
+                    self.conn.execute("DELETE FROM ai_analyses WHERE owner_id = ?", (scoped,))
                     cur_ch = self.conn.execute("DELETE FROM user_channels WHERE owner_id = ?", (scoped,))
                     counts["channels_removed"] = max(0, cur_ch.rowcount or 0)
                     cur_us = self.conn.execute("DELETE FROM user_settings WHERE owner_id = ?", (scoped,))
                     counts["settings"] = max(0, cur_us.rowcount or 0)
+                    self.conn.execute("DELETE FROM ai_analyses WHERE owner_id = ?", (scoped,))
                     if disconnect_channels:
                         self.conn.execute(
                             "INSERT INTO user_settings (owner_id, key, value) VALUES (?, 'channels_disconnected', 'on') "

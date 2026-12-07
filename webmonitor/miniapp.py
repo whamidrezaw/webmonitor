@@ -19,6 +19,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import secrets
 import time
 from collections import Counter
@@ -30,7 +31,8 @@ from aiohttp import web
 from . import netguard
 from .ai_gemini import (
     ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, DEFAULT_GEMINI_MODEL,
-    MAX_CUSTOM_PROMPT_CHARS, mask_api_key, test_api_key, validate_model_name,
+    MAX_CUSTOM_PROMPT_CHARS, ai_config_fingerprint, analyze_event, analyze_site_snapshot,
+    chunk_telegram_html, mask_api_key, render_ai_html_document, test_api_key, validate_model_name,
 )
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
@@ -251,6 +253,11 @@ class MiniApp:
         app.router.add_get("/api/app/ai/config", self.handle_ai_config_get)
         app.router.add_post("/api/app/ai/config", self.handle_ai_config_set)
         app.router.add_post("/api/app/ai/test", self.handle_ai_test)
+        app.router.add_post("/api/app/ai/analyze-event/{event_id}", self.handle_ai_analyze_event)
+        app.router.add_post("/api/app/ai/analyze-site/{key}", self.handle_ai_analyze_site)
+        app.router.add_get("/api/app/ai/analyses/{id}/download", self.handle_ai_analysis_download)
+        app.router.add_post("/api/app/ai/analyses/{id}/send-file", self.handle_ai_analysis_send_file)
+        app.router.add_post("/api/app/ai/analyses/{id}/publish", self.handle_ai_analysis_publish)
         app.router.add_get("/api/app/admin/overview", self.handle_admin_overview)
         app.router.add_post("/api/app/admin/registration-mode", self.handle_admin_registration_mode)
         app.router.add_post("/api/app/admin/settings", self.handle_admin_settings)
@@ -2713,6 +2720,275 @@ class MiniApp:
             "elapsed_s": res.elapsed_s,
             "message": f"✅ اتصال به Gemini ({res.model}) برقرار است ({res.elapsed_s} ثانیه)",
         })
+
+    def _serialize_ai_analysis(self, row: dict, uid: str, *, cached: bool = False) -> dict:
+        aid = int(row["id"])
+        secret = miniapp_secret(self.m.store)
+        tok_html = make_download_token(secret, uid or "local", f"ai_analysis:{aid}:html")
+        tok_md = make_download_token(secret, uid or "local", f"ai_analysis:{aid}:md")
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        return {
+            "id": aid,
+            "source_kind": row.get("source_kind", ""),
+            "source_id": row.get("source_id", ""),
+            "title": row.get("title", ""),
+            "model": row.get("model", ""),
+            "markdown": row.get("markdown", ""),
+            "html_preview": row.get("telegram_html", ""),
+            "truncated": bool(row.get("truncated")),
+            "cached": bool(cached),
+            "created": row.get("created", 0.0),
+            "created_human": fa_datetime(row["created"], self.m.tz) if row.get("created") else "—",
+            "pages_included": int(meta.get("pages_included", 0) or 0),
+            "pages_total": int(meta.get("pages_total", 0) or 0),
+            "download_html_url": f"/api/app/ai/analyses/{aid}/download?format=html&t={tok_html}",
+            "download_md_url": f"/api/app/ai/analyses/{aid}/download?format=md&t={tok_md}",
+            "filename_html": f"ai-report-{aid}.html",
+            "filename_md": f"ai-report-{aid}.md",
+        }
+
+    def _require_ai_ready(self, uid: str, actor: TenantUser | None):
+        if actor is not None and not actor.effective_limits().allow_ai:
+            return None, web.json_response({"ok": False, "error": "دسترسی به هوش مصنوعی برای حساب شما غیرفعال است"}, status=403)
+        cfg = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+        if not cfg.api_key:
+            return None, web.json_response(
+                {"ok": False, "error": "ابتدا کلید Gemini API شخصی خود را در بخش «⚙️ تنظیمات کلی ← 🤖 هوش مصنوعی» ثبت کنید."},
+                status=400,
+            )
+        return cfg, None
+
+    async def handle_ai_analyze_event(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        cfg, ai_err = self._require_ai_ready(uid, actor)
+        if ai_err is not None:
+            return ai_err
+        try:
+            event_id = int(request.match_info["event_id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ رویداد نامعتبر است"}, status=400)
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        row = self.m.store.get_event(event_id, owner_id=owner_filter)
+        if row is None:
+            return web.json_response({"ok": False, "error": "رویداد یافت نشد"}, status=404)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        force_refresh = bool(data.get("force_refresh"))
+        fp = ai_config_fingerprint(cfg, f"ev:{event_id}")
+        if not force_refresh:
+            cached = self.m.store.get_latest_ai_analysis(uid, "event", str(event_id), fingerprint=fp)
+            if cached is not None:
+                return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
+        rec = self.m.registry.get(watch_id=row["watch_id"], all_owners=True)
+        w_label = rec.label if rec is not None else str(row["watch_id"] or "")
+        w_url = (rec.watch.page_url if (rec and rec.watch) else "") or str(row["url"] or "")
+        http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+        res = await analyze_event(http_sess, cfg, event=row, watch_label=w_label, watch_url=w_url)
+        if not res.ok:
+            st = 401 if res.error_code == "auth" else (429 if res.error_code == "quota" else 502)
+            return web.json_response({"ok": False, "error": res.error, "error_code": res.error_code}, status=st)
+        title = f"تحلیل رویداد #{event_id} — {w_label}"
+        saved = self.m.store.save_ai_analysis(
+            uid, "event", str(event_id),
+            fingerprint=fp, title=title, model=res.model,
+            markdown=res.markdown, telegram_html=res.telegram_html,
+            truncated=res.truncated,
+            meta={"watch_id": str(row["watch_id"] or ""), "watch_label": w_label, "url": w_url},
+        )
+        return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(saved, uid, cached=False)})
+
+    async def handle_ai_analyze_site(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        cfg, ai_err = self._require_ai_ready(uid, actor)
+        if ai_err is not None:
+            return ai_err
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید سایت نامعتبر است"}, status=400)
+        record = self._get_scoped_record(key, uid, actor)
+        if record is None or record.watch is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        force_refresh = bool(data.get("force_refresh"))
+        ws = self.m.store.watch_state(record.id)
+        total_pages = int(self.m.store.page_counts().get(record.id, 0) or 0)
+        state_sig = f"site:{record.id}:{ws.get('last_ok') or 0}:{ws.get('last_crawl') or 0}:{total_pages}"
+        fp = ai_config_fingerprint(cfg, state_sig)
+        if not force_refresh:
+            cached = self.m.store.get_latest_ai_analysis(uid, "site", record.id, fingerprint=fp)
+            if cached is not None:
+                return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        latest_events = self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_filter)
+        pages_iter = self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)
+        http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+        res = await analyze_site_snapshot(
+            http_sess, cfg,
+            watch=record.watch,
+            pages_iter=pages_iter,
+            latest_events=latest_events,
+            total_pages=total_pages,
+        )
+        if not res.ok:
+            st = 422 if res.error_code == "empty" else (401 if res.error_code == "auth" else (429 if res.error_code == "quota" else 502))
+            return web.json_response({"ok": False, "error": res.error, "error_code": res.error_code}, status=st)
+        title = f"گزارش جامع AI — {record.label}"
+        saved = self.m.store.save_ai_analysis(
+            uid, "site", record.id,
+            fingerprint=fp, title=title, model=res.model,
+            markdown=res.markdown, telegram_html=res.telegram_html,
+            truncated=res.truncated,
+            meta={
+                "watch_id": record.id,
+                "watch_label": record.label,
+                "url": record.watch.page_url,
+                "pages_included": res.pages_included,
+                "pages_total": res.pages_total,
+            },
+        )
+        return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(saved, uid, cached=False)})
+
+    def _render_ai_download_bytes(self, row: dict, fmt: str) -> tuple[str, str, bytes]:
+        aid = int(row["id"])
+        if fmt == "md":
+            header = f"# {row.get('title') or 'گزارش هوشمند AI'}\n\n"
+            text = header + str(row.get("markdown") or "")
+            return f"ai-report-{aid}.md", "text/markdown; charset=utf-8", text.encode("utf-8")
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        doc = render_ai_html_document(
+            row.get("title") or "گزارش هوشمند AI",
+            row.get("markdown") or "",
+            meta={
+                "مدل": row.get("model") or "",
+                "زمان": fa_datetime(row["created"], self.m.tz) if row.get("created") else "",
+                "آدرس": str(meta.get("url") or ""),
+            },
+        )
+        return f"ai-report-{aid}.html", "text/html; charset=utf-8", doc.encode("utf-8")
+
+    async def handle_ai_analysis_download(self, request: web.Request) -> web.Response:
+        try:
+            aid = int(request.match_info["id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ تحلیل نامعتبر است"}, status=400)
+        fmt = str(request.query.get("format") or "html").strip().lower()
+        if fmt not in ("html", "md"):
+            fmt = "html"
+        tok = (request.query.get("t") or "").strip()
+        tok_uid = verify_download_token(tok, miniapp_secret(self.m.store), f"ai_analysis:{aid}:{fmt}") if tok else None
+        if not tok_uid:
+            return web.json_response({"ok": False, "error": "لینک دانلود نامعتبر یا منقضی شده است"}, status=403)
+        row = self.m.store.get_ai_analysis(aid, owner_id=tok_uid)
+        if row is None:
+            return web.json_response({"ok": False, "error": "تحلیل یافت نشد"}, status=404)
+        filename, ctype, data = self._render_ai_download_bytes(row, fmt)
+        headers = {
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        }
+        if fmt == "html":
+            headers["Content-Security-Policy"] = "sandbox"
+        return web.Response(body=data, content_type=ctype.split(";")[0], charset="utf-8", headers=headers)
+
+    async def handle_ai_analysis_send_file(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        try:
+            aid = int(request.match_info["id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ تحلیل نامعتبر است"}, status=400)
+        row = self.m.store.get_ai_analysis(aid, owner_id=uid)
+        if row is None:
+            return web.json_response({"ok": False, "error": "تحلیل یافت نشد"}, status=404)
+        try:
+            data = await request.json()
+            fmt = str((data or {}).get("format") or "html").strip().lower()
+        except Exception:
+            fmt = "html"
+        if fmt not in ("html", "md"):
+            fmt = "html"
+        if not hasattr(self.m.notifier, "send_document"):
+            return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
+        target_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
+        if not target_chat:
+            return web.json_response({"ok": False, "error": "چت مقصد مشخص نیست"}, status=400)
+        filename, _, raw_bytes = self._render_ai_download_bytes(row, fmt)
+        try:
+            await self.m.notifier.send_document(
+                target_chat, filename, raw_bytes,
+                caption=f"✨ <b>{esc(truncate(row.get('title') or 'گزارش AI', 180))}</b>",
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"ارسال فایل ناموفق بود: {exc}"}, status=502)
+        return web.json_response({"ok": True, "filename": filename})
+
+    async def handle_ai_analysis_publish(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        try:
+            aid = int(request.match_info["id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ تحلیل نامعتبر است"}, status=400)
+        row = self.m.store.get_ai_analysis(aid, owner_id=uid)
+        if row is None:
+            return web.json_response({"ok": False, "error": "تحلیل یافت نشد"}, status=404)
+        try:
+            data = await request.json()
+            target = str((data or {}).get("target") or "self").strip()
+        except Exception:
+            target = "self"
+        if target == "self":
+            dest_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
+            if not dest_chat:
+                return web.json_response({"ok": False, "error": "چت خصوصی مقصد مشخص نیست"}, status=400)
+        else:
+            ch = self.m.store.get_channel_by_chat_id(target)
+            if ch is None or str(ch["owner_id"]) != uid or not bool(ch["enabled"]):
+                return web.json_response({"ok": False, "error": "کانال مقصد معتبر یا متعلق به حساب شما نیست"}, status=403)
+            dest_chat = str(ch["chat_id"])
+        if not hasattr(self.m.notifier, "send_text"):
+            return web.json_response({"ok": False, "error": "ارسال پیام تلگرام در این حالت فعال نیست"}, status=400)
+        header_line = f"✨ <b>{esc(row.get('title') or 'گزارش هوشمند AI')}</b>\n\n"
+        full_html = header_line + str(row.get("telegram_html") or esc(row.get("markdown") or ""))
+        chunks = chunk_telegram_html(full_html, limit=3900)
+        sent_chunks = 0
+        for ch_text in chunks:
+            try:
+                await self.m.notifier.send_text(dest_chat, ch_text)
+                sent_chunks += 1
+            except Exception as exc:
+                msg = str(exc)
+                if "403" in msg or "Forbidden" in msg:
+                    return web.json_response(
+                        {"ok": False, "error": "ربات مجوز ارسال پیام در این کانال/گروه را ندارد (خطای ۴۰۳)."},
+                        status=403,
+                    )
+                if "parse entities" in msg.lower() or "400" in msg:
+                    plain = re.sub(r"<[^>]+>", "", ch_text)
+                    try:
+                        await self.m.notifier.send_text(dest_chat, plain, parse_mode=None)
+                        sent_chunks += 1
+                        continue
+                    except Exception as exc2:
+                        return web.json_response({"ok": False, "error": f"ارسال به کانال ناموفق بود: {exc2}"}, status=502)
+                return web.json_response({"ok": False, "error": f"ارسال به کانال ناموفق بود: {exc}"}, status=502)
+        return web.json_response({"ok": True, "chunks_sent": sent_chunks, "target": dest_chat})
 
 
 # The page itself (HTML, CSS and JavaScript) lives in miniapp_ui.py.

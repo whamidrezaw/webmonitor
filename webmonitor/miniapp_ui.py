@@ -460,6 +460,15 @@ img.live-shot { width: 100%; border-radius: 10px; border: 1px solid var(--border
   </div>
 </div>
 
+<!-- ON-DEMAND AI RESULT -->
+<div class="modal-backdrop" id="modal-ai-result" role="dialog" aria-modal="true" aria-labelledby="ai-res-title" aria-hidden="true">
+  <div class="modal" style="max-width:660px">
+    <h2 id="ai-res-title">✨ تحلیل هوشمند AI</h2>
+    <div id="ai-res-body"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
+  </div>
+</div>
+
 <!-- COMMAND PALETTE -->
 <div class="modal-backdrop" id="modal-cmd" role="dialog" aria-modal="true" aria-labelledby="cmd-title" aria-hidden="true">
   <div class="modal">
@@ -1150,6 +1159,7 @@ async function runHistorySearch() {
             <span style="display:flex;gap:8px;align-items:center">
               ${ev.url ? `<a href="${safeHref(ev.url)}" target="_blank" rel="noopener">🔗 صفحه</a>` : ""}
               ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button>` : ""}
+              <button class="btn sm" type="button" data-ai-event="${ev.id}">✨ تحلیل AI</button>
             </span>
           </div>
           <div>${sanitizeTelegramHtml(ev.header_html)}</div>
@@ -1361,6 +1371,7 @@ function renderSiteProfile() {
             <div class="ev-foot">
               ${ev.url ? `<a href="${safeHref(ev.url)}" target="_blank" rel="noopener">🔗 باز کردن صفحه</a>` : `<span></span>`}
               ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش کامل HTML</button>` : ""}
+              <button class="btn sm" type="button" data-ai-event="${ev.id}">✨ تحلیل AI</button>
             </div>
           </div>
         </details>`).join("")}
@@ -1506,7 +1517,10 @@ function renderSiteProfile() {
     <div class="panel-box">
       <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
         <h3 style="font-size:15px;margin:0">📂 صفحه‌های کشف‌شده (${fa(subs.length)})</h3>
-        <button class="btn sm primary" type="button" onclick="downloadSiteArchive(${s.key}, this)">📦 دانلود کامل سایت (ZIP)</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn sm" type="button" data-ai-site="${s.key}">✨ تحلیل کل سایت با AI</button>
+          <button class="btn sm primary" type="button" onclick="downloadSiteArchive(${s.key}, this)">📦 دانلود کامل سایت (ZIP)</button>
+        </div>
       </div>
       ${subs.length ? subs.map(p => `
         <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px">
@@ -2574,7 +2588,7 @@ function renderEventsFeed() {
         </div>
         <div style="font-size:12px;line-height:1.6;color:var(--text)">${escHtml(ev.summary || "")}</div>
         ${ev.url ? `<div style="font-size:11px;color:var(--muted);direction:ltr;text-align:left;word-break:break-all;margin-top:2px"><a href="${safeHref(ev.url)}" target="_blank" rel="noopener">${escHtml(ev.url)}</a></div>` : ""}
-        ${ev.has_report ? `<div style="margin-top:6px"><button type="button" class="btn sm" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button></div>` : ""}
+        ${ev.has_report ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn sm" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button><button type="button" class="btn sm" data-ai-event="${ev.id}">✨ تحلیل AI</button></div>` : `<div style="margin-top:6px"><button type="button" class="btn sm" data-ai-event="${ev.id}">✨ تحلیل AI</button></div>`}
       </article>`;
   }).join("");
 }
@@ -3627,6 +3641,158 @@ document.getElementById("admin-modal-body").addEventListener("click", async ev =
 });
 
 document.getElementById("sites-list").innerHTML = `<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>`;
+// ================================================================= ON-DEMAND AI ANALYSIS MODAL (PHASE C)
+let currentAiAnalysis = null;
+let currentAiRequest = null; // {kind: 'event'|'site', id: number}
+
+async function openAiAnalysis(kind, id, forceRefresh = false) {
+  currentAiRequest = {kind, id};
+  currentAiAnalysis = null;
+  const titleEl = document.getElementById("ai-res-title");
+  const bodyEl = document.getElementById("ai-res-body");
+  if (titleEl) titleEl.textContent = kind === "site" ? "✨ تحلیل هوشمند کل سایت" : "✨ تحلیل و مرتب‌سازی رویداد با AI";
+  if (bodyEl) {
+    bodyEl.innerHTML = `<div class="notice info"><div class="grow"><b>⏳ در حال ارسال به Gemini و مرتب‌سازی محتوا…</b><small>ممکن است چند ثانیه زمان ببرد.</small></div></div>`;
+  }
+  openModal("modal-ai-result");
+  haptic("light");
+  try {
+    const endpoint = kind === "site"
+      ? `/api/app/ai/analyze-site/${encodeURIComponent(id)}`
+      : `/api/app/ai/analyze-event/${encodeURIComponent(id)}`;
+    const res = await api(endpoint, {
+      method: "POST",
+      body: JSON.stringify({force_refresh: Boolean(forceRefresh)}),
+    });
+    currentAiAnalysis = res.analysis || null;
+    renderAiResultModal(currentAiAnalysis);
+    haptic("success");
+  } catch (e) {
+    haptic("error");
+    if (bodyEl) {
+      bodyEl.innerHTML = `<div class="notice err"><div class="grow"><b>❌ تحلیل ناموفق بود</b><small>${escHtml(e.message)}</small></div></div>`;
+    }
+  }
+}
+
+function renderAiResultModal(an) {
+  const bodyEl = document.getElementById("ai-res-body");
+  if (!bodyEl || !an) return;
+  const titleEl = document.getElementById("ai-res-title");
+  if (titleEl && an.title) titleEl.textContent = "✨ " + an.title;
+  const badges = [
+    `<span class="badge info" dir="ltr">${escHtml(an.model || "gemini")}</span>`,
+    an.cached ? `<span class="badge neutral">⚡ از کش</span>` : `<span class="badge ok">🆕 تازه</span>`,
+  ];
+  if (an.pages_total > 0) {
+    badges.push(`<span class="badge neutral">📄 ${fa(an.pages_included || 0)} از ${fa(an.pages_total)} صفحه</span>`);
+  }
+  const truncWarn = an.truncated
+    ? `<div class="notice warn" style="margin:8px 0"><div class="grow"><b>ℹ️ بخشی از متن ورودی به دلیل حجم بالا کوتاه شد</b><small>خلاصه بر اساس مهم‌ترین بخش‌ها تولید شده است.</small></div></div>`
+    : "";
+  const chans = (appState && Array.isArray(appState.channels)) ? appState.channels.filter(c => c.enabled) : [];
+  const targetOpts = `<option value="self">💬 چت خصوصی من</option>` + chans.map(c =>
+    `<option value="${escHtml(c.chat_id)}">📢 ${escHtml(c.title || c.chat_id)}</option>`
+  ).join("");
+  const previewHtml = sanitizeTelegramHtml(String(an.html_preview || "").replace(/\n/g, "<br>"));
+  bodyEl.innerHTML = `
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">${badges.join("")}</div>
+    ${truncWarn}
+    <div class="panel-box" style="margin:0 0 10px;background:var(--bg);max-height:46vh;overflow-y:auto;line-height:1.8;font-size:13.5px;word-break:break-word">${previewHtml || escHtml(an.markdown || "")}</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+      <button class="btn sm" type="button" data-ai-res-act="copy">📋 کپی متن</button>
+      <button class="btn sm" type="button" data-ai-res-act="dl_html">📄 دانلود HTML</button>
+      <button class="btn sm" type="button" data-ai-res-act="dl_md">📝 دانلود Markdown</button>
+      <button class="btn sm" type="button" data-ai-res-act="refresh">🔄 تحلیل مجدد</button>
+    </div>
+    <div class="setting-row stack" style="padding:8px 0 0">
+      <div class="setting-info"><b><label for="ai-pub-target">📢 ارسال مستقیم به کانال یا چت</label></b></div>
+      <div class="row-inline">
+        <select class="input" id="ai-pub-target" style="flex:1">${targetOpts}</select>
+        <button class="btn sm primary" type="button" data-ai-res-act="publish">📢 ارسال</button>
+      </div>
+    </div>`;
+}
+
+document.addEventListener("click", ev => {
+  const evBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-ai-event]") : null;
+  if (evBtn) {
+    const eid = parseInt(evBtn.getAttribute("data-ai-event") || "0", 10);
+    if (eid) openAiAnalysis("event", eid, false);
+    return;
+  }
+  const siteBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-ai-site]") : null;
+  if (siteBtn) {
+    const skey = parseInt(siteBtn.getAttribute("data-ai-site") || "0", 10);
+    if (skey) openAiAnalysis("site", skey, false);
+  }
+});
+
+document.getElementById("ai-res-body").addEventListener("click", async ev => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-ai-res-act]") : null;
+  if (!btn || btn.disabled || !currentAiAnalysis) return;
+  const act = btn.getAttribute("data-ai-res-act");
+  const an = currentAiAnalysis;
+  if (act === "copy") {
+    await copyTextSafe(an.markdown || "");
+    return;
+  }
+  if (act === "refresh") {
+    if (currentAiRequest) await openAiAnalysis(currentAiRequest.kind, currentAiRequest.id, true);
+    return;
+  }
+  if (act === "publish") {
+    const sel = document.getElementById("ai-pub-target");
+    const target = sel ? sel.value : "self";
+    if (target !== "self") {
+      const label = sel && sel.options[sel.selectedIndex] ? sel.options[sel.selectedIndex].text : target;
+      const ok = await askConfirm(`این گزارش هوشمند در «${label}» منتشر شود؟`);
+      if (!ok) return;
+    }
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "⏳ ارسال…";
+    haptic("medium");
+    try {
+      const res = await api(`/api/app/ai/analyses/${an.id}/publish`, {
+        method: "POST",
+        body: JSON.stringify({target}),
+      });
+      haptic("success");
+      toast(`✅ با موفقیت ارسال شد (${fa(res.chunks_sent || 1)} پیام)`);
+    } catch (e) {
+      haptic("error");
+      toast("❌ " + e.message);
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = orig; }
+    }
+    return;
+  }
+  if (act === "dl_html" || act === "dl_md") {
+    const fmt = act === "dl_html" ? "html" : "md";
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "⏳…";
+    try {
+      await deliverMiniAppFile({
+        downloadUrl: fmt === "html" ? an.download_html_url : an.download_md_url,
+        filename: fmt === "html" ? (an.filename_html || `ai-report-${an.id}.html`) : (an.filename_md || `ai-report-${an.id}.md`),
+        content: null,
+        mimeType: fmt === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8",
+        sendToChat: () => api(`/api/app/ai/analyses/${an.id}/send-file`, {
+          method: "POST",
+          body: JSON.stringify({format: fmt}),
+        }),
+        browserToast: fmt === "html" ? "📄 فایل HTML دانلود شد" : "📝 فایل Markdown دانلود شد",
+      });
+    } catch (e) {
+      haptic("error");
+      toast("❌ " + e.message);
+    } finally {
+      if (btn.isConnected) { btn.disabled = false; btn.textContent = orig; }
+    }
+  }
+});
 loadState();
 pollTimer = setInterval(() => {
   if (!document.hidden && !currentSiteKey && !authExpired) loadState(true);
