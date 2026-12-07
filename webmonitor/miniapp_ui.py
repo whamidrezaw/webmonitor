@@ -2441,7 +2441,8 @@ function _renderChallengeTimer() {
   const s = Math.max(0, Math.floor(challengeRemaining));
   const m = Math.floor(s / 60);
   const rem = s % 60;
-  el.textContent = `${fa(m)}:${fa(String(rem).padStart(2, "0"))}`;
+  const remStr = String(rem).padStart(2, "0").replace(/\d/g, d => "۰۱۲۳۴۵۶۷۸۹"[d]);
+  el.textContent = `${fa(m)}:${remStr}`;
 }
 async function openChallengeModal(token, label) {
   stopChallengeTimers();

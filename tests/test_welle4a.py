@@ -623,7 +623,7 @@ class ChallengeDialogTests(BrowserCase):
         await pg.wait_for_function("() => document.getElementById('ch-img').src.startsWith('data:image/png')")
         self.assertEqual(await pg.get_attribute("#modal-challenge", "aria-hidden"), "false")
         self.assertIn("سایت نمونه", await pg.locator("#ch-title").inner_text())
-        self.assertEqual((await pg.locator("#ch-timer").inner_text()).strip(), "540s")
+        self.assertEqual((await pg.locator("#ch-timer").inner_text()).strip(), "۹:۰۰")
         await pg.locator("#ch-img").click(position={"x": 10, "y": 10})
         await pg.wait_for_timeout(300)
         self.assertEqual(actions[0]["action"], "click")
