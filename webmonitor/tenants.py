@@ -14,6 +14,21 @@ ROLES = ("superadmin", "user")
 USER_STATUSES = ("active", "pending", "suspended")
 SIGNUP_MODES = ("approval", "open")
 DEFAULT_SIGNUP_MODE = "approval"
+DEFAULT_SYSTEM_SUBPAGE_HARD_CAP = 300
+MAX_SYSTEM_SUBPAGE_HARD_CAP = 2000
+
+
+def parse_system_subpage_hard_cap(raw) -> int:
+    """Parse system-wide subpage hard cap setting (`0` = unlimited, `1..2000` = cap, default `300`)."""
+    if raw is None or str(raw).strip() == "":
+        return DEFAULT_SYSTEM_SUBPAGE_HARD_CAP
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_SYSTEM_SUBPAGE_HARD_CAP
+    if val <= 0:
+        return 0
+    return min(MAX_SYSTEM_SUBPAGE_HARD_CAP, val)
 
 # Settings that belong to each tenant individually (migrated to user_settings for primary owner).
 USER_SCOPED_SETTINGS = (
@@ -38,28 +53,31 @@ class ChannelVerificationError(ValueError):
 class PlanLimits:
     plan: str
     max_watches: int       # 0 = unlimited
-    max_subpages: int      # 0 = unlimited
+    max_subpages: int      # 0 = unlimited at plan level
     min_interval: int      # seconds
     allow_browser: bool
     allow_proxy: bool
+    allow_ai: bool = True
 
 
 PLANS: dict[str, PlanLimits] = {
     "free": PlanLimits(
         plan="free",
         max_watches=3,
-        max_subpages=15,
+        max_subpages=0,
         min_interval=300,
         allow_browser=False,
         allow_proxy=False,
+        allow_ai=True,
     ),
     "pro": PlanLimits(
         plan="pro",
-        max_watches=20,
-        max_subpages=100,
+        max_watches=12,
+        max_subpages=0,
         min_interval=60,
         allow_browser=True,
         allow_proxy=False,
+        allow_ai=True,
     ),
     "superadmin": PlanLimits(
         plan="superadmin",
@@ -68,6 +86,7 @@ PLANS: dict[str, PlanLimits] = {
         min_interval=15,
         allow_browser=True,
         allow_proxy=True,
+        allow_ai=True,
     ),
 }
 
@@ -85,6 +104,7 @@ class TenantUser:
     min_interval: int | None = None
     allow_browser: bool | None = None
     allow_proxy: bool | None = None
+    allow_ai: bool | None = None
     created: float = 0.0
     last_seen: float = 0.0
 
@@ -107,10 +127,13 @@ class TenantUser:
             min_interval=base.min_interval if self.min_interval is None else int(self.min_interval),
             allow_browser=base.allow_browser if self.allow_browser is None else bool(self.allow_browser),
             allow_proxy=base.allow_proxy if self.allow_proxy is None else bool(self.allow_proxy),
+            allow_ai=base.allow_ai if self.allow_ai is None else bool(self.allow_ai),
         )
 
     @classmethod
     def from_row(cls, row) -> TenantUser:
+        keys = row.keys() if hasattr(row, "keys") else ()
+        raw_ai = row["allow_ai"] if "allow_ai" in keys else None
         return cls(
             user_id=str(row["user_id"]),
             username=str(row["username"] or ""),
@@ -123,9 +146,32 @@ class TenantUser:
             min_interval=row["min_interval"],
             allow_browser=None if row["allow_browser"] is None else bool(row["allow_browser"]),
             allow_proxy=None if row["allow_proxy"] is None else bool(row["allow_proxy"]),
+            allow_ai=None if raw_ai is None else bool(raw_ai),
             created=float(row["created"] or 0.0),
             last_seen=float(row["last_seen"] or 0.0),
         )
+
+
+def effective_subpage_cap(
+    user: TenantUser | None,
+    system_hard_cap: int = DEFAULT_SYSTEM_SUBPAGE_HARD_CAP,
+) -> int:
+    """Return effective max subpages per site (`0` = unlimited).
+
+    Superadmins are never capped. For regular tenants, `max_subpages=0` means no plan cap,
+    so the positive `system_hard_cap` (if > 0) applies; if both are > 0, their minimum applies.
+    """
+    if user is not None and user.is_superadmin:
+        return 0
+    caps: list[int] = []
+    if user is not None:
+        lim = user.effective_limits()
+        if lim.max_subpages > 0:
+            caps.append(int(lim.max_subpages))
+    sys_cap = max(0, int(system_hard_cap or 0))
+    if sys_cap > 0:
+        caps.append(sys_cap)
+    return min(caps) if caps else 0
 
 
 def generate_invite_code(prefix: str = "WM") -> str:
@@ -175,6 +221,7 @@ def enforce_watch_limits(
     *,
     is_new: bool = False,
     current_watch_count: int = 0,
+    system_subpage_hard_cap: int = DEFAULT_SYSTEM_SUBPAGE_HARD_CAP,
 ) -> dict:
     """Validate a watch spec against a tenant's plan & security limits. Raises `QuotaError` on violation."""
     if user.status == "pending":
@@ -203,18 +250,19 @@ def enforce_watch_limits(
     if engine == "browser" and not limits.allow_browser:
         raise QuotaError("موتور مرورگر (Browser) در پلن فعلی شما فعال نیست.")
 
-    # 3. Crawl subpage limit
+    # 3. Crawl subpage limit (plan override + system safety hard cap; 0 = unlimited)
     crawl = spec.get("crawl")
-    if isinstance(crawl, dict) and limits.max_subpages > 0:
+    sub_cap = effective_subpage_cap(user, system_subpage_hard_cap)
+    if isinstance(crawl, dict) and sub_cap > 0:
         max_pages = crawl.get("max_pages")
         if max_pages is not None:
             try:
                 max_pages_i = int(max_pages)
             except (TypeError, ValueError):
                 max_pages_i = 0
-            if max_pages_i > limits.max_subpages:
+            if max_pages_i > sub_cap:
                 raise QuotaError(
-                    f"حداکثر تعداد زیرصفحه در پلن شما {fa_digits(limits.max_subpages)} صفحه است."
+                    f"حداکثر تعداد زیرصفحهٔ مجاز {fa_digits(sub_cap)} صفحه است."
                 )
 
     # 4. Proxy restriction & SSRF/loopback proxy guard for non-superadmins

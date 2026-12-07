@@ -278,10 +278,10 @@ class Phase3AQuotasAndInvitesTests(unittest.TestCase):
         with self.assertRaises(QuotaError):
             enforce_watch_limits(free_u, {"interval_seconds": 300, "engine": "browser"})
         with self.assertRaises(QuotaError):
-            enforce_watch_limits(free_u, {"interval_seconds": 300, "crawl": {"max_pages": 25}})
+            enforce_watch_limits(free_u, {"interval_seconds": 300, "crawl": {"max_pages": 301}})
         with self.assertRaises(QuotaError):
             enforce_watch_limits(free_u, {"interval_seconds": 300, "proxy": "socks5://1.2.3.4:1080"})
-        enforce_watch_limits(free_u, {"interval_seconds": 300, "engine": "auto", "crawl": {"max_pages": 15}})
+        enforce_watch_limits(free_u, {"interval_seconds": 300, "engine": "auto", "crawl": {"max_pages": 25}})
 
         # Pro tier limits & loopback/private proxy guard even when allow_proxy=True
         enforce_watch_limits(pro_u, {"interval_seconds": 60, "engine": "browser", "crawl": {"max_pages": 100}})

@@ -41,8 +41,8 @@ from .netguard import is_public_host  # noqa: F401 - also imported from here by 
 from .notifier import NotifyError, TelegramApiError, build_parts
 from .registry import default_crawl
 from .tenants import (
-    ChannelVerificationError, DEFAULT_SIGNUP_MODE, PLANS, QuotaError, TenantUser,
-    USER_SCOPED_SETTINGS, check_watch_quota, enforce_watch_limits, generate_invite_code,
+    ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
+    USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     verify_and_bind_channel,
 )
 from .util import (
@@ -1157,7 +1157,10 @@ class AdminBot:
         actor = self._actor(owner)
         if actor is not None:
             try:
-                enforce_watch_limits(actor, spec, is_new=False)
+                enforce_watch_limits(
+                    actor, spec, is_new=False,
+                    system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                )
             except QuotaError as exc:
                 await self.tg.send_text(chat_id, f"⚠️ {esc(str(exc))}")
                 return None
@@ -2455,7 +2458,9 @@ class AdminBot:
                 async with self.m._registry_lock:
                     if actor is not None:
                         enforce_watch_limits(
-                            actor, spec, is_new=True, current_watch_count=self.m.store.count_watches(uid)
+                            actor, spec, is_new=True,
+                            current_watch_count=self.m.store.count_watches(uid),
+                            system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
                     record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
                     await self.m.apply_watch(record.watch)
@@ -2646,7 +2651,11 @@ class AdminBot:
         try:
             async with self.m._registry_lock:
                 if actor is not None:
-                    enforce_watch_limits(actor, spec, is_new=True, current_watch_count=self.m.store.count_watches(uid))
+                    enforce_watch_limits(
+                        actor, spec, is_new=True,
+                        current_watch_count=self.m.store.count_watches(uid),
+                        system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                    )
                 record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
                 if fields:
                     self.m.store.update_watch(record.id, **fields)
@@ -2897,6 +2906,7 @@ class AdminBot:
                         actor, spec,
                         is_new=(draft.edit_key is None),
                         current_watch_count=self.m.store.count_watches(uid),
+                        system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                     )
                 if draft.edit_key is not None:
                     record = self.m.registry.update(draft.edit_key, spec, owner_id=uid)
@@ -2953,7 +2963,48 @@ class AdminBot:
         if awaiting == "channel":
             await self._bind_user_channel(chat_id, uid, text)
             return
+        if awaiting == "sa_sc":
+            if not self._is_superadmin(uid):
+                return
+            try:
+                val = int(text.strip())
+                self.m.store.set_system_subpage_hard_cap(val)
+            except (TypeError, ValueError):
+                session.ask("sa_sc")
+                await self.tg.send_text(
+                    chat_id,
+                    f"❌ لطفاً عددی بین ۰ تا {fa_digits(MAX_SYSTEM_SUBPAGE_HARD_CAP)} بفرستید (۰ = نامحدود):",
+                    reply_markup=kb([("❌ انصراف", "sa:m")]),
+                )
+                return
+            await self.show_superadmin(chat_id)
+            return
         kind, _, rest = awaiting.partition(":")
+        if kind in ("sa_mw", "sa_mi") and self._is_superadmin(uid):
+            target_uid = rest.strip()
+            raw_t = text.strip()
+            if raw_t in ("-", "پیش‌فرض", "default"):
+                col = "max_watches" if kind == "sa_mw" else "min_interval"
+                self.m.store.update_user(target_uid, **{col: None})
+                await self.show_superadmin_user_quota(chat_id, target_uid)
+                return
+            try:
+                val = int(raw_t)
+                lo, hi = (0, 10000) if kind == "sa_mw" else (15, 86400)
+                if val < lo or val > hi:
+                    raise ValueError
+            except (TypeError, ValueError):
+                session.ask(awaiting)
+                await self.tg.send_text(
+                    chat_id,
+                    "❌ عدد معتبر نیست؛ دوباره بفرستید (یا «-» برای بازگشت به پیش‌فرض پلن):",
+                    reply_markup=kb([("❌ انصراف", f"sa:q:{target_uid}")]),
+                )
+                return
+            col = "max_watches" if kind == "sa_mw" else "min_interval"
+            self.m.store.update_user(target_uid, **{col: val})
+            await self.show_superadmin_user_quota(chat_id, target_uid)
+            return
         if kind == "draft":
             await self._draft_input(chat_id, uid, session, rest, text)
             return
@@ -3271,6 +3322,54 @@ class AdminBot:
             self.m.store.update_user(target_uid, status="suspended")
             await ctx.ack("🚫 کاربر معلق شد")
             await self.show_superadmin_user_detail(chat_id, target_uid, edit=edit)
+        elif sub == "sc":
+            self._session(uid).ask("sa_sc")
+            cur_cap = self.m.store.get_system_subpage_hard_cap()
+            cur_txt = "نامحدود (۰)" if cur_cap <= 0 else fa_digits(cur_cap)
+            await ctx.ack()
+            await self._show(
+                chat_id,
+                f"🛡 <b>سقف ایمنی زیرصفحهٔ کل سیستم</b>\n" + RULE + "\n"
+                f"مقدار فعلی: <b>{cur_txt}</b>\n\n"
+                f"عدد جدید را بین <code>0</code> (نامحدود مطلق) تا <code>{MAX_SYSTEM_SUBPAGE_HARD_CAP}</code> بفرستید:",
+                kb([("❌ انصراف", "sa:m")]),
+                edit,
+            )
+        elif sub == "q" and len(args) > 1:
+            await self.show_superadmin_user_quota(chat_id, args[1], edit=edit)
+        elif sub in ("mw", "mi") and len(args) > 1:
+            target_uid = args[1]
+            self._session(uid).ask(f"sa_{sub}:{target_uid}")
+            await ctx.ack()
+            prompt_lbl = (
+                "سقف تعداد سایت (<code>0</code> = نامحدود، یا <code>-</code> برای پیش‌فرض پلن)"
+                if sub == "mw"
+                else "حداقل بازهٔ بررسی به ثانیه (حداقل <code>15</code>، یا <code>-</code> برای پیش‌فرض پلن)"
+            )
+            await self._show(
+                chat_id,
+                f"⚙️ <b>تنظیم سهمیهٔ کاربر</b> <code>{esc(target_uid)}</code>\n{prompt_lbl}:",
+                kb([("❌ انصراف", f"sa:q:{target_uid}")]),
+                edit,
+            )
+        elif sub in ("tb", "tp", "ta") and len(args) > 1:
+            target_uid = args[1]
+            row = self.m.store.get_user(target_uid)
+            if row is None:
+                await ctx.ack("❌ کاربر یافت نشد", alert=True)
+                return
+            tu = TenantUser.from_row(row)
+            lim = tu.effective_limits()
+            col_map = {"tb": ("allow_browser", lim.allow_browser), "tp": ("allow_proxy", lim.allow_proxy), "ta": ("allow_ai", lim.allow_ai)}
+            col, cur_v = col_map[sub]
+            self.m.store.update_user(target_uid, **{col: not cur_v})
+            await ctx.ack("✅ ذخیره شد")
+            await self.show_superadmin_user_quota(chat_id, target_uid, edit=edit)
+        elif sub == "qr" and len(args) > 1:
+            target_uid = args[1]
+            self.m.store.update_user(target_uid, reset_overrides=True)
+            await ctx.ack("↩️ سهمیه به پیش‌فرض پلن بازگشت")
+            await self.show_superadmin_user_quota(chat_id, target_uid, edit=edit)
         elif sub == "iv" and len(args) > 1:
             plan = args[1] if args[1] in ("free", "pro") else "free"
             code = generate_invite_code()
@@ -3293,16 +3392,20 @@ class AdminBot:
         all_watches = self.m.registry.records(all_owners=True)
         reg_mode = self.m.store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE)
         reg_label = "🔒 نیازمند تأیید / کد دعوت (approval)" if reg_mode != "open" else "🌍 ثبت‌نام آزاد (open)"
+        sys_cap = self.m.store.get_system_subpage_hard_cap()
+        cap_label = "نامحدود" if sys_cap <= 0 else f"{fa_digits(sys_cap)} صفحه"
         text = (
             "👑 <b>پنل مدیریت پلتفرم (SuperAdmin)</b>\n" + RULE + "\n"
             f"👥 <b>کاربران:</b> {fa_digits(len(users))} کل · "
             f"✅ {fa_digits(active_n)} فعال · ⏳ {fa_digits(pending_n)} در انتظار · 🚫 {fa_digits(susp_n)} معلق\n"
             f"👁 <b>کل سایت‌های پلتفرم:</b> {fa_digits(len(all_watches))}\n"
+            f"🛡 <b>سقف ایمنی زیرصفحه:</b> {cap_label}\n"
             f"🚪 <b>حالت ثبت‌نام:</b> {reg_label}\n"
             f"📮 <b>صف ارسال:</b> {fa_digits(self.m.store.pending_count())} پیام"
         )
         rows = [
-            [(f"🔄 ثبت‌نام: {'آزاد' if reg_mode == 'open' else 'نیازمند تأیید'}", "sa:rg")],
+            [(f"🔄 ثبت‌نام: {'آزاد' if reg_mode == 'open' else 'نیازمند تأیید'}", "sa:rg"),
+             (f"🛡 سقف زیرصفحه: {cap_label}", "sa:sc")],
             [(f"👥 همه کاربران ({fa_digits(len(users))})", "sa:ul:0"),
              (f"⏳ در انتظار ({fa_digits(pending_n)})", "sa:up:0")],
             [("🎟 کد دعوت Free", "sa:iv:free"), ("⭐ کد دعوت Pro", "sa:iv:pro")],
@@ -3345,17 +3448,49 @@ class AdminBot:
             await self.show_superadmin_users(chat_id, edit=edit)
             return
         u = TenantUser.from_row(row)
+        lim = u.effective_limits()
         w_cnt = self.m.store.count_watches(u.user_id)
         ch_cnt = len(self.m.store.list_user_channels(u.user_id))
+        eff_sub = effective_subpage_cap(u, self.m.store.get_system_subpage_hard_cap())
+        mw_txt = "نامحدود" if lim.max_watches <= 0 else fa_digits(lim.max_watches)
+        sub_txt = "نامحدود" if eff_sub <= 0 else fa_digits(eff_sub)
         text = (
             f"👤 <b>مدیریت کاربر: {esc(u.name or u.user_id)}</b>\n" + RULE + "\n"
             f"🆔 شناسه: <code>{esc(u.user_id)}</code>\n"
             f"🎭 نقش: <b>{u.role}</b> · 💳 پلن: <b>{u.plan}</b> · وضعیت: <b>{u.status}</b>\n"
-            f"👁 سایت‌ها: {fa_digits(w_cnt)} · 📢 کانال‌ها: {fa_digits(ch_cnt)}"
+            f"👁 سایت‌ها: {fa_digits(w_cnt)}/{mw_txt} · 📂 زیرصفحه: {sub_txt} · 📢 کانال‌ها: {fa_digits(ch_cnt)}\n"
+            f"⏱ حداقل بازه: {human_duration(lim.min_interval)} · 🌐 مرورگر: {'✅' if lim.allow_browser else '❌'} · 🤖 AI: {'✅' if lim.allow_ai else '❌'}"
         )
         rows = [
             [("✅ تایید / پلن Free", f"sa:ap:{u.user_id}:free"), ("⭐ ارتقا به Pro", f"sa:ap:{u.user_id}:pro")],
-            [("🚫 تعلیق حساب", f"sa:su:{u.user_id}")],
+            [("⚙️ سهمیهٔ سفارشی", f"sa:q:{u.user_id}"), ("🚫 تعلیق حساب", f"sa:su:{u.user_id}")],
             [("👥 فهرست کاربران", "sa:ul:0"), ("👑 مدیریت پلتفرم", "sa:m")],
+        ]
+        await self._show(chat_id, text, kb(*rows), edit)
+
+    async def show_superadmin_user_quota(self, chat_id: str, target_uid: str, edit: int | None = None) -> None:
+        row = self.m.store.get_user(target_uid)
+        if row is None:
+            await self.show_superadmin_users(chat_id, edit=edit)
+            return
+        u = TenantUser.from_row(row)
+        lim = u.effective_limits()
+        mw_txt = "نامحدود" if lim.max_watches <= 0 else fa_digits(lim.max_watches)
+        text = (
+            f"⚙️ <b>سهمیهٔ سفارشی کاربر: {esc(u.name or u.user_id)}</b>\n" + RULE + "\n"
+            f"🆔 <code>{esc(u.user_id)}</code> · پلن: <b>{u.plan}</b>\n"
+            f"👁 سقف سایت: <b>{mw_txt}</b>\n"
+            f"⏱ حداقل بازه: <b>{fa_digits(lim.min_interval)} ثانیه</b>\n"
+            f"🌐 مرورگر Playwright: <b>{'فعال ✅' if lim.allow_browser else 'خاموش ❌'}</b>\n"
+            f"🛡 پروکسی اختصاصی: <b>{'فعال ✅' if lim.allow_proxy else 'خاموش ❌'}</b>\n"
+            f"🤖 هوش مصنوعی AI: <b>{'فعال ✅' if lim.allow_ai else 'خاموش ❌'}</b>"
+        )
+        rows = [
+            [(f"👁 سقف سایت ({mw_txt})", f"sa:mw:{u.user_id}"), (f"⏱ حداقل بازه ({fa_digits(lim.min_interval)}s)", f"sa:mi:{u.user_id}")],
+            [(f"🌐 مرورگر: {'✅' if lim.allow_browser else '❌'}", f"sa:tb:{u.user_id}"),
+             (f"🛡 پروکسی: {'✅' if lim.allow_proxy else '❌'}", f"sa:tp:{u.user_id}")],
+            [(f"🤖 هوش مصنوعی: {'✅' if lim.allow_ai else '❌'}", f"sa:ta:{u.user_id}")],
+            [("↩️ بازگشت به پیش‌فرض پلن", f"sa:qr:{u.user_id}")],
+            [("⬅️ بازگشت به کاربر", f"sa:u:{u.user_id}"), ("👑 مدیریت پلتفرم", "sa:m")],
         ]
         await self._show(chat_id, text, kb(*rows), edit)

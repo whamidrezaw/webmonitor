@@ -2944,14 +2944,15 @@ function renderAccountQuotaStrip() {
     el.innerHTML = "";
     return;
   }
-  const maxW = acc.max_watches >= 999 ? "∞" : fa(acc.max_watches);
-  const maxC = acc.max_channels >= 999 ? "∞" : fa(acc.max_channels);
+  const maxW = (!acc.max_watches || acc.max_watches >= 999) ? "∞" : fa(acc.max_watches);
+  const effSub = Number(acc.effective_subpage_cap || 0);
+  const subTxt = effSub > 0 ? `زیرصفحه: تا ${fa(effSub)}` : "زیرصفحه: نامحدود";
   const brTxt = acc.allow_browser ? "مرورگر فعال" : "حالت سبک";
   el.hidden = false;
   el.innerHTML = `<div class="panel-box" style="margin:0 0 10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
     <div style="display:flex;flex-direction:column;gap:2px">
       <b style="font-size:13px">👤 پلن ${escHtml(planLabel(acc.plan))}</b>
-      <small style="color:var(--muted);font-size:12px">سایت: ${fa(acc.watch_count || 0)}/${maxW} · کانال: ${fa(acc.channel_count || 0)}/${maxC} · ${escHtml(brTxt)}</small>
+      <small style="color:var(--muted);font-size:12px">سایت: ${fa(acc.watch_count || 0)}/${maxW} · ${escHtml(subTxt)} · ${escHtml(brTxt)}</small>
     </div>
     <div style="display:flex;gap:6px;flex-wrap:wrap">
       <button class="btn sm" type="button" onclick="openChannelsModal()">📢 کانال‌ها (${fa((appState.channels || []).length)})</button>
@@ -3158,6 +3159,7 @@ function renderAdminModal(data) {
   if (!body) return;
   const st = data.stats || {};
   const mode = data.registration_mode || "approval";
+  const sysSubCap = Number(data.system_max_subpages_hard_cap ?? 300);
   const myUid = String((appState && appState.account && appState.account.user_id) || "");
   const users = data.users || [];
   const invites = data.invites || [];
@@ -3168,6 +3170,41 @@ function renderAdminModal(data) {
     const badgeCls = u.status === "active" ? "ok" : u.status === "pending" ? "warn" : "error";
     const nameStr = u.name || u.display_name || u.username || uid;
     const unameStr = u.username ? ` (@${u.username})` : "";
+    const ov = u.overrides || {};
+    const eff = u.effective || {};
+    const hasCustom = Object.values(ov).some(v => v !== null && v !== undefined);
+    const effMaxW = (!eff.max_watches || eff.max_watches >= 999) ? "∞" : fa(eff.max_watches);
+    const effSub = Number(eff.effective_subpage_cap || 0);
+    const effSubTxt = effSub > 0 ? fa(effSub) : "نامحدود";
+    const quotaFormHtml = (!isSelf && u.role !== "superadmin") ? `
+      <details class="admin-quota-details" style="margin-top:8px;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px">
+        <summary style="cursor:pointer;font-size:12.5px;font-weight:600">⚙️ سهمیهٔ سفارشی ${hasCustom ? '<span class="badge info" style="margin-inline-start:6px">سفارشی</span>' : ""}</summary>
+        <div class="admin-quota-form" data-uid="${escHtml(uid)}" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px">
+            <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+              <span>سقف سایت (۰=نامحدود)</span>
+              <input class="input" type="number" min="0" max="10000" data-qf="max_watches" value="${ov.max_watches !== null && ov.max_watches !== undefined ? escHtml(ov.max_watches) : ""}" placeholder="پیش‌فرض: ${escHtml(eff.max_watches ?? "")}">
+            </label>
+            <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+              <span>حداقل بازه (ثانیه)</span>
+              <input class="input" type="number" min="15" max="86400" data-qf="min_interval" value="${ov.min_interval !== null && ov.min_interval !== undefined ? escHtml(ov.min_interval) : ""}" placeholder="پیش‌فرض: ${escHtml(eff.min_interval ?? "")}">
+            </label>
+            <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+              <span>سقف زیرصفحه (اختیاری)</span>
+              <input class="input" type="number" min="0" max="2000" data-qf="max_subpages" value="${ov.max_subpages !== null && ov.max_subpages !== undefined ? escHtml(ov.max_subpages) : ""}" placeholder="۰ = نامحدود پلنی">
+            </label>
+          </div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px">
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" data-qf="allow_browser" ${eff.allow_browser ? "checked" : ""}> مرورگر Playwright</label>
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" data-qf="allow_proxy" ${eff.allow_proxy ? "checked" : ""}> پروکسی اختصاصی</label>
+            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" data-qf="allow_ai" ${eff.allow_ai !== false ? "checked" : ""}> هوش مصنوعی AI</label>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn sm primary" type="button" data-admin-quota-save="1" data-uid="${escHtml(uid)}">💾 ذخیره سهمیه</button>
+            <button class="btn sm" type="button" data-admin-quota-reset="1" data-uid="${escHtml(uid)}">↩️ بازگشت به پیش‌فرض پلن</button>
+          </div>
+        </div>
+      </details>` : "";
     const actionsHtml = isSelf ? `<span class="badge info">شما</span>` : `
       <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
         ${u.status !== "active" ? `<button class="btn sm primary" type="button" data-admin-action="approve_free" data-uid="${escHtml(uid)}">✅ تایید رایگان</button>` : ""}
@@ -3176,12 +3213,12 @@ function renderAdminModal(data) {
         ${u.status === "suspended"
           ? `<button class="btn sm primary" type="button" data-admin-action="activate" data-uid="${escHtml(uid)}">🔓 رفع مسدودی</button>`
           : (u.role !== "superadmin" ? `<button class="btn sm danger" type="button" data-admin-action="suspend" data-uid="${escHtml(uid)}">⛔ مسدود</button>` : "")}
-      </div>`;
+      </div>${quotaFormHtml}`;
     return `<div class="setting-row stack" style="padding:10px 0">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
         <div>
           <b>${escHtml(nameStr + unameStr)}</b>
-          <div style="font-size:12px;color:var(--muted)" dir="ltr">ID: ${escHtml(uid)} · ${escHtml(planLabel(u.plan))} · ${fa(u.watch_count || 0)} سایت · ${fa(u.channel_count || 0)} کانال</div>
+          <div style="font-size:12px;color:var(--muted)" dir="ltr">ID: ${escHtml(uid)} · ${escHtml(planLabel(u.plan))} · سایت ${fa(u.watch_count || 0)}/${effMaxW} · زیرصفحه: ${effSubTxt} · کانال: ${fa(u.channel_count || 0)}</div>
         </div>
         <span class="badge ${badgeCls}">${escHtml(statusLabelFa(u.status))}</span>
       </div>
@@ -3217,6 +3254,17 @@ function renderAdminModal(data) {
       <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button class="btn sm ${mode === "approval" ? "primary" : ""}" type="button" data-reg-mode="approval">🔐 تایید / کد دعوت</button>
         <button class="btn sm ${mode === "open" ? "primary" : ""}" type="button" data-reg-mode="open">🌐 ثبت‌نام آزاد</button>
+      </div>
+    </div>
+
+    <div class="setting-row stack">
+      <div class="setting-info">
+        <b><label for="admin-sys-subcap">🛡 سقف ایمنی زیرصفحهٔ کل سیستم (۰ = نامحدود)</label></b>
+        <small>برای محافظت از رم سرور روی کاربران عادی اعمال می‌شود (سوپرادمین بدون محدودیت است · فعلی: ${sysSubCap > 0 ? fa(sysSubCap) + " صفحه" : "نامحدود"})</small>
+      </div>
+      <div class="row-inline">
+        <input class="input" id="admin-sys-subcap" type="number" min="0" max="2000" value="${escHtml(sysSubCap)}" style="flex:1">
+        <button class="btn sm primary" type="button" data-admin-sys-cap="1">💾 ذخیره سقف</button>
       </div>
     </div>
 
@@ -3288,6 +3336,99 @@ document.getElementById("admin-modal-body").addEventListener("click", async ev =
       toast("❌ " + e.message);
     } finally {
       if (modeBtn.isConnected) { modeBtn.disabled = false; modeBtn.textContent = orig; }
+    }
+    return;
+  }
+  const sysCapBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-admin-sys-cap]") : null;
+  if (sysCapBtn && !sysCapBtn.disabled) {
+    const inp = document.getElementById("admin-sys-subcap");
+    const val = parseInt((inp && inp.value) || "0", 10);
+    if (Number.isNaN(val) || val < 0 || val > 2000) {
+      toast("❌ سقف زیرصفحه باید عددی بین ۰ تا ۲۰۰۰ باشد");
+      return;
+    }
+    const orig = sysCapBtn.textContent;
+    sysCapBtn.disabled = true;
+    sysCapBtn.textContent = "⏳…";
+    haptic("medium");
+    try {
+      await api("/api/app/admin/settings", {
+        method: "POST",
+        body: JSON.stringify({system_max_subpages_hard_cap: val}),
+      });
+      haptic("success");
+      toast("✅ سقف ایمنی زیرصفحه ذخیره شد");
+      const overview = await api("/api/app/admin/overview");
+      renderAdminModal(overview);
+      await loadState(true);
+    } catch (e) {
+      haptic("error");
+      toast("❌ " + e.message);
+    } finally {
+      if (sysCapBtn.isConnected) { sysCapBtn.disabled = false; sysCapBtn.textContent = orig; }
+    }
+    return;
+  }
+  const qSaveBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-admin-quota-save]") : null;
+  if (qSaveBtn && !qSaveBtn.disabled) {
+    const uid = qSaveBtn.getAttribute("data-uid") || "";
+    const form = qSaveBtn.closest(".admin-quota-form");
+    if (!uid || !form) return;
+    const payload = {};
+    for (const k of ["max_watches", "min_interval", "max_subpages"]) {
+      const el = form.querySelector(`input[data-qf="${k}"]`);
+      if (el) {
+        const raw = el.value.trim();
+        payload[k] = raw === "" ? null : parseInt(raw, 10);
+      }
+    }
+    for (const k of ["allow_browser", "allow_proxy", "allow_ai"]) {
+      const el = form.querySelector(`input[data-qf="${k}"]`);
+      if (el) payload[k] = Boolean(el.checked);
+    }
+    const orig = qSaveBtn.textContent;
+    qSaveBtn.disabled = true;
+    qSaveBtn.textContent = "⏳…";
+    haptic("medium");
+    try {
+      await api(`/api/app/admin/users/${encodeURIComponent(uid)}`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      haptic("success");
+      toast("✅ سهمیهٔ سفارشی ذخیره شد");
+      const overview = await api("/api/app/admin/overview");
+      renderAdminModal(overview);
+    } catch (e) {
+      haptic("error");
+      toast("❌ " + e.message);
+    } finally {
+      if (qSaveBtn.isConnected) { qSaveBtn.disabled = false; qSaveBtn.textContent = orig; }
+    }
+    return;
+  }
+  const qResetBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-admin-quota-reset]") : null;
+  if (qResetBtn && !qResetBtn.disabled) {
+    const uid = qResetBtn.getAttribute("data-uid") || "";
+    if (!uid) return;
+    const orig = qResetBtn.textContent;
+    qResetBtn.disabled = true;
+    qResetBtn.textContent = "⏳…";
+    haptic("light");
+    try {
+      await api(`/api/app/admin/users/${encodeURIComponent(uid)}`, {
+        method: "POST",
+        body: JSON.stringify({reset_overrides: true}),
+      });
+      haptic("success");
+      toast("↩️ سهمیه به پیش‌فرض پلن بازگشت");
+      const overview = await api("/api/app/admin/overview");
+      renderAdminModal(overview);
+    } catch (e) {
+      haptic("error");
+      toast("❌ " + e.message);
+    } finally {
+      if (qResetBtn.isConnected) { qResetBtn.disabled = false; qResetBtn.textContent = orig; }
     }
     return;
   }

@@ -41,8 +41,8 @@ from .miniapp_ui import MINIAPP_HTML as _MINIAPP_HTML
 from .registry import default_crawl
 from .report import render_document
 from .tenants import (
-    ChannelVerificationError, DEFAULT_SIGNUP_MODE, PLANS, QuotaError, TenantUser,
-    USER_SCOPED_SETTINGS, check_watch_quota, enforce_watch_limits, generate_invite_code,
+    ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
+    USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     verify_and_bind_channel,
 )
 from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
@@ -246,6 +246,7 @@ class MiniApp:
         app.router.add_post("/api/app/channels/{id}/delete", self.handle_channel_delete)
         app.router.add_get("/api/app/admin/overview", self.handle_admin_overview)
         app.router.add_post("/api/app/admin/registration-mode", self.handle_admin_registration_mode)
+        app.router.add_post("/api/app/admin/settings", self.handle_admin_settings)
         app.router.add_post("/api/app/admin/users/{uid}", self.handle_admin_update_user)
         app.router.add_post("/api/app/admin/invites", self.handle_admin_create_invite)
         app.router.add_get("/api/app/site/{key}", self.handle_site_detail)
@@ -469,6 +470,8 @@ class MiniApp:
             role, plan, status = actor.role, actor.plan, actor.status
             name, username = actor.name, actor.username
             channels_count = len(self.m.store.list_user_channels(uid))
+        sys_cap = self.m.store.get_system_subpage_hard_cap()
+        eff_sub_cap = effective_subpage_cap(actor, sys_cap)
         data = {
             "user_id": uid,
             "name": name,
@@ -478,9 +481,12 @@ class MiniApp:
             "status": status,
             "max_watches": lim.max_watches,
             "max_subpages": lim.max_subpages,
+            "effective_subpage_cap": eff_sub_cap,
+            "system_max_subpages_hard_cap": sys_cap,
             "min_interval": lim.min_interval,
             "allow_browser": lim.allow_browser,
             "allow_proxy": lim.allow_proxy,
+            "allow_ai": lim.allow_ai,
             "watch_count": watch_count,
             "channel_count": channels_count,
         }
@@ -1156,7 +1162,10 @@ class MiniApp:
             target_chat_id = tcid
         if actor is not None:
             try:
-                enforce_watch_limits(actor, spec, is_new=False)
+                enforce_watch_limits(
+                    actor, spec, is_new=False,
+                    system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                )
             except QuotaError as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=403)
         try:
@@ -1491,7 +1500,11 @@ class MiniApp:
         try:
             async with self.m._registry_lock:
                 if actor is not None:
-                    enforce_watch_limits(actor, spec, is_new=True, current_watch_count=self.m.store.count_watches(uid))
+                    enforce_watch_limits(
+                        actor, spec, is_new=True,
+                        current_watch_count=self.m.store.count_watches(uid),
+                        system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                    )
                 owner_arg = None if self._use_legacy_scope(uid, actor) else uid
                 record = self.m.registry.add(
                     spec, created_by=uid or "miniapp", owner_id=owner_arg, target_chat_id=target_chat_id
@@ -1631,7 +1644,11 @@ class MiniApp:
         try:
             async with self.m._registry_lock:
                 if actor is not None:
-                    enforce_watch_limits(actor, spec, is_new=True, current_watch_count=self.m.store.count_watches(uid))
+                    enforce_watch_limits(
+                        actor, spec, is_new=True,
+                        current_watch_count=self.m.store.count_watches(uid),
+                        system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                    )
                 owner_arg = None if self._use_legacy_scope(uid, actor) else uid
                 clone = self.m.registry.add(
                     spec, created_by=uid or "miniapp", owner_id=owner_arg, target_chat_id=record.target_chat_id
@@ -2142,7 +2159,9 @@ class MiniApp:
                 async with self.m._registry_lock:
                     if actor is not None:
                         enforce_watch_limits(
-                            actor, clean_spec, is_new=True, current_watch_count=self.m.store.count_watches(uid)
+                            actor, clean_spec, is_new=True,
+                            current_watch_count=self.m.store.count_watches(uid),
+                            system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
                     owner_arg = None if self._use_legacy_scope(uid, actor) else uid
                     record = self.m.registry.add(clean_spec, created_by=uid or "miniapp", owner_id=owner_arg)
@@ -2380,20 +2399,40 @@ class MiniApp:
         if err is not None:
             return err
         store = self.m.store
+        sys_cap = store.get_system_subpage_hard_cap()
         users_raw = store.list_users()
         users = []
         for u in users_raw:
             uid_s = str(u["user_id"])
+            tu = TenantUser.from_row(u)
+            lim = tu.effective_limits()
             users.append({
                 "user_id": uid_s,
-                "username": str(u["username"] or ""),
-                "name": str(u["name"] or ""),
-                "role": str(u["role"] or "user"),
-                "plan": str(u["plan"] or "free"),
-                "status": str(u["status"] or "pending"),
+                "username": tu.username,
+                "name": tu.name,
+                "role": tu.role,
+                "plan": tu.plan,
+                "status": tu.status,
                 "watch_count": store.count_watches(uid_s),
                 "channel_count": len(store.list_user_channels(uid_s)),
                 "created_human": fa_datetime(u["created"], self.m.tz) if u["created"] else "—",
+                "overrides": {
+                    "max_watches": tu.max_watches,
+                    "max_subpages": tu.max_subpages,
+                    "min_interval": tu.min_interval,
+                    "allow_browser": tu.allow_browser,
+                    "allow_proxy": tu.allow_proxy,
+                    "allow_ai": tu.allow_ai,
+                },
+                "effective": {
+                    "max_watches": lim.max_watches,
+                    "max_subpages": lim.max_subpages,
+                    "effective_subpage_cap": effective_subpage_cap(tu, sys_cap),
+                    "min_interval": lim.min_interval,
+                    "allow_browser": lim.allow_browser,
+                    "allow_proxy": lim.allow_proxy,
+                    "allow_ai": lim.allow_ai,
+                },
             })
         all_records = self.m.registry.records(all_owners=True)
         invites = store.list_invite_codes()[:30]
@@ -2401,6 +2440,7 @@ class MiniApp:
         return web.json_response({
             "ok": True,
             "registration_mode": store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE),
+            "system_max_subpages_hard_cap": sys_cap,
             "bot_username": bot_username,
             "stats": {
                 "users_total": len(users),
@@ -2413,6 +2453,39 @@ class MiniApp:
             },
             "users": users,
             "invites": invites,
+        })
+
+    async def handle_admin_settings(self, request: web.Request) -> web.Response:
+        _, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError
+        except Exception:
+            return web.json_response({"ok": False, "error": "دادهٔ نامعتبر"}, status=400)
+        if "system_max_subpages_hard_cap" in data:
+            raw_cap = data.get("system_max_subpages_hard_cap")
+            try:
+                cap_i = int(raw_cap)
+                if cap_i < 0 or cap_i > MAX_SYSTEM_SUBPAGE_HARD_CAP:
+                    raise ValueError
+            except (TypeError, ValueError):
+                return web.json_response(
+                    {"ok": False, "error": f"سقف ایمنی زیرصفحه باید عددی بین ۰ تا {MAX_SYSTEM_SUBPAGE_HARD_CAP} باشد"},
+                    status=400,
+                )
+            self.m.store.set_system_subpage_hard_cap(cap_i)
+        if "registration_mode" in data:
+            mode = str(data.get("registration_mode") or "").strip().lower()
+            if mode not in ("approval", "open"):
+                return web.json_response({"ok": False, "error": "حالت ثبت‌نام نامعتبر است (approval یا open)"}, status=400)
+            self.m.store.set_setting("registration_mode", mode)
+        return web.json_response({
+            "ok": True,
+            "system_max_subpages_hard_cap": self.m.store.get_system_subpage_hard_cap(),
+            "registration_mode": self.m.store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE),
         })
 
     async def handle_admin_registration_mode(self, request: web.Request) -> web.Response:
@@ -2456,11 +2529,33 @@ class MiniApp:
             if new_plan not in ("free", "pro", "superadmin"):
                 return web.json_response({"ok": False, "error": "پلن نامعتبر است"}, status=400)
             fields["plan"] = new_plan
-        for bool_k in ("allow_browser", "allow_proxy"):
-            if bool_k in data:
-                fields[bool_k] = None if data[bool_k] is None else bool(data[bool_k])
+        reset_overrides = bool(data.get("reset_overrides"))
+        if not reset_overrides:
+            for int_k, lo, hi, label in (
+                ("max_watches", 0, 10000, "سقف تعداد سایت"),
+                ("min_interval", 15, 86400, "حداقل بازهٔ بررسی"),
+                ("max_subpages", 0, MAX_SYSTEM_SUBPAGE_HARD_CAP, "سقف زیرصفحه"),
+            ):
+                if int_k in data:
+                    raw_v = data[int_k]
+                    if raw_v is None or str(raw_v).strip() == "":
+                        fields[int_k] = None
+                    else:
+                        try:
+                            val_i = int(raw_v)
+                            if val_i < lo or val_i > hi:
+                                raise ValueError
+                        except (TypeError, ValueError):
+                            return web.json_response(
+                                {"ok": False, "error": f"{label} باید عددی بین {lo} تا {hi} باشد"},
+                                status=400,
+                            )
+                        fields[int_k] = val_i
+            for bool_k in ("allow_browser", "allow_proxy", "allow_ai"):
+                if bool_k in data:
+                    fields[bool_k] = None if data[bool_k] is None else bool(data[bool_k])
         prev_status = str(row["status"] or "")
-        updated = self.m.store.update_user(target_uid, **fields)
+        updated = self.m.store.update_user(target_uid, reset_overrides=reset_overrides, **fields)
         if prev_status != "active" and fields.get("status") == "active" and hasattr(self.m.notifier, "send_text"):
             plan_label = str((updated["plan"] if updated else "free") or "free").capitalize()
             try:
@@ -2471,13 +2566,33 @@ class MiniApp:
                 )
             except Exception:
                 pass
+        tu = TenantUser.from_row(updated)
+        lim = tu.effective_limits()
+        sys_cap = self.m.store.get_system_subpage_hard_cap()
         return web.json_response({
             "ok": True,
             "user": {
                 "user_id": target_uid,
-                "role": str(updated["role"]),
-                "plan": str(updated["plan"]),
-                "status": str(updated["status"]),
+                "role": tu.role,
+                "plan": tu.plan,
+                "status": tu.status,
+                "overrides": {
+                    "max_watches": tu.max_watches,
+                    "max_subpages": tu.max_subpages,
+                    "min_interval": tu.min_interval,
+                    "allow_browser": tu.allow_browser,
+                    "allow_proxy": tu.allow_proxy,
+                    "allow_ai": tu.allow_ai,
+                },
+                "effective": {
+                    "max_watches": lim.max_watches,
+                    "max_subpages": lim.max_subpages,
+                    "effective_subpage_cap": effective_subpage_cap(tu, sys_cap),
+                    "min_interval": lim.min_interval,
+                    "allow_browser": lim.allow_browser,
+                    "allow_proxy": lim.allow_proxy,
+                    "allow_ai": lim.allow_ai,
+                },
             },
         })
 

@@ -110,6 +110,7 @@ CREATE TABLE IF NOT EXISTS users (
     min_interval  INTEGER,
     allow_browser INTEGER,
     allow_proxy   INTEGER,
+    allow_ai      INTEGER,
     created       REAL NOT NULL,
     last_seen     REAL NOT NULL
 );
@@ -146,14 +147,17 @@ _WATCH_COLUMNS = {
 }
 _USER_UPDATABLE_COLUMNS = {
     "username", "name", "role", "plan", "status",
-    "max_watches", "max_subpages", "min_interval", "allow_browser", "allow_proxy", "last_seen",
+    "max_watches", "max_subpages", "min_interval", "allow_browser", "allow_proxy", "allow_ai", "last_seen",
 }
+_USER_OVERRIDE_COLUMNS = ("max_watches", "max_subpages", "min_interval", "allow_browser", "allow_proxy", "allow_ai")
+_UNSET = object()
 # Columns added after the first release: (table, column, type) — added to older databases on start.
 _MIGRATIONS = (
     ("watch_state", "route", "TEXT"),
     ("watches", "owner_id", "TEXT NOT NULL DEFAULT ''"),
     ("watches", "target_chat_id", "TEXT NOT NULL DEFAULT ''"),
     ("events", "owner_id", "TEXT NOT NULL DEFAULT ''"),
+    ("users", "allow_ai", "INTEGER"),
 )
 _POST_MIGRATION_INDEXES = (
     "CREATE INDEX IF NOT EXISTS watches_owner ON watches(owner_id, deleted)",
@@ -743,24 +747,40 @@ class Store:
             row = self.conn.execute("SELECT COUNT(*) FROM users WHERE role != 'superadmin'").fetchone()
         return int(row[0] or 0) > 0 if row else False
 
-    def update_user(self, user_id: str, **fields) -> sqlite3.Row | None:
-        unknown = set(fields) - _USER_UPDATABLE_COLUMNS
+    def update_user(self, user_id: str, *, reset_overrides: bool = False, **fields) -> sqlite3.Row | None:
+        filtered = {k: v for k, v in fields.items() if v is not _UNSET}
+        unknown = set(filtered) - _USER_UPDATABLE_COLUMNS
         if unknown:
             raise ValueError(f"unknown user columns: {unknown}")
-        if not fields:
-            return self.get_user(user_id)
         norm: dict = {}
-        for k, v in fields.items():
-            if k in ("allow_browser", "allow_proxy") and v is not None:
+        if reset_overrides:
+            for col in _USER_OVERRIDE_COLUMNS:
+                norm[col] = None
+        for k, v in filtered.items():
+            if k in ("allow_browser", "allow_proxy", "allow_ai") and v is not None:
                 norm[k] = 1 if v else 0
             else:
                 norm[k] = v
+        if not norm:
+            return self.get_user(user_id)
         assignments = ", ".join(f"{col} = ?" for col in norm)
         uid = str(user_id).strip()
         with self._lock:
             with self.conn:
                 self.conn.execute(f"UPDATE users SET {assignments} WHERE user_id = ?", (*norm.values(), uid))
             return self.conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+
+    def get_system_subpage_hard_cap(self) -> int:
+        from .tenants import parse_system_subpage_hard_cap
+        return parse_system_subpage_hard_cap(self.get_setting("system_max_subpages_hard_cap", ""))
+
+    def set_system_subpage_hard_cap(self, value: int) -> int:
+        from .tenants import MAX_SYSTEM_SUBPAGE_HARD_CAP
+        val = int(value)
+        if val < 0 or val > MAX_SYSTEM_SUBPAGE_HARD_CAP:
+            raise ValueError(f"سقف زیرصفحه باید بین ۰ تا {MAX_SYSTEM_SUBPAGE_HARD_CAP} باشد")
+        self.set_setting("system_max_subpages_hard_cap", str(val))
+        return val
 
     def upsert_user_channel(
         self,

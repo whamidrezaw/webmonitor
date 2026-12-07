@@ -1690,6 +1690,20 @@ class Monitor:
                 if await self._sleep_or_stop(backoff):
                     return
 
+    def _effective_crawl_max_pages(self, w) -> int:
+        """Compute runtime crawl max_pages respecting user override and system safety hard cap."""
+        base = w.crawl.max_pages if (w and w.crawl) else 0
+        if base <= 0:
+            return 0
+        from .tenants import TenantUser, effective_subpage_cap
+        owner_id, _ = self._watch_owner_info(w)
+        user_row = self.store.get_user(owner_id) if owner_id else None
+        if user_row is None:
+            return base
+        user = TenantUser.from_row(user_row)
+        cap = effective_subpage_cap(user, self.store.get_system_subpage_hard_cap())
+        return min(base, cap) if cap > 0 else base
+
     async def crawl(self, w) -> str:
         """Full crawl: check every tracked page/file and discover new ones within the scope."""
         started = time.time()
@@ -1715,11 +1729,12 @@ class Monitor:
         sem = asyncio.Semaphore(min(MAX_DOMAIN_CRAWL_CONCURRENCY, max(1, w.crawl.concurrency)))
         stats: Counter = Counter()
         depth = 1
+        eff_max_pages = self._effective_crawl_max_pages(w)
         while frontier and depth <= w.crawl.max_depth:
             batch = []
             for url, kind in frontier:
                 if url not in tracked:
-                    if len(tracked) >= w.crawl.max_pages:
+                    if len(tracked) >= eff_max_pages:
                         stats["over_limit"] += 1
                         continue
                     tracked.add(url)
@@ -1739,13 +1754,14 @@ class Monitor:
         summary = (f"{stats['checked']} checked, {stats['new']} new, {stats['changed']} changed, "
                    f"{stats['removed']} removed, {stats['errors']} errors")
         if stats["over_limit"]:
-            summary += f", {stats['over_limit']} skipped (max_pages={w.crawl.max_pages})"
+            summary += f", {stats['over_limit']} skipped (max_pages={eff_max_pages})"
         log.info("[%s] crawl %s in %.0fs: %s", w.id, "baseline" if baseline else "done", time.time() - started, summary)
         return f"crawl: {summary}"
 
     async def _crawl_new_urls(self, w, urls: list[str]) -> None:
         """Pages that just appeared in the start page's links: check them right away."""
         known = self.store.page_urls(w.id)
+        eff_max_pages = self._effective_crawl_max_pages(w)
         sem = asyncio.Semaphore(min(MAX_DOMAIN_CRAWL_CONCURRENCY, max(1, w.crawl.concurrency)))
         stats: Counter = Counter()
         todo = []
@@ -1753,8 +1769,8 @@ class Monitor:
             kind = self._crawl_kind(w, url)
             if url in known or not kind:
                 continue
-            if len(known) >= w.crawl.max_pages + 1:
-                log.warning("[%s] max_pages=%d reached; new page not tracked: %s", w.id, w.crawl.max_pages, url)
+            if len(known) >= eff_max_pages + 1:
+                log.warning("[%s] max_pages=%d reached; new page not tracked: %s", w.id, eff_max_pages, url)
                 continue
             known.add(url)
             todo.append((url, kind))
