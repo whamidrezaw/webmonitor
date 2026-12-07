@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 from . import report
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, build_site_archive
-from .config import REPORT_STYLES, ConfigError, Proxy, Watch, check_selector, redact_watch_spec
+from .config import AI_AUTO_CURATE_MODES, REPORT_STYLES, ConfigError, Proxy, Watch, check_selector, redact_watch_spec
 from .engine import DIGESTABLE, ENGINE_LABELS
 from .extract import ExtractError, detect_block, normalize_url, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
@@ -988,6 +988,8 @@ class AdminBot:
             await self.toggle_screenshot_daily(chat_id, key, edit=mid)
         elif action == "ers":
             await self.cycle_report_style(chat_id, key, edit=mid)
+        elif action == "eai":
+            await self.cycle_ai_auto_curate(chat_id, key, edit=mid)
         elif action == "esn":
             await self.cycle_sensitivity(chat_id, key, edit=mid)
         elif action == "rs":
@@ -1743,7 +1745,10 @@ class AdminBot:
         rs = getattr(w, "report_style", "inline")
         rs_label = REPORT_STYLE_SHORT.get(rs, rs)
         sens_label = "عادی (نادیده گرفتن جابه‌جایی)" if getattr(w, "ignore_reorder", True) else "حداکثر (تک‌تک خطوط)"
+        ai_mode = getattr(w, "ai_auto_curate", "inherit") or "inherit"
+        ai_lbl = {"inherit": "پیش‌فرض کلی", "on": "روشن ✅", "off": "خاموش ❌"}.get(ai_mode, "پیش‌فرض کلی")
         rows.append([(f"📝 نمایش: {rs_label}", f"ers:{key}"), (f"🔍 حساسیت: {sens_label}", f"esn:{key}")])
+        rows.append([(f"🤖 انتشار خودکار AI: {ai_lbl}", f"eai:{key}")])
         rows.append([(f"🌐 پروکسی: {'دارد' if w.proxy else 'ندارد'}", f"ef:{key}:proxy"),
                      (f"⚙️ روش: {ENGINE_NAMES.get(w.engine, w.engine).split(' (')[0]}", f"ee:{key}")])
         rows.append([("🍪 ارسال/حذف کوکی ورود", f"cku:{key}"), ("🧹 ریست حافظهٔ سایت", f"rs:{key}")])
@@ -2016,6 +2021,18 @@ class AdminBot:
         if await self._save(chat_id, key, dict(record.spec, report_style=next_style)) is not None:
             label = REPORT_STYLE_LABELS.get(next_style, next_style)
             await self.show_edit(chat_id, key, edit=edit, note=f"📝 نمایش تغییرات: {label}")
+
+    async def cycle_ai_auto_curate(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
+        """🤖 Cycle per-site Auto-AI curation between inherit, on, and off."""
+        record = self._record(key)
+        if record is None or record.watch is None:
+            return
+        modes = AI_AUTO_CURATE_MODES
+        current = getattr(record.watch, "ai_auto_curate", "inherit") or "inherit"
+        nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "inherit"
+        if await self._save(chat_id, key, dict(record.spec, ai_auto_curate=nxt)) is not None:
+            lbl = {"inherit": "پیروی از تنظیمات کلی", "on": "روشن ✅", "off": "خاموش ❌"}[nxt]
+            await self.show_edit(chat_id, key, edit=edit, note=f"🤖 انتشار خودکار هوشمند AI: <b>{lbl}</b>")
 
     async def cycle_sensitivity(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
         """🔍 Toggle ignore_reorder between True (standard) and False (maximum line-by-line sensitivity)."""

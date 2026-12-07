@@ -657,6 +657,7 @@ class MiniApp:
             "ignore_patterns": [getattr(p, "pattern", str(p)) for p in w.ignore_patterns] if w else [],
             "proxy": w.proxy.server if (w and w.proxy) else "",
             "report_style": getattr(w, "report_style", "inline") if w else "inline",
+            "ai_auto_curate": getattr(w, "ai_auto_curate", "inherit") if w else "inherit",
             "ignore_reorder": bool(getattr(w, "ignore_reorder", True)) if w else True,
             "notify_mode": getattr(w, "notify_mode", "text") if w else "text",
             "route": (state.get("route") or "direct") if w else "direct",
@@ -1109,7 +1110,7 @@ class MiniApp:
         allowed = {
             "name", "url", "type", "engine", "interval_seconds",
             "enabled", "silent", "alarm", "only_keywords", "track_links",
-            "ignore_reorder", "report_style", "notify_mode", "keywords",
+            "ignore_reorder", "report_style", "ai_auto_curate", "notify_mode", "keywords",
         }
         for k, v in data.items():
             if k in allowed:

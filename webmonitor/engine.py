@@ -229,6 +229,7 @@ class Monitor:
         self._crawl_wake: dict[str, asyncio.Event] = {}
         self._crawl_pending: dict[str, set] = {}
         self._crawl_domain_sems: dict[str, asyncio.Semaphore] = {}
+        self._ai_curate_sem = asyncio.Semaphore(3)
         self.crawl_jitter_range: tuple[float, float] = CRAWL_JITTER_RANGE
         self._root_links: dict[str, list] = {}
         self._root_final: dict[str, str] = {}
@@ -1428,6 +1429,95 @@ class Monitor:
             self._queue_unknown_links(w, discovered)
         return await self._apply_snapshot(w, root, prev, snap, result)
 
+    def _should_auto_curate(self, w, *, kind: str = "change", owner_id: str | None = None):
+        """Return `(eligible, owner_id, ai_cfg)` for Auto-AI curated posting (strict 4-condition check)."""
+        if kind not in ("change", "new_items", "changed"):
+            return False, "", None
+        resolved_owner = str(owner_id or "").strip()
+        if not resolved_owner and w is not None:
+            resolved_owner, _ = self._watch_owner_info(w)
+        if not resolved_owner:
+            return False, "", None
+        user_row = self.store.get_user(resolved_owner)
+        if user_row is not None:
+            from .tenants import TenantUser
+            tu = TenantUser.from_row(user_row)
+            if not tu.is_active or not tu.effective_limits().allow_ai:
+                return False, resolved_owner, None
+        from .miniapp import miniapp_secret
+        ai_cfg = self.store.get_user_ai_config(resolved_owner, miniapp_secret(self.store))
+        if not ai_cfg.api_key:
+            return False, resolved_owner, None
+        mode = (getattr(w, "ai_auto_curate", "inherit") or "inherit").strip().lower()
+        if mode == "off":
+            return False, resolved_owner, None
+        if mode == "on" or (mode == "inherit" and ai_cfg.auto_curate_enabled):
+            return True, resolved_owner, ai_cfg
+        return False, resolved_owner, None
+
+    async def _maybe_auto_curate_change(
+        self, w, url: str, summary: str, payload: dict, status: str, owner_id: str, *, kind: str = "change"
+    ):
+        """Non-blocking, Fail-Safe Gemini curation inside the watch task (18s hard timeout, Semaphore(3))."""
+        if status != "pending":
+            return None
+        ok, resolved_owner, ai_cfg = self._should_auto_curate(w, kind=kind, owner_id=owner_id)
+        if not ok or ai_cfg is None:
+            return None
+        from .ai_gemini import analyze_event, chunk_telegram_html
+        from .logfmt import redact_secrets
+        http_sess = getattr(self.http, "_session", None)
+        try:
+            async with self._ai_curate_sem:
+                res = await asyncio.wait_for(
+                    analyze_event(
+                        http_sess,
+                        ai_cfg,
+                        event={"summary": summary, "url": url, "payload": payload},
+                        watch_label=w.label,
+                        watch_url=w.page_url,
+                        timeout_s=18.0,
+                    ),
+                    timeout=18.5,
+                )
+        except asyncio.TimeoutError:
+            log.warning("[%s] Auto-AI curation timed out (>18s); falling back to standard alert", w.id)
+            return None
+        except Exception as exc:
+            log.warning("[%s] Auto-AI curation failed (%s); falling back to standard alert", w.id, redact_secrets(str(exc)))
+            return None
+        if not res.ok or not (res.telegram_html or res.markdown):
+            log.warning("[%s] Auto-AI curation unsuccessful (%s); falling back to standard alert", w.id, redact_secrets(res.error or res.error_code))
+            return None
+        src_url = url or w.page_url
+        header_line = f"✨ <b>{esc(w.label)}</b>\n🔗 {esc(src_url)}\n\n"
+        body_html = res.telegram_html or esc(res.markdown)
+        payload["ai_curated_chunks"] = chunk_telegram_html(header_line + body_html, limit=3900)
+        payload["ai_curated_model"] = res.model
+        return (resolved_owner, ai_cfg, res)
+
+    def _save_curated_analysis_for_latest_event(self, w, url: str, curated_info) -> None:
+        if not curated_info:
+            return
+        resolved_owner, ai_cfg, res = curated_info
+        from .ai_gemini import ai_config_fingerprint
+        try:
+            recent = self.store.recent_events(watch_id=w.id, limit=1, owner_id=resolved_owner)
+            ev_id = str(recent[0]["id"]) if recent else w.id
+            fp = ai_config_fingerprint(ai_cfg, f"ev:{ev_id}")
+            self.store.save_ai_analysis(
+                resolved_owner, "event", ev_id,
+                fingerprint=fp,
+                title=f"تحلیل خودکار — {w.label}",
+                model=res.model,
+                markdown=res.markdown,
+                telegram_html=res.telegram_html,
+                truncated=res.truncated,
+                meta={"watch_id": w.id, "watch_label": w.label, "url": url or w.page_url, "auto": True},
+            )
+        except Exception:
+            pass
+
     async def _apply_snapshot(self, w, url: str, prev, snap: Snapshot, result) -> str:
         if url == w.url or url in self._root_aliases(w):
             self._suggestions.pop(w.id, None)  # the page parses again: an old selector hint is obsolete
@@ -1501,7 +1591,9 @@ class Monitor:
                 payload["shots"] = [{"digest": digest, "filename": f"{w.id}.jpg"}]
                 payload["screenshot_audience"] = getattr(w, "screenshot_audience", "channel")
         payload["deliver_mode"] = deliver_mode
+        curated_info = await self._maybe_auto_curate_change(w, url, summary, payload, status, owner_id, kind="change")
         self.store.record_page(w.id, url, changed=True, event=("change", summary, payload, status), **fields)
+        self._save_curated_analysis_for_latest_event(w, url, curated_info)
         self._stats[w.id]["changes"] += 1
         self._outbox.set()
         if status == "pending":
@@ -2261,7 +2353,11 @@ class Monitor:
         payloads = [json.loads(event["payload"]) for event in events]
         payload = payloads[0] if len(events) == 1 else report.digest_payload(
             w, payloads, events[0]["created"], events[-1]["created"])
-        parts = build_parts(payload)
+        ai_chunks = payload.get("ai_curated_chunks") if isinstance(payload, dict) else None
+        if isinstance(ai_chunks, list) and ai_chunks and all(isinstance(c, str) and c for c in ai_chunks):
+            parts = [("text", c) for c in ai_chunks]
+        else:
+            parts = build_parts(payload)
         markup = {"inline_keyboard": payload["buttons"]} if payload.get("buttons") else None
         last_text = max((index for index, (kind, _) in enumerate(parts) if kind == "text"), default=-1)
         single = len(events) == 1

@@ -36,6 +36,7 @@ PLACEHOLDER_CHATS = {"", "YOUR_CHAT_ID"}
 WATCH_TYPES = ("page", "headlines", "items", "feed", "json")
 ENGINES = ("auto", "http", "impersonate", "browser")
 REPORT_STYLES = ("inline", "before_after", "side_by_side")
+AI_AUTO_CURATE_MODES = ("inherit", "on", "off")
 PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks5h")
 _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _HEADER_CTRL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
@@ -188,6 +189,7 @@ class Watch:
     screenshot_daily: bool = False         # include a combined screenshot in the daily report
     screenshot_audience: str = "channel"   # channel | admins | both
     report_style: str = "inline"           # inline | before_after
+    ai_auto_curate: str = "inherit"        # inherit | on | off
     proxy: Proxy | None = None
     crawl: CrawlConfig | None = None
 
@@ -445,6 +447,7 @@ _WATCH_SPEC = {
     "screenshot_daily": (bool, False),
     "screenshot_audience": (str, "channel"),
     "report_style": (str, "inline"),
+    "ai_auto_curate": (str, "inherit"),
 }
 _WATCH_ALIASES = {
     "check_interval_seconds": "interval_seconds",
@@ -566,6 +569,12 @@ def _parse_watch(raw: Any, defaults: dict, index: int, warnings: list) -> Watch:
         raise ConfigError(f"{where}.screenshot_audience: must be 'channel', 'admins' or 'both'")
     if fields["report_style"] not in REPORT_STYLES:
         raise ConfigError(f"{where}.report_style: must be one of {', '.join(REPORT_STYLES)}")
+    raw_ai_curate = str(fields.get("ai_auto_curate") or "").strip().lower()
+    if not raw_ai_curate:
+        raw_ai_curate = "inherit"
+    if raw_ai_curate not in AI_AUTO_CURATE_MODES:
+        raise ConfigError(f"{where}.ai_auto_curate: must be one of {', '.join(AI_AUTO_CURATE_MODES)}")
+    fields["ai_auto_curate"] = raw_ai_curate
     for h_name, h_val in fields["headers"].items():
         if not _HEADER_NAME_RE.match(h_name) or _HEADER_CTRL_RE.search(h_val):
             raise ConfigError(f"{where}.headers: invalid header name or control characters in value ({h_name!r})")

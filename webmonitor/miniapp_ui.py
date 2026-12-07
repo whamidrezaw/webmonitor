@@ -1462,6 +1462,14 @@ function renderSiteProfile() {
           ${buildTargetChannelOptions(s.target_chat_id || "")}
         </select>
       </div>
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-ai-curate">🤖 انتشار خودکار هوشمند با AI</label></b><small>مرتب‌سازی خودکار اعلان تغییر این سایت با Gemini پیش از ارسال به کانال/چت</small></div>
+        <select class="input" id="set-ai-curate" onchange="toggleSiteField('ai_auto_curate', this.value)">
+          <option value="inherit" ${(s.ai_auto_curate || "inherit") === "inherit" ? "selected" : ""}>پیروی از تنظیمات کلی هوش مصنوعی</option>
+          <option value="on" ${s.ai_auto_curate === "on" ? "selected" : ""}>روشن (همیشه برای این سایت)</option>
+          <option value="off" ${s.ai_auto_curate === "off" ? "selected" : ""}>خاموش (فقط اعلان استاندارد)</option>
+        </select>
+      </div>
     </div>
 
     <div class="group-title">تشخیص تغییر</div>
@@ -2303,7 +2311,7 @@ function renderAiConfigSection(ai) {
     </label>
     <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
       <input type="checkbox" id="ai-auto-curate" ${ai.auto_curate_enabled ? "checked" : ""}>
-      <span>انتشار خودکار هوشمند در کانال/گروه (فعال‌سازی در فاز D)</span>
+      <span>انتشار خودکار هوشمند در کانال/گروه (مرتب‌سازی خودکار تغییرات با Gemini)</span>
     </label>
     <div style="display:flex;gap:8px;flex-wrap:wrap">
       <button class="btn sm primary" type="button" data-ai-action="save">💾 ذخیره تنظیمات AI</button>
