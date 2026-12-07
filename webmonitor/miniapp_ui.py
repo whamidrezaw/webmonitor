@@ -306,15 +306,21 @@ img.live-shot { width: 100%; border-radius: 10px; border: 1px solid var(--border
       <small id="nav-sub">در حال اتصال…</small>
     </span>
   </button>
-  <div class="top-actions">
-    <button class="btn icon-btn" onclick="openSettingsModal()" aria-label="تنظیمات کلی" title="تنظیمات کلی">⚙️</button>
-    <button class="btn primary" onclick="openAddModal()" aria-label="افزودن سایت جدید">➕ سایت</button>
+  <div class="top-actions" id="top-actions">
+    <button class="btn sm" id="btn-top-admin" onclick="openAdminModal()" aria-label="مدیریت پلتفرم" title="مدیریت پلتفرم" hidden>👑</button>
+    <button class="btn sm" id="btn-top-channels" onclick="openChannelsModal()" aria-label="کانال‌های من" title="کانال‌های من" hidden>📢</button>
+    <button class="btn icon-btn" id="btn-top-settings" onclick="openSettingsModal()" aria-label="تنظیمات کلی" title="تنظیمات کلی">⚙️</button>
+    <button class="btn primary" id="btn-top-add" onclick="openAddModal()" aria-label="افزودن سایت جدید">➕ سایت</button>
   </div>
 </header>
 
 <main class="container" id="main">
+  <!-- ACCOUNT GATE (PENDING / SUSPENDED) -->
+  <div id="view-account-gate" hidden></div>
+
   <!-- HOME -->
   <div id="view-home">
+    <div id="account-quota-strip" hidden></div>
     <div id="challenge-banner"></div>
     <button class="health" id="health-strip" aria-expanded="false" aria-controls="health-detail" onclick="toggleHealth()" hidden>
       <span class="dot" aria-hidden="true"></span>
@@ -432,6 +438,24 @@ img.live-shot { width: 100%; border-radius: 10px; border: 1px solid var(--border
   <div class="modal">
     <h2 id="gs-title">⚙️ تنظیمات کلی</h2>
     <div id="global-settings-body"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
+  </div>
+</div>
+
+<!-- MY CHANNELS -->
+<div class="modal-backdrop" id="modal-channels" role="dialog" aria-modal="true" aria-labelledby="ch-modal-title" aria-hidden="true">
+  <div class="modal">
+    <h2 id="ch-modal-title">📢 کانال‌های اطلاع‌رسانی من</h2>
+    <div id="channels-modal-body"></div>
+    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
+  </div>
+</div>
+
+<!-- SUPERADMIN PLATFORM -->
+<div class="modal-backdrop" id="modal-admin" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title" aria-hidden="true">
+  <div class="modal" style="max-width:640px">
+    <h2 id="admin-modal-title">👑 مدیریت پلتفرم</h2>
+    <div id="admin-modal-body"></div>
     <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
   </div>
 </div>
@@ -862,7 +886,29 @@ async function loadState(silent = false) {
     const changed = sig !== appSig;
     appSig = sig;
     appState = fresh;
-    document.getElementById("nav-sub").textContent = `روشن از ${appState.uptime_human} پیش · ${fa(appState.sites.length)} سایت`;
+    const acc = appState.account || null;
+    const accStatus = appState.account_status || (acc && acc.status) || "active";
+    const isSuper = Boolean(acc && acc.role === "superadmin" && acc.user_id !== "local");
+    const gateEl = document.getElementById("view-account-gate");
+    const homeEl = document.getElementById("view-home");
+    const siteEl = document.getElementById("view-site");
+    const topAct = document.getElementById("top-actions");
+    const adminBtn = document.getElementById("btn-top-admin");
+    const chanBtn = document.getElementById("btn-top-channels");
+    if (adminBtn) adminBtn.hidden = !isSuper || accStatus !== "active";
+    if (chanBtn) chanBtn.hidden = !acc || acc.user_id === "local" || accStatus !== "active";
+    if (accStatus === "pending" || accStatus === "suspended") {
+      if (topAct) topAct.hidden = true;
+      if (homeEl) homeEl.hidden = true;
+      if (siteEl) siteEl.hidden = true;
+      if (gateEl) { gateEl.hidden = false; renderAccountGate(accStatus, acc); }
+      document.getElementById("nav-sub").textContent = accStatus === "pending" ? "⏳ در انتظار تایید دسترسی" : "⛔ حساب مسدود شده";
+      return;
+    }
+    if (gateEl) { gateEl.hidden = true; gateEl.innerHTML = ""; }
+    if (topAct) topAct.hidden = false;
+    if (!currentSiteKey && homeEl) homeEl.hidden = false;
+    document.getElementById("nav-sub").textContent = `روشن از ${appState.uptime_human} پیش · ${fa((appState.sites || []).length)} سایت`;
     if (changed || !silent) renderHome();
     if (initialSiteKey && !currentSiteKey && !window._initialOpened) {
       window._initialOpened = true;
@@ -1028,6 +1074,7 @@ function siteCard(s) {
 function renderHome() {
   if (!appState) return;
   const sites = appState.sites || [];
+  renderAccountQuotaStrip();
   renderHealth();
   renderFilters(sites);
 
@@ -1396,6 +1443,12 @@ function renderSiteProfile() {
           <option value="inline" ${s.report_style === "inline" ? "selected" : ""}>درون‌خطی (فشرده و کلمه‌به‌کلمه)</option>
           <option value="before_after" ${s.report_style === "before_after" ? "selected" : ""}>قبل / بعد + مقایسهٔ کلمه‌به‌کلمه (کامل)</option>
           <option value="side_by_side" ${s.report_style === "side_by_side" ? "selected" : ""}>مقایسهٔ دوطرفه (قبل ⫷⫸ بعد)</option>
+        </select>
+      </div>
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-target-chat">📢 مقصد ارسال اعلان این سایت</label></b><small>می‌توانید اعلان این سایت را به یکی از کانال‌های متصل‌شدهٔ خود هدایت کنید</small></div>
+        <select class="input" id="set-target-chat" onchange="toggleSiteField('target_chat_id', this.value)">
+          ${buildTargetChannelOptions(s.target_chat_id || "")}
         </select>
       </div>
     </div>
@@ -1906,6 +1959,10 @@ function renderCmdList() {
       closeModals();
     }},
     {label: "⚙️ تنظیمات کلی و پشتیبان‌گیری", sub: "Settings & Export/Import", run: () => { closeModals(); openSettingsModal(); }},
+    {label: "📢 کانال‌های اطلاع‌رسانی من", sub: "My Channels", run: () => { closeModals(); openChannelsModal(); }},
+    ...((appState && appState.account && appState.account.role === "superadmin" && appState.account.user_id !== "local")
+      ? [{label: "👑 مدیریت پلتفرم (سوپرادمین)", sub: "Platform Admin", run: () => { closeModals(); openAdminModal(); }}]
+      : []),
     {label: "⚠️ نمایش سایت‌های نیازمند توجه", sub: "Filter: attention", run: () => { closeModals(); showHome(); setFilter("error"); }},
     {label: "🔔 نمایش تغییرات ۲۴ ساعت اخیر", sub: "Filter: changed", run: () => { closeModals(); showHome(); setFilter("changed"); }},
   ];
@@ -2074,9 +2131,23 @@ function renderWizardBox() {
 
 function openSettingsModal() {
   if (!appState) return;
-  const st = appState.settings;
+  const st = appState.settings || {};
+  const acc = appState.account || null;
+  const isSuper = Boolean(acc && acc.role === "superadmin" && acc.user_id !== "local");
+  const accSummaryHtml = (acc && acc.user_id !== "local") ? `
+    <div class="setting-row stack">
+      <div class="setting-info">
+        <b>👤 حساب کاربری (${escHtml(planLabel(acc.plan))})</b>
+        <small>سایت‌ها: ${fa(acc.watch_count || 0)} از ${acc.max_watches >= 999 ? "∞" : fa(acc.max_watches)} · کانال‌ها: ${fa(acc.channel_count || 0)} از ${acc.max_channels >= 999 ? "∞" : fa(acc.max_channels)} · حداقل بازه: ${faDur(acc.min_interval_seconds || 30)}</small>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn sm" type="button" onclick="closeModals(); openChannelsModal();">📢 کانال‌های من</button>
+        ${isSuper ? `<button class="btn sm primary" type="button" onclick="closeModals(); openAdminModal();">👑 مدیریت پلتفرم</button>` : ""}
+      </div>
+    </div>` : "";
   const customFp = (st.fallback_proxy && st.fallback_proxy !== "auto" && st.fallback_proxy !== "off") ? st.fallback_proxy : "";
   document.getElementById("global-settings-body").innerHTML = `
+    ${accSummaryHtml}
     <div class="setting-row stack">
       <div class="setting-info"><b><label for="gs-rstyle">📝 سبک پیش‌فرض گزارش تغییرات</label></b><small>برای سایت‌های جدید و گزارش‌های پیش‌فرض</small></div>
       <select class="input" id="gs-rstyle" onchange="saveGlobalSetting('report_style', this.value)">
@@ -2805,6 +2876,456 @@ async function finishChallenge(mode) {
     toast("❌ " + e.message);
   }
 }
+
+// ================================================================= MULTI-TENANT ACCOUNT, CHANNELS & SUPERADMIN
+function planLabel(plan) {
+  if (plan === "superadmin") return "سوپرادمین 👑";
+  if (plan === "pro") return "حرفه‌ای ⭐";
+  return "رایگان";
+}
+function statusLabelFa(st) {
+  if (st === "active") return "فعال";
+  if (st === "pending") return "در انتظار تایید";
+  if (st === "suspended") return "مسدود";
+  return st || "نامشخص";
+}
+async function copyTextSafe(text) {
+  const val = String(text || "");
+  if (!val) return;
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(val);
+      haptic("success");
+      toast("📋 کپی شد: " + val);
+      return;
+    }
+  } catch (_) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = val;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+    haptic("success");
+    toast("📋 کپی شد: " + val);
+  } catch (_) {
+    toast("کد: " + val);
+  }
+}
+
+function buildTargetChannelOptions(currentId) {
+  const cur = String(currentId || "");
+  const chans = (appState && Array.isArray(appState.channels)) ? appState.channels : [];
+  let html = `<option value="" ${!cur ? "selected" : ""}>📢 همهٔ کانال‌های فعال (پیش‌فرض)</option>`;
+  let matched = !cur;
+  for (const ch of chans) {
+    const cid = String(ch.chat_id || "");
+    const sel = cid === cur ? "selected" : "";
+    if (sel) matched = true;
+    const uname = ch.username ? ` (@${ch.username})` : "";
+    const statusTag = ch.enabled ? "" : " [متوقف]";
+    html += `<option value="${escHtml(cid)}" ${sel}>${escHtml((ch.title || cid) + uname + statusTag)}</option>`;
+  }
+  if (cur && !matched) {
+    html += `<option value="${escHtml(cur)}" selected>${escHtml(cur)} (کانال ثبت‌شده)</option>`;
+  }
+  return html;
+}
+
+function renderAccountQuotaStrip() {
+  const el = document.getElementById("account-quota-strip");
+  if (!el) return;
+  const acc = appState && appState.account;
+  if (!acc || acc.user_id === "local") {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  const maxW = acc.max_watches >= 999 ? "∞" : fa(acc.max_watches);
+  const maxC = acc.max_channels >= 999 ? "∞" : fa(acc.max_channels);
+  const brTxt = acc.allow_browser ? "مرورگر فعال" : "حالت سبک";
+  el.hidden = false;
+  el.innerHTML = `<div class="panel-box" style="margin:0 0 10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+    <div style="display:flex;flex-direction:column;gap:2px">
+      <b style="font-size:13px">👤 پلن ${escHtml(planLabel(acc.plan))}</b>
+      <small style="color:var(--muted);font-size:12px">سایت: ${fa(acc.watch_count || 0)}/${maxW} · کانال: ${fa(acc.channel_count || 0)}/${maxC} · ${escHtml(brTxt)}</small>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <button class="btn sm" type="button" onclick="openChannelsModal()">📢 کانال‌ها (${fa((appState.channels || []).length)})</button>
+      ${acc.role === "superadmin" ? `<button class="btn sm primary" type="button" onclick="openAdminModal()">👑 مدیریت</button>` : ""}
+    </div>
+  </div>`;
+}
+
+function renderAccountGate(status, acc) {
+  const el = document.getElementById("view-account-gate");
+  if (!el) return;
+  if (status === "suspended") {
+    el.innerHTML = `<div class="panel-box" style="margin-top:20px;text-align:center;padding:24px 16px">
+      <div style="font-size:40px;margin-bottom:8px">⛔</div>
+      <h2 style="margin:0 0 8px">دسترسی حساب شما مسدود شده است</h2>
+      <p style="color:var(--muted);font-size:13px;margin:0">حساب کاربری شما توسط مدیر پلتفرم غیرفعال شده است. برای پیگیری با مدیر سامانه تماس بگیرید.</p>
+    </div>`;
+    return;
+  }
+  el.innerHTML = `<div class="panel-box" style="margin-top:20px;padding:20px 16px">
+    <div style="text-align:center;margin-bottom:14px">
+      <div style="font-size:38px;margin-bottom:6px">⏳</div>
+      <h2 style="margin:0 0 6px">حساب شما در انتظار تایید است</h2>
+      <p style="color:var(--muted);font-size:13px;margin:0">درخواست عضویت شما ثبت شده و پس از تایید مدیر پلتفرم فعال می‌شود.</p>
+    </div>
+    <div class="setting-row stack" style="border:none;padding:0">
+      <div class="setting-info">
+        <b><label for="gate-invite-code">🎟 کد دعوت دارید؟</label></b>
+        <small>اگر کد دعوت دریافت کرده‌اید همینجا وارد کنید تا حسابتان بلافاصله فعال شود</small>
+      </div>
+      <div class="row-inline">
+        <input class="input" id="gate-invite-code" dir="ltr" autocapitalize="characters" spellcheck="false" placeholder="مثلاً: WM-AB12CD34" style="flex:1">
+        <button class="btn primary" type="button" id="btn-redeem-invite" onclick="submitRedeemInvite(this)">✅ فعال‌سازی</button>
+      </div>
+    </div>
+    <div style="margin-top:12px;text-align:center">
+      <button class="btn sm" type="button" onclick="loadState(false)">🔄 بررسی مجدد وضعیت</button>
+    </div>
+  </div>`;
+}
+
+async function submitRedeemInvite(btn) {
+  const inp = document.getElementById("gate-invite-code");
+  const code = inp ? inp.value.trim() : "";
+  if (!code) { toast("لطفاً کد دعوت را وارد کنید"); if (inp) inp.focus(); return; }
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ بررسی…"; }
+  haptic("medium");
+  try {
+    const res = await api("/api/app/account/redeem-invite", {
+      method: "POST",
+      body: JSON.stringify({code}),
+    });
+    haptic("success");
+    toast(`✅ حساب شما با پلن ${planLabel(res.account && res.account.plan)} فعال شد!`);
+    appSig = "";
+    await loadState(false);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+async function openChannelsModal() {
+  openModal("modal-channels");
+  const body = document.getElementById("channels-modal-body");
+  if (!body) return;
+  body.innerHTML = `<div class="skeleton" style="height:64px"></div>`;
+  try {
+    const res = await api("/api/app/channels");
+    if (appState) appState.channels = res.channels || [];
+    renderChannelsModal(res.channels || []);
+  } catch (e) {
+    body.innerHTML = `<div class="notice err"><div class="grow"><b>خطا در بارگذاری کانال‌ها</b><small>${escHtml(e.message)}</small></div></div>`;
+  }
+}
+
+function renderChannelsModal(channels) {
+  const body = document.getElementById("channels-modal-body");
+  if (!body) return;
+  const rows = channels.length ? channels.map(ch => {
+    const id = parseInt(ch.id, 10) || 0;
+    const uname = ch.username ? ` · @${ch.username}` : "";
+    const statusBadge = ch.enabled
+      ? `<span class="badge ok">فعال</span>`
+      : `<span class="badge paused">متوقف</span>`;
+    return `<div class="setting-row stack" style="padding:10px 0">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div>
+          <b>📢 ${escHtml(ch.title || ch.chat_id)}</b>
+          <div style="font-size:12px;color:var(--muted)" dir="ltr">${escHtml(String(ch.chat_id || "") + uname)}</div>
+        </div>
+        ${statusBadge}
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+        <button class="btn sm" type="button" data-ch-action="test" data-ch-id="${id}">🧪 تست ارسال</button>
+        <button class="btn sm" type="button" data-ch-action="toggle" data-ch-id="${id}">${ch.enabled ? "⏸ توقف" : "▶️ فعال"}</button>
+        <button class="btn sm danger" type="button" data-ch-action="delete" data-ch-id="${id}">🗑 حذف</button>
+      </div>
+    </div>`;
+  }).join("") : `<div class="empty" style="padding:16px 8px">هنوز کانالی متصل نکرده‌اید.</div>`;
+
+  body.innerHTML = `
+    <div class="setting-row stack" style="padding-top:0">
+      <div class="setting-info">
+        <b><label for="ch-add-input">➕ اتصال کانال جدید</label></b>
+        <small>ابتدا ربات را با دسترسی ارسال پیام در کانال خود ادمین کنید، سپس آیدی عمومی (<code>@channel</code>) یا شناسه عددی (<code>-100...</code>) را وارد کنید. برای کانال‌های خصوصی می‌توانید یک پیام از کانال را در بخش «📢 کانال‌های من» ربات فوروارد کنید.</small>
+      </div>
+      <div class="row-inline">
+        <input class="input" id="ch-add-input" dir="ltr" autocapitalize="off" spellcheck="false" placeholder="@mychannel یا -1001234567890" style="flex:1">
+        <button class="btn primary" type="button" id="btn-ch-add" onclick="submitAddChannel(this)">اتصال</button>
+      </div>
+    </div>
+    <div id="channels-list">${rows}</div>`;
+}
+
+async function submitAddChannel(btn) {
+  const inp = document.getElementById("ch-add-input");
+  const channel = inp ? inp.value.trim() : "";
+  if (!channel) { toast("آیدی یا شناسه کانال را وارد کنید"); if (inp) inp.focus(); return; }
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ بررسی…"; }
+  haptic("medium");
+  try {
+    await api("/api/app/channels", {method: "POST", body: JSON.stringify({chat_id: channel})});
+    haptic("success");
+    toast("✅ کانال با موفقیت متصل و تایید شد");
+    const fresh = await api("/api/app/channels");
+    if (appState) appState.channels = fresh.channels || [];
+    renderChannelsModal(fresh.channels || []);
+    await loadState(true);
+    if (currentSiteKey && currentSiteData) renderSiteProfile();
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+document.getElementById("channels-modal-body").addEventListener("click", async ev => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-ch-action]") : null;
+  if (!btn || btn.disabled) return;
+  const action = btn.getAttribute("data-ch-action");
+  const id = parseInt(btn.getAttribute("data-ch-id") || "0", 10);
+  if (!id) return;
+  if (action === "delete") {
+    const ok = await askConfirm("این کانال از حساب شما حذف شود؟ سایت‌های متصل به این کانال به حالت پیش‌فرض برمی‌گردند.");
+    if (!ok) return;
+  }
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳…";
+  haptic("light");
+  try {
+    if (action === "test") {
+      await api(`/api/app/channels/${id}/test`, {method: "POST"});
+      haptic("success");
+      toast("✅ پیام تست به کانال ارسال شد");
+    } else if (action === "toggle") {
+      const r = await api(`/api/app/channels/${id}/toggle`, {method: "POST"});
+      haptic("success");
+      toast(r.enabled ? "▶️ کانال فعال شد" : "⏸ کانال متوقف شد");
+      const fresh = await api("/api/app/channels");
+      if (appState) appState.channels = fresh.channels || [];
+      renderChannelsModal(fresh.channels || []);
+      await loadState(true);
+    } else if (action === "delete") {
+      await api(`/api/app/channels/${id}`, {method: "DELETE"});
+      haptic("success");
+      toast("🗑 کانال حذف شد");
+      const fresh = await api("/api/app/channels");
+      if (appState) appState.channels = fresh.channels || [];
+      renderChannelsModal(fresh.channels || []);
+      await loadState(true);
+      if (currentSiteKey && currentSiteData) renderSiteProfile();
+    }
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    if (btn.isConnected) { btn.disabled = false; btn.textContent = orig; }
+  }
+});
+
+let lastCreatedInviteCode = "";
+async function openAdminModal() {
+  openModal("modal-admin");
+  const body = document.getElementById("admin-modal-body");
+  if (!body) return;
+  body.innerHTML = `<div class="skeleton" style="height:90px"></div>`;
+  try {
+    const res = await api("/api/app/admin/overview");
+    renderAdminModal(res);
+  } catch (e) {
+    body.innerHTML = `<div class="notice err"><div class="grow"><b>خطا در بارگذاری پنل سوپرادمین</b><small>${escHtml(e.message)}</small></div></div>`;
+  }
+}
+
+function renderAdminModal(data) {
+  const body = document.getElementById("admin-modal-body");
+  if (!body) return;
+  const st = data.stats || {};
+  const mode = data.registration_mode || "approval";
+  const myUid = String((appState && appState.account && appState.account.user_id) || "");
+  const users = data.users || [];
+  const invites = data.invites || [];
+
+  const usersHtml = users.length ? users.map(u => {
+    const uid = String(u.user_id || "");
+    const isSelf = uid === myUid;
+    const badgeCls = u.status === "active" ? "ok" : u.status === "pending" ? "warn" : "error";
+    const nameStr = u.name || u.display_name || u.username || uid;
+    const unameStr = u.username ? ` (@${u.username})` : "";
+    const actionsHtml = isSelf ? `<span class="badge info">شما</span>` : `
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+        ${u.status !== "active" ? `<button class="btn sm primary" type="button" data-admin-action="approve_free" data-uid="${escHtml(uid)}">✅ تایید رایگان</button>` : ""}
+        ${u.plan !== "pro" && u.role !== "superadmin" ? `<button class="btn sm" type="button" data-admin-action="approve_pro" data-uid="${escHtml(uid)}">⭐ ارتقا به Pro</button>` : ""}
+        ${u.plan === "pro" && u.role !== "superadmin" ? `<button class="btn sm" type="button" data-admin-action="set_free" data-uid="${escHtml(uid)}">↩️ پلن رایگان</button>` : ""}
+        ${u.status === "suspended"
+          ? `<button class="btn sm primary" type="button" data-admin-action="activate" data-uid="${escHtml(uid)}">🔓 رفع مسدودی</button>`
+          : (u.role !== "superadmin" ? `<button class="btn sm danger" type="button" data-admin-action="suspend" data-uid="${escHtml(uid)}">⛔ مسدود</button>` : "")}
+      </div>`;
+    return `<div class="setting-row stack" style="padding:10px 0">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+        <div>
+          <b>${escHtml(nameStr + unameStr)}</b>
+          <div style="font-size:12px;color:var(--muted)" dir="ltr">ID: ${escHtml(uid)} · ${escHtml(planLabel(u.plan))} · ${fa(u.watch_count || 0)} سایت · ${fa(u.channel_count || 0)} کانال</div>
+        </div>
+        <span class="badge ${badgeCls}">${escHtml(statusLabelFa(u.status))}</span>
+      </div>
+      ${actionsHtml}
+    </div>`;
+  }).join("") : `<div class="empty" style="padding:12px">کاربری ثبت نشده است.</div>`;
+
+  const invitesHtml = invites.length ? invites.slice(0, 10).map(inv => `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px">
+      <div>
+        <code dir="ltr">${escHtml(inv.code)}</code>
+        <span style="color:var(--muted)"> · ${escHtml(planLabel(inv.plan))} · ${fa(inv.uses || 0)}/${fa(inv.max_uses || 1)}</span>
+      </div>
+      <button class="btn sm" type="button" data-copy="${escHtml(inv.code)}">📋 کپی</button>
+    </div>`).join("") : `<div style="font-size:12px;color:var(--muted)">هنوز کد دعوتی ساخته نشده است.</div>`;
+
+  body.innerHTML = `
+    <div class="panel-box" style="margin:0 0 12px;background:var(--bg)">
+      <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:13px">
+        <span>👥 کل کاربران: <b>${fa(st.users_total || 0)}</b></span>
+        <span>✅ فعال: <b>${fa(st.users_active || 0)}</b></span>
+        <span>⏳ در انتظار: <b>${fa(st.users_pending || 0)}</b></span>
+        <span>🛰 سایت‌ها: <b>${fa(st.watches_total || 0)}</b></span>
+        <span>📨 صف: <b>${fa(st.pending_outbox || 0)}</b></span>
+      </div>
+    </div>
+
+    <div class="setting-row stack">
+      <div class="setting-info">
+        <b>🔐 حالت ثبت‌نام کاربران جدید</b>
+        <small>${mode === "open" ? "ثبت‌نام آزاد است (کاربر جدید با پلن رایگان فعال می‌شود)" : "عضویت با تایید سوپرادمین یا کد دعوت (پیشنهادی برای کنترل مصرف سرور)"}</small>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn sm ${mode === "approval" ? "primary" : ""}" type="button" data-reg-mode="approval">🔐 تایید / کد دعوت</button>
+        <button class="btn sm ${mode === "open" ? "primary" : ""}" type="button" data-reg-mode="open">🌐 ثبت‌نام آزاد</button>
+      </div>
+    </div>
+
+    <div class="setting-row stack">
+      <div class="setting-info"><b>🎟 ساخت کد دعوت جدید</b><small>کد دعوت یک‌بارمصرف یا چندبارمصرف با پلن مشخص</small></div>
+      <div class="row-inline">
+        <select class="input" id="admin-inv-plan" style="flex:1">
+          <option value="free">پلن رایگان (Free)</option>
+          <option value="pro">پلن حرفه‌ای (Pro)</option>
+        </select>
+        <input class="input" id="admin-inv-uses" type="number" min="1" max="100" value="1" style="width:76px" aria-label="تعداد دفعات مجاز">
+        <button class="btn primary sm" type="button" id="btn-admin-create-inv" onclick="submitCreateInvite(this)">➕ ساخت کد</button>
+      </div>
+      ${lastCreatedInviteCode ? `<div class="notice info" style="margin:6px 0 0"><div class="grow"><b>کد جدید:</b> <code dir="ltr">${escHtml(lastCreatedInviteCode)}</code></div><button class="btn sm" type="button" data-copy="${escHtml(lastCreatedInviteCode)}">📋 کپی</button></div>` : ""}
+      <div style="margin-top:8px">${invitesHtml}</div>
+    </div>
+
+    <div class="group-title" style="margin-top:12px">👥 فهرست کاربران (${fa(users.length)})</div>
+    <div>${usersHtml}</div>`;
+}
+
+async function submitCreateInvite(btn) {
+  const planEl = document.getElementById("admin-inv-plan");
+  const usesEl = document.getElementById("admin-inv-uses");
+  const plan = planEl ? planEl.value : "free";
+  const max_uses = Math.max(1, parseInt((usesEl && usesEl.value) || "1", 10) || 1);
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳…"; }
+  haptic("medium");
+  try {
+    const res = await api("/api/app/admin/invites", {
+      method: "POST",
+      body: JSON.stringify({plan, max_uses}),
+    });
+    lastCreatedInviteCode = (res.invite && res.invite.code) || "";
+    haptic("success");
+    toast("🎟 کد دعوت ساخته شد: " + lastCreatedInviteCode);
+    const overview = await api("/api/app/admin/overview");
+    renderAdminModal(overview);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    if (btn && btn.isConnected) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+document.getElementById("admin-modal-body").addEventListener("click", async ev => {
+  const copyBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-copy]") : null;
+  if (copyBtn) {
+    await copyTextSafe(copyBtn.getAttribute("data-copy") || "");
+    return;
+  }
+  const modeBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-reg-mode]") : null;
+  if (modeBtn && !modeBtn.disabled) {
+    const mode = modeBtn.getAttribute("data-reg-mode");
+    const orig = modeBtn.textContent;
+    modeBtn.disabled = true;
+    modeBtn.textContent = "⏳…";
+    haptic("light");
+    try {
+      await api("/api/app/admin/registration-mode", {method: "POST", body: JSON.stringify({mode})});
+      haptic("success");
+      toast("✅ حالت ثبت‌نام ذخیره شد");
+      const overview = await api("/api/app/admin/overview");
+      renderAdminModal(overview);
+    } catch (e) {
+      haptic("error");
+      toast("❌ " + e.message);
+    } finally {
+      if (modeBtn.isConnected) { modeBtn.disabled = false; modeBtn.textContent = orig; }
+    }
+    return;
+  }
+  const actBtn = ev.target && ev.target.closest ? ev.target.closest("button[data-admin-action]") : null;
+  if (!actBtn || actBtn.disabled) return;
+  const action = actBtn.getAttribute("data-admin-action");
+  const uid = actBtn.getAttribute("data-uid") || "";
+  if (!uid) return;
+  if (action === "suspend") {
+    const ok = await askConfirm(`حساب کاربر ${uid} مسدود شود؟`);
+    if (!ok) return;
+  }
+  const payload = {};
+  if (action === "approve_free") { payload.status = "active"; payload.plan = "free"; }
+  else if (action === "approve_pro") { payload.status = "active"; payload.plan = "pro"; }
+  else if (action === "set_free") { payload.plan = "free"; }
+  else if (action === "activate") { payload.status = "active"; }
+  else if (action === "suspend") { payload.status = "suspended"; }
+  const orig = actBtn.textContent;
+  actBtn.disabled = true;
+  actBtn.textContent = "⏳…";
+  haptic("medium");
+  try {
+    await api(`/api/app/admin/users/${encodeURIComponent(uid)}`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    haptic("success");
+    toast("✅ وضعیت کاربر به‌روزرسانی شد");
+    const overview = await api("/api/app/admin/overview");
+    renderAdminModal(overview);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    if (actBtn.isConnected) { actBtn.disabled = false; actBtn.textContent = orig; }
+  }
+});
 
 document.getElementById("sites-list").innerHTML = `<div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>`;
 loadState();

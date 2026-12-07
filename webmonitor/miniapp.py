@@ -40,6 +40,11 @@ from .health import build_health
 from .miniapp_ui import MINIAPP_HTML as _MINIAPP_HTML
 from .registry import default_crawl
 from .report import render_document
+from .tenants import (
+    ChannelVerificationError, DEFAULT_SIGNUP_MODE, PLANS, QuotaError, TenantUser,
+    USER_SCOPED_SETTINGS, check_watch_quota, enforce_watch_limits, generate_invite_code,
+    verify_and_bind_channel,
+)
 from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
 
 log = logging.getLogger("webmonitor")
@@ -231,6 +236,18 @@ class MiniApp:
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/app", self.handle_app_page)
         app.router.add_get("/api/app/state", self.handle_state)
+        app.router.add_get("/api/app/bootstrap", self.handle_state)
+        app.router.add_post("/api/app/account/redeem-invite", self.handle_redeem_invite)
+        app.router.add_get("/api/app/channels", self.handle_channels_list)
+        app.router.add_post("/api/app/channels", self.handle_channels_add)
+        app.router.add_post("/api/app/channels/{id}/test", self.handle_channel_test)
+        app.router.add_post("/api/app/channels/{id}/toggle", self.handle_channel_toggle)
+        app.router.add_delete("/api/app/channels/{id}", self.handle_channel_delete)
+        app.router.add_post("/api/app/channels/{id}/delete", self.handle_channel_delete)
+        app.router.add_get("/api/app/admin/overview", self.handle_admin_overview)
+        app.router.add_post("/api/app/admin/registration-mode", self.handle_admin_registration_mode)
+        app.router.add_post("/api/app/admin/users/{uid}", self.handle_admin_update_user)
+        app.router.add_post("/api/app/admin/invites", self.handle_admin_create_invite)
         app.router.add_get("/api/app/site/{key}", self.handle_site_detail)
         app.router.add_post("/api/app/site/{key}/check", self.handle_site_check)
         app.router.add_post("/api/app/site/{key}/diagnose", self.handle_site_diagnose)
@@ -279,11 +296,197 @@ class MiniApp:
         s = str(uid or "").strip()
         if not s:
             return False
+        if s == "local" and not self.m.config.telegram.token:
+            return True
         user_row = self.m.store.get_user(s)
         if user_row is not None:
             return str(user_row["role"] or "") == "superadmin" and str(user_row["status"] or "") == "active"
         cfg_admins = {str(x) for x in (self.m.config.telegram.admin_ids or [])}
-        return s in cfg_admins
+        cfg_chats = {str(x) for x in (self.m.config.telegram.chat_ids or []) if str(x).isdigit()}
+        return s in (cfg_admins | cfg_chats)
+
+    def _is_legacy_admin_id(self, uid: str) -> bool:
+        cfg_admins = {str(x) for x in (self.m.config.telegram.admin_ids or [])}
+        cfg_chats = {str(x) for x in (self.m.config.telegram.chat_ids or []) if not str(x).startswith("-")}
+        if uid in (cfg_admins | cfg_chats):
+            return True
+        if uid in set(self.m.store.admin_ids()):
+            bot = getattr(self.m, "bot", None)
+            cache = getattr(bot, "_admin_cache", None) if bot is not None else None
+            if isinstance(cache, dict):
+                cached = cache.get(uid)
+                if cached and cached[1] > time.time() and cached[0] is False:
+                    return False
+            return True
+        return False
+
+    def _ensure_user_from_identity(self, uid: str, user_dict: dict | None = None, *, allow_register: bool = False) -> TenantUser | None:
+        row = self.m.store.get_user(uid)
+        name = ""
+        username = ""
+        if isinstance(user_dict, dict):
+            name = " ".join(filter(None, [user_dict.get("first_name"), user_dict.get("last_name")])) or str(user_dict.get("username") or "")
+            username = str(user_dict.get("username") or "").strip()
+        if row is not None:
+            updated = self.m.store.update_user(
+                uid, username=username or row["username"], name=name or row["name"], last_seen=time.time()
+            )
+            actor = TenantUser.from_row(updated or row)
+            if actor.is_superadmin and actor.is_active and uid.isdigit():
+                self.m.store.touch_admin(uid, actor.name or uid)
+            return actor
+        if self._is_legacy_admin_id(uid):
+            was_empty = self.m.store.user_count() == 0
+            if uid.isdigit():
+                self.m.store.touch_admin(uid, name or uid)
+            if was_empty:
+                self.m.store.migrate_to_multitenant(uid, legacy_channels=self.m.config.telegram.chat_ids)
+            row = self.m.store.upsert_user(
+                uid, username=username, name=name or "SuperAdmin",
+                role="superadmin", plan="superadmin", status="active",
+            )
+            return TenantUser.from_row(row)
+        if allow_register and uid.isdigit():
+            reg_mode = self.m.store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE)
+            status = "active" if reg_mode == "open" else "pending"
+            row = self.m.store.upsert_user(uid, username=username, name=name or uid, role="user", plan="free", status=status)
+            return TenantUser.from_row(row)
+        return None
+
+    def _resolve_actor(self, request: web.Request, *, allow_register: bool = False) -> tuple[str | None, TenantUser | None, web.Response | None]:
+        if "_authenticate" in self.__dict__:
+            ok, legacy_uid = self._authenticate(request)
+            if ok:
+                uid_s = str(legacy_uid or "local")
+                actor = self._ensure_user_from_identity(uid_s, None, allow_register=allow_register) if uid_s != "local" else None
+                return uid_s, actor, None
+            return None, None, web.json_response({"ok": False, "error": "دسترسی غیرمجاز"}, status=403)
+        if getattr(request, "method", "GET") in ("POST", "PUT", "DELETE", "PATCH"):
+            csrf_err = _check_csrf(request)
+            if csrf_err:
+                return None, None, web.json_response({"ok": False, "error": csrf_err}, status=403)
+        bot_token = self.m.config.telegram.token
+        if not bot_token:
+            if any(request.headers.get(h) for h in _PROXY_HEADERS):
+                return None, None, web.json_response({"ok": False, "error": "حالت بدون توکن فقط از روی خود سیستم (localhost مستقیم) مجاز است."}, status=403)
+            remote = getattr(request, "remote", None)
+            if remote is not None and not netguard.is_direct_loopback(remote, request.headers):
+                return None, None, web.json_response({"ok": False, "error": "حالت بدون توکن فقط از روی localhost مجاز است."}, status=403)
+            return "local", None, None
+
+        init_data = request.headers.get("X-Telegram-Init-Data", "")
+        if init_data:
+            user = validate_init_data(init_data, bot_token)
+            if user is not None:
+                uid = str(user.get("id", "")).strip()
+                actor = self._ensure_user_from_identity(uid, user, allow_register=allow_register)
+                if actor is not None:
+                    return uid, actor, None
+                return None, None, web.json_response({"ok": False, "error": "این اکانت تلگرام دسترسی ندارد."}, status=403)
+
+        token = request.headers.get("X-Admin-Token", "")
+        if token:
+            uid = verify_admin_token(token, miniapp_secret(self.m.store))
+            if uid:
+                if uid == "local" and not self.m.store.admin_ids() and not self.m.config.telegram.admin_ids:
+                    return "local", None, None
+                actor = self._ensure_user_from_identity(uid, None, allow_register=False)
+                if actor is not None:
+                    return uid, actor, None
+        return None, None, web.json_response(
+            {"ok": False, "error": "نشست منقضی شده یا دسترسی غیرمجاز است. لطفاً دوباره از داخل ربات دکمهٔ «🚀 مینی‌اپ» را بزنید."},
+            status=403,
+        )
+
+    def _require_active_actor(self, request: web.Request) -> tuple[str, TenantUser | None, web.Response | None]:
+        uid, actor, err = self._resolve_actor(request, allow_register=False)
+        if err is not None:
+            return "", None, err
+        if actor is not None and not actor.is_active:
+            msg = (
+                "حساب کاربری شما معلق شده است. برای پیگیری با مدیر سیستم تماس بگیرید."
+                if actor.status == "suspended"
+                else "حساب کاربری شما در انتظار تأیید مدیر سیستم است."
+            )
+            return "", actor, web.json_response({"ok": False, "account_status": actor.status, "error": msg}, status=403)
+        return uid or "local", actor, None
+
+    def _require_superadmin(self, request: web.Request) -> tuple[str, web.Response | None]:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return "", err
+        if uid != "local" and not self._is_superadmin(uid):
+            return "", web.json_response({"ok": False, "error": "فقط سوپرادمین به این بخش دسترسی دارد"}, status=403)
+        return uid, None
+
+    def _use_legacy_scope(self, uid: str, actor: TenantUser | None) -> bool:
+        return bool(uid == "local" or (actor is None and not self.m.store.is_multitenant_active()))
+
+    def _list_scoped_records(self, uid: str, actor: TenantUser | None) -> list:
+        if self._use_legacy_scope(uid, actor):
+            return self.m.registry.records(all_owners=True)
+        return self.m.registry.records(owner_id=uid)
+
+    def _get_scoped_record(self, key: int, uid: str, actor: TenantUser | None):
+        if self._use_legacy_scope(uid, actor):
+            return self.m.registry.get(key=key, all_owners=True)
+        return self.m.registry.get(key=key, owner_id=uid)
+
+    def _owner_setting(self, uid: str, actor: TenantUser | None, key: str, default: str) -> str:
+        if key in USER_SCOPED_SETTINGS and not self._use_legacy_scope(uid, actor):
+            val = self.m.store.get_user_setting(uid, key, "")
+            if val != "":
+                return val
+        return self.m.store.get_setting(key, default)
+
+    def _set_owner_setting(self, uid: str, actor: TenantUser | None, key: str, value: str) -> None:
+        if key in USER_SCOPED_SETTINGS and not self._use_legacy_scope(uid, actor):
+            self.m.store.set_user_setting(uid, key, value)
+            if self._is_superadmin(uid):
+                self.m.store.set_setting(key, value)
+        else:
+            self.m.store.set_setting(key, value)
+
+    def _validate_target_chat_id(self, uid: str, raw_target: str) -> tuple[str, web.Response | None]:
+        tcid = str(raw_target or "").strip()
+        if not tcid:
+            return "", None
+        ch = self.m.store.get_channel_by_chat_id(tcid)
+        if ch is None or str(ch["owner_id"]) != uid:
+            return "", web.json_response({"ok": False, "error": "کانال مقصد انتخاب‌شده متعلق به حساب شما نیست"}, status=403)
+        return tcid, None
+
+    def _serialize_account(self, uid: str, actor: TenantUser | None, watch_count: int) -> dict:
+        if actor is None:
+            lim = PLANS["superadmin"]
+            is_sa = True
+            role, plan, status = "superadmin", "superadmin", "active"
+            name, username = "Local Admin", ""
+            channels_count = 0
+        else:
+            lim = actor.effective_limits()
+            is_sa = actor.is_superadmin
+            role, plan, status = actor.role, actor.plan, actor.status
+            name, username = actor.name, actor.username
+            channels_count = len(self.m.store.list_user_channels(uid))
+        data = {
+            "user_id": uid,
+            "name": name,
+            "username": username,
+            "role": role,
+            "plan": plan,
+            "status": status,
+            "max_watches": lim.max_watches,
+            "max_subpages": lim.max_subpages,
+            "min_interval": lim.min_interval,
+            "allow_browser": lim.allow_browser,
+            "allow_proxy": lim.allow_proxy,
+            "watch_count": watch_count,
+            "channel_count": channels_count,
+        }
+        if is_sa:
+            data["registration_mode"] = self.m.store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE)
+        return data
 
     def _is_authorized_user(self, uid: str) -> bool:
         """Authorize active registered users, static config admins, or legacy DB admins."""
@@ -421,6 +624,8 @@ class MiniApp:
             "crawl_enabled": bool(w and w.crawl),
             "crawl_max_pages": w.crawl.max_pages if (w and w.crawl) else 0,
             "has_cookies": has_cookies,
+            "target_chat_id": record.target_chat_id,
+            "owner_id": record.owner_id,
             "keywords": list(w.keywords) if w else [],
             "only_keywords": bool(w.only_keywords) if w else False,
             "track_links": bool(w.track_links) if w else True,
@@ -494,12 +699,30 @@ class MiniApp:
         )
 
     async def handle_state(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._resolve_actor(request, allow_register=True)
         if err is not None:
             return err
         now = time.time()
         store = self.m.store
-        records = self.m.registry.records(all_owners=True)
+        if actor is not None and not actor.is_active:
+            return web.json_response({
+                "ok": True,
+                "account_status": actor.status,
+                "account": self._serialize_account(uid or "", actor, 0),
+                "uptime_human": human_duration(now - self.m.started_at),
+                "pending_outbox": 0,
+                "sites": [],
+                "challenges": [],
+                "channels": [],
+                "health": None,
+                "activity_7d": [],
+                "profiles": USE_CASE_PROFILES,
+                "settings": {},
+            })
+
+        is_legacy = self._use_legacy_scope(uid or "local", actor)
+        owner_filter = None if is_legacy else uid
+        records = self._list_scoped_records(uid or "local", actor)
         counts_24h = store.event_counts_since(now - 86400)
         page_counts = store.page_counts()
         watch_states = store.all_watch_states()
@@ -508,44 +731,51 @@ class MiniApp:
 
         challenges = []
         if getattr(self.m, "challenge", None):
-            for tok, sess in list(self.m.challenge._sessions.items()):
-                if not sess.expired:
-                    challenges.append({
-                        "token": tok,
-                        "watch_id": sess.watch_id,
-                        "watch_label": sess.watch_label,
-                        "url": sess.url,
-                        "remaining": max(0, int(sess.expires_at - now)),
-                    })
+            active_sessions = (
+                self.m.challenge.list_active() if is_legacy else self.m.challenge.list_active(owner_id=uid)
+            )
+            for sess in active_sessions:
+                challenges.append({
+                    "token": sess.token,
+                    "watch_id": sess.watch_id,
+                    "watch_label": sess.watch_label,
+                    "url": sess.url,
+                    "remaining": max(0, int(sess.expires_at - now)),
+                })
 
+        is_sa = (uid == "local") or self._is_superadmin(uid or "")
+        channels = [] if is_legacy else store.list_user_channels(uid or "")
         return web.json_response({
             "ok": True,
+            "account_status": "active",
+            "account": self._serialize_account(uid or "local", actor, len(records)),
             "uptime_human": human_duration(now - self.m.started_at),
-            "pending_outbox": store.pending_count(),
+            "pending_outbox": store.pending_count() if is_sa else 0,
             "sites": sites,
             "challenges": challenges,
-            "health": self._health(now),
-            "activity_7d": store.daily_activity(7, now=now),
+            "channels": channels,
+            "health": self._health(now) if is_sa else None,
+            "activity_7d": store.daily_activity(7, now=now, owner_id=owner_filter),
             "profiles": USE_CASE_PROFILES,
             "settings": {
-                "report_style": store.get_setting("default_report_style", "inline"),
-                "auto_screenshot": store.get_setting("auto_screenshot", "off") == "on",
-                "quiet_hours": store.get_setting("quiet_hours", "off") == "on",
-                "daily_digest": store.get_setting("daily_report", "on") != "off",
+                "report_style": self._owner_setting(uid or "local", actor, "default_report_style", "inline"),
+                "auto_screenshot": self._owner_setting(uid or "local", actor, "auto_screenshot", "off") == "on",
+                "quiet_hours": self._owner_setting(uid or "local", actor, "quiet_hours", "off") == "on",
+                "daily_digest": self._owner_setting(uid or "local", actor, "daily_report", "on") != "off",
                 "startup_notify": store.get_setting("startup_notify", "on") != "off",
-                "channels_disconnected": store.get_setting("channels_disconnected", "off") == "on",
-                "fallback_proxy": store.get_setting("fallback_proxy", "auto"),
+                "channels_disconnected": self._owner_setting(uid or "local", actor, "channels_disconnected", "off") == "on",
+                "fallback_proxy": store.get_setting("fallback_proxy", "auto") if is_sa else "off",
             },
         })
 
     async def handle_site_detail(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت پیدا نشد"}, status=404)
         now = time.time()
@@ -565,10 +795,11 @@ class MiniApp:
             })
         active_challenge = None
         if getattr(self.m, "challenge", None):
-            for tok, sess in list(self.m.challenge._sessions.items()):
-                if not sess.expired and sess.watch_id == record.id:
+            is_legacy = self._use_legacy_scope(uid, actor)
+            for sess in (self.m.challenge.list_active() if is_legacy else self.m.challenge.list_active(owner_id=uid)):
+                if sess.watch_id == record.id:
                     active_challenge = {
-                        "token": tok,
+                        "token": sess.token,
                         "url": sess.url,
                         "remaining": max(0, int(sess.expires_at - now)),
                     }
@@ -583,13 +814,13 @@ class MiniApp:
         })
 
     async def handle_site_check(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         started = time.monotonic()
@@ -598,17 +829,18 @@ class MiniApp:
         return web.json_response({"ok": True, "outcome": outcome, "elapsed": elapsed})
 
     async def handle_site_diagnose(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         w = record.watch
         results = await self.m.diagnose(w.url, base=w)
+        allow_browser = actor is None or actor.effective_limits().allow_browser
         rows = [
             {
                 "route": route,
@@ -619,6 +851,7 @@ class MiniApp:
                 "detail": detail,
             }
             for route, engine, ok, detail in results
+            if allow_browser or engine != "browser"
         ]
         recommended = None
         for route in ("direct", "fallback"):
@@ -633,14 +866,18 @@ class MiniApp:
         return web.json_response({"ok": True, "results": rows, "recommended": recommended})
 
     async def handle_site_screenshot(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
-        _, uid = self._authenticate(request)
+        if actor is not None and not actor.effective_limits().allow_browser:
+            return web.json_response(
+                {"ok": False, "error": "گرفتن اسکرین‌شات زنده (مرورگر) در پلن فعلی شما فعال نیست."},
+                status=403,
+            )
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -720,13 +957,13 @@ class MiniApp:
 
     async def handle_site_preview(self, request: web.Request) -> web.Response:
         """Live dry-run extraction preview for a site (optionally testing draft selector/exclude/regex rules)."""
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -823,13 +1060,13 @@ class MiniApp:
         })
 
     async def handle_site_update(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -911,9 +1148,23 @@ class MiniApp:
                 spec["crawl"] = dict(spec["crawl"], interval_seconds=max(900, int(spec["interval_seconds"])))
             except (TypeError, ValueError):
                 pass
+        target_chat_id: str | None = None
+        if "target_chat_id" in data:
+            tcid, ch_err = self._validate_target_chat_id(uid, str(data.get("target_chat_id") or ""))
+            if ch_err is not None:
+                return ch_err
+            target_chat_id = tcid
+        if actor is not None:
+            try:
+                enforce_watch_limits(actor, spec, is_new=False)
+            except QuotaError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=403)
         try:
             async with self.m._registry_lock:
-                updated = self.m.registry.update(key, spec, all_owners=True)
+                if self._use_legacy_scope(uid, actor):
+                    updated = self.m.registry.update(key, spec, all_owners=True, target_chat_id=target_chat_id)
+                else:
+                    updated = self.m.registry.update(key, spec, owner_id=uid, target_chat_id=target_chat_id)
                 state_updates = {}
                 if "engine" in data:
                     state_updates["engine"] = None if spec.get("engine") == "auto" else spec.get("engine")
@@ -928,13 +1179,13 @@ class MiniApp:
 
     async def handle_apply_suggestion(self, request: web.Request) -> web.Response:
         """Use the selector the monitor found after the old one stopped matching, and check the site once."""
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         found = getattr(self.m, "_suggestions", {}).get(record.id)
@@ -945,7 +1196,10 @@ class MiniApp:
         spec["selector"] = found["selector"]
         try:
             async with self.m._registry_lock:
-                updated = self.m.registry.update(key, spec, all_owners=True)
+                if self._use_legacy_scope(uid, actor):
+                    updated = self.m.registry.update(key, spec, all_owners=True)
+                else:
+                    updated = self.m.registry.update(key, spec, owner_id=uid)
                 self.m._suggestions.pop(record.id, None)
                 await self.m.apply_watch(updated.watch)
         except ConfigError as exc:
@@ -954,26 +1208,26 @@ class MiniApp:
         return web.json_response({"ok": True, "selector": found["selector"], "outcome": outcome})
 
     async def handle_site_reset(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         await self.m.reset_watch_runtime(record.id, clear_cookies=True)
         return web.json_response({"ok": True})
 
     async def handle_site_cookies(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -994,26 +1248,31 @@ class MiniApp:
         return web.json_response({"ok": True, "count": count})
 
     async def handle_site_delete(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
         async with self.m._registry_lock:
-            removed = self.m.registry.delete(key, all_owners=True)
+            if self._use_legacy_scope(uid, actor):
+                removed = self.m.registry.delete(key, all_owners=True)
+            else:
+                removed = self.m.registry.delete(key, owner_id=uid)
             if removed is not None:
                 await self.m.remove_watch(removed.id)
         if removed is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         return web.json_response({"ok": True})
 
-    async def _run_analysis(self, url: str, proxy=None) -> Analysis:
+    async def _run_analysis(self, url: str, proxy=None, *, allow_browser: bool = True) -> Analysis:
         try:
             return await asyncio.wait_for(
                 analyze(
                     self.m.config, url,
-                    http=self.m.http, browser=self.m.browser, impersonate=self.m.impersonate,
+                    http=self.m.http,
+                    browser=(self.m.browser if allow_browser else None),
+                    impersonate=self.m.impersonate,
                     proxy=proxy,
                 ),
                 timeout=110,
@@ -1023,9 +1282,10 @@ class MiniApp:
 
     async def handle_analyze(self, request: web.Request) -> web.Response:
         """Smart URL analyzer for the Mini App add-site wizard (parity with Telegram bot wizard)."""
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        allow_browser = actor is None or actor.effective_limits().allow_browser
         try:
             data = await request.json()
             if not isinstance(data, dict):
@@ -1042,13 +1302,13 @@ class MiniApp:
                 {"ok": False, "error": "آدرس‌های داخلی یا خصوصی سرور قابل پایش نیستند"},
                 status=400,
             )
-        analysis = await self._run_analysis(url)
+        analysis = await self._run_analysis(url, allow_browser=allow_browser)
         direct = analysis
         usable = bool(analysis.final_url) and not analysis.error and not analysis.blocked
         if not usable and self.m.config.global_proxy is None:
             fallback = await self.m.fallback_proxy()
             if fallback is not None:
-                proxied = await self._run_analysis(url, fallback)
+                proxied = await self._run_analysis(url, fallback, allow_browser=allow_browser)
                 if proxied.final_url and not proxied.error and not proxied.blocked:
                     analysis = proxied
                 else:
@@ -1128,7 +1388,7 @@ class MiniApp:
         })
 
     async def handle_add_site(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         try:
@@ -1225,26 +1485,38 @@ class MiniApp:
             except ConfigError as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=400)
             spec["proxy"] = raw_px
+        target_chat_id, ch_err = self._validate_target_chat_id(uid, str(data.get("target_chat_id") or ""))
+        if ch_err is not None:
+            return ch_err
         try:
             async with self.m._registry_lock:
-                record = self.m.registry.add(spec, created_by="miniapp")
+                if actor is not None:
+                    enforce_watch_limits(actor, spec, is_new=True, current_watch_count=self.m.store.count_watches(uid))
+                owner_arg = None if self._use_legacy_scope(uid, actor) else uid
+                record = self.m.registry.add(
+                    spec, created_by=uid or "miniapp", owner_id=owner_arg, target_chat_id=target_chat_id
+                )
                 state_seed = {}
                 pref_engine = str(data.get("preferred_engine") or "")
+                allow_browser = actor is None or actor.effective_limits().allow_browser
                 if record.watch.engine == "auto" and pref_engine in ("impersonate", "browser"):
-                    state_seed["engine"] = pref_engine
+                    if pref_engine != "browser" or allow_browser:
+                        state_seed["engine"] = pref_engine
                 if data.get("route") == "fallback":
                     state_seed["route"] = "fallback"
                 if state_seed:
                     self.m.store.update_watch(record.id, **state_seed)
                 await self.m.apply_watch(record.watch)
                 self.m.trigger(record.id)
+        except QuotaError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=403)
         except ConfigError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         return web.json_response({"ok": True, "key": record.key})
 
     async def handle_recent_events(self, request: web.Request) -> web.Response:
-        """Cross-site activity stream: the newest events of every watch, optionally only changes or errors."""
-        err = self._require_auth(request)
+        """Cross-site activity stream: the newest events of every watch (scoped to owner)."""
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         kind = (request.query.get("kind") or request.query.get("filter") or "all").strip()
@@ -1254,8 +1526,11 @@ class MiniApp:
             limit = max(1, min(100, int(request.query.get("limit") or 40)))
         except ValueError:
             return web.json_response({"ok": False, "error": "تعداد نامعتبر"}, status=400)
-        rows = await asyncio.to_thread(self.m.store.recent_events, None, limit, _EVENT_KIND_FILTERS.get(kind))
-        records = {r.id: r for r in self.m.registry.records(all_owners=True)}
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        rows = await asyncio.to_thread(
+            self.m.store.recent_events, None, limit, _EVENT_KIND_FILTERS.get(kind), owner_id=owner_filter
+        )
+        records = {r.id: r for r in self._list_scoped_records(uid, actor)}
         events = []
         for row in rows:
             item = self._serialize_event(row)
@@ -1268,8 +1543,8 @@ class MiniApp:
         return web.json_response({"ok": True, "kind": kind, "events": events})
 
     async def handle_bulk(self, request: web.Request) -> web.Response:
-        """One action on several sites at once (pause, resume, check, silent on/off, delete)."""
-        err = self._require_auth(request)
+        """One action on several sites at once (pause, resume, check, silent on/off, delete) — scoped to owner."""
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         try:
@@ -1286,16 +1561,20 @@ class MiniApp:
             return web.json_response({"ok": False, "error": "هیچ سایتی انتخاب نشده است"}, status=400)
         if len(keys) > BULK_MAX:
             return web.json_response({"ok": False, "error": f"حداکثر {fa_digits(BULK_MAX)} سایت در هر بار"}, status=400)
+        is_legacy = self._use_legacy_scope(uid, actor)
         done, failed = 0, []
         for key in keys:
             try:
                 async with self.m._registry_lock:
-                    record = self.m.registry.get(key=key, all_owners=True)
+                    record = self._get_scoped_record(key, uid, actor)
                     if record is None:
                         failed.append({"key": key, "error": "سایت یافت نشد"})
                         continue
                     if action == "delete":
-                        removed = self.m.registry.delete(key, all_owners=True)
+                        removed = (
+                            self.m.registry.delete(key, all_owners=True)
+                            if is_legacy else self.m.registry.delete(key, owner_id=uid)
+                        )
                         if removed is not None:
                             await self.m.remove_watch(removed.id)
                     elif action == "check":
@@ -1306,7 +1585,11 @@ class MiniApp:
                     else:
                         field, value = {"pause": ("enabled", False), "resume": ("enabled", True),
                                         "silent_on": ("silent", True), "silent_off": ("silent", False)}[action]
-                        updated = self.m.registry.update(key, dict(record.spec, **{field: value}), all_owners=True)
+                        new_spec = dict(record.spec, **{field: value})
+                        updated = (
+                            self.m.registry.update(key, new_spec, all_owners=True)
+                            if is_legacy else self.m.registry.update(key, new_spec, owner_id=uid)
+                        )
                         if updated.watch is not None:
                             await self.m.apply_watch(updated.watch)
             except ConfigError as exc:
@@ -1317,13 +1600,13 @@ class MiniApp:
 
     async def handle_site_clone(self, request: web.Request) -> web.Response:
         """Duplicate a site with all its settings (optionally under a new name or for another address)."""
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         try:
@@ -1347,23 +1630,35 @@ class MiniApp:
         spec["name"] = str(data.get("name") or "").strip() or f"{record.label} (کپی)"
         try:
             async with self.m._registry_lock:
-                clone = self.m.registry.add(spec, created_by="miniapp")
+                if actor is not None:
+                    enforce_watch_limits(actor, spec, is_new=True, current_watch_count=self.m.store.count_watches(uid))
+                owner_arg = None if self._use_legacy_scope(uid, actor) else uid
+                clone = self.m.registry.add(
+                    spec, created_by=uid or "miniapp", owner_id=owner_arg, target_chat_id=record.target_chat_id
+                )
                 if clone.watch is not None:
                     await self.m.apply_watch(clone.watch)
                     self.m.trigger(clone.id)
+        except QuotaError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=403)
         except ConfigError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         return web.json_response({"ok": True, "key": clone.key, "id": clone.id, "name": clone.label})
 
     async def handle_check_all(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
-        self.m.trigger_all()
-        return web.json_response({"ok": True, "count": len(self.m.watches)})
+        if self._use_legacy_scope(uid, actor):
+            self.m.trigger_all()
+            return web.json_response({"ok": True, "count": len(self.m.watches)})
+        records = [r for r in self._list_scoped_records(uid, actor) if r.watch and r.watch.enabled]
+        for r in records:
+            self.m.trigger(r.id)
+        return web.json_response({"ok": True, "count": len(records)})
 
     async def handle_clear_outbox(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, err = self._require_superadmin(request)
         if err is not None:
             return err
         watch_id = None
@@ -1377,8 +1672,8 @@ class MiniApp:
         return web.json_response({"ok": True, "cleared": cleared})
 
     async def handle_cleanup_cache(self, request: web.Request) -> web.Response:
-        """Mode 1 (Clean Fresh Start): wipe all cached pages/history/shots while keeping watches & channels."""
-        err = self._require_auth(request)
+        """Mode 1 (Clean Fresh Start): wipe cached pages/history/shots scoped strictly to owner."""
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         clear_cookies = False
@@ -1388,12 +1683,13 @@ class MiniApp:
                 clear_cookies = bool(data.get("clear_cookies", False))
         except Exception:
             pass
-        result = await self.m.clear_all_cache_and_history(clear_cookies=clear_cookies)
+        owner_arg = None if self._use_legacy_scope(uid, actor) else uid
+        result = await self.m.clear_all_cache_and_history(owner_id=owner_arg, clear_cookies=clear_cookies)
         return web.json_response({"ok": True, **result})
 
     async def handle_factory_reset(self, request: web.Request) -> web.Response:
-        """Mode 2 (Factory Reset): wipe all watches, history, shots, cookies, and panel settings."""
-        err = self._require_auth(request)
+        """Mode 2 (Factory Reset): wipe watches, history, shots, cookies, and panel settings scoped to owner."""
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         try:
@@ -1403,11 +1699,14 @@ class MiniApp:
         except Exception:
             return web.json_response({"ok": False, "error": "تایید صریح برای صفر کردن پنل الزامی است"}, status=400)
         disconnect_channels = bool(data.get("disconnect_channels", True))
-        result = await self.m.factory_reset_panel(disconnect_channels=disconnect_channels)
+        owner_arg = None if self._use_legacy_scope(uid, actor) else uid
+        result = await self.m.factory_reset_panel(owner_id=owner_arg, disconnect_channels=disconnect_channels)
+        if owner_arg is not None and self._is_superadmin(uid) and disconnect_channels:
+            self.m.store.set_setting("channels_disconnected", "on")
         return web.json_response({"ok": True, **result})
 
     async def handle_settings(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         try:
@@ -1417,19 +1716,22 @@ class MiniApp:
         except Exception:
             return web.json_response({"ok": False, "error": "دادهٔ نامعتبر"}, status=400)
         store = self.m.store
+        is_sa = (uid == "local") or self._is_superadmin(uid)
         if "report_style" in data and data["report_style"] in REPORT_STYLES:
-            store.set_setting("default_report_style", data["report_style"])
+            self._set_owner_setting(uid, actor, "default_report_style", data["report_style"])
         if "auto_screenshot" in data:
-            store.set_setting("auto_screenshot", "on" if data["auto_screenshot"] else "off")
+            self._set_owner_setting(uid, actor, "auto_screenshot", "on" if data["auto_screenshot"] else "off")
         if "quiet_hours" in data:
-            store.set_setting("quiet_hours", "on" if data["quiet_hours"] else "off")
+            self._set_owner_setting(uid, actor, "quiet_hours", "on" if data["quiet_hours"] else "off")
         if "daily_digest" in data:
-            store.set_setting("daily_report", "on" if data["daily_digest"] else "off")
-        if "startup_notify" in data:
-            store.set_setting("startup_notify", "on" if data["startup_notify"] else "off")
+            self._set_owner_setting(uid, actor, "daily_report", "on" if data["daily_digest"] else "off")
         if "channels_disconnected" in data:
-            store.set_setting("channels_disconnected", "on" if data["channels_disconnected"] else "off")
+            self._set_owner_setting(uid, actor, "channels_disconnected", "on" if data["channels_disconnected"] else "off")
+        if "startup_notify" in data and is_sa:
+            store.set_setting("startup_notify", "on" if data["startup_notify"] else "off")
         if "fallback_proxy" in data:
+            if not is_sa:
+                return web.json_response({"ok": False, "error": "تغییر پروکسی پشتیبان سرور فقط برای سوپرادمین مجاز است"}, status=403)
             raw_fp = str(data["fallback_proxy"] or "").strip()
             if raw_fp in ("", "auto", "-"):
                 store.set_setting("fallback_proxy", "auto")
@@ -1444,13 +1746,14 @@ class MiniApp:
         return web.json_response({"ok": True})
 
     async def handle_search(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         q = (request.query.get("q") or "").strip()
         if not q:
             return web.json_response({"ok": True, "results": []})
-        rows = await asyncio.to_thread(self.m.store.search_events, q, 25)
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        rows = await asyncio.to_thread(self.m.store.search_events, q, 25, 400, owner_id=owner_filter)
         return web.json_response({"ok": True, "results": [self._serialize_event(r) for r in rows]})
 
     def _verify_download_request(self, request: web.Request, scope: str,
@@ -1476,12 +1779,12 @@ class MiniApp:
             return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
         return None
 
-    def _build_event_report(self, request: web.Request) -> tuple[int, str, str, str] | web.Response:
+    def _build_event_report(self, request: web.Request, *, owner_id: str | None = None) -> tuple[int, str, str, str] | web.Response:
         try:
             event_id = int(request.match_info["event_id"])
         except (KeyError, TypeError, ValueError):
             return web.json_response({"ok": False, "error": "شناسهٔ رویداد نامعتبر است"}, status=400)
-        row = self.m.store.get_event(event_id)
+        row = self.m.store.get_event(event_id, owner_id=owner_id)
         if row is None:
             return web.json_response({"ok": False, "error": "این رویداد پیدا نشد"}, status=404)
         try:
@@ -1498,14 +1801,15 @@ class MiniApp:
 
     async def handle_event_report(self, request: web.Request) -> web.Response:
         """Render a standalone interactive dark/light HTML diff document for one historical event."""
-        ok, uid_or_err = self._authenticate(request)
-        if not ok:
-            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
-        built = self._build_event_report(request)
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        owner_filter = None if (self._use_legacy_scope(uid, actor) or self._is_superadmin(uid)) else uid
+        built = self._build_event_report(request, owner_id=owner_filter)
         if isinstance(built, web.Response):
             return built
         event_id, filename, html_doc, _ = built
-        dl_token = make_download_token(miniapp_secret(self.m.store), uid_or_err or "local", f"event_report:{event_id}")
+        dl_token = make_download_token(miniapp_secret(self.m.store), uid or "local", f"event_report:{event_id}")
         return web.json_response({
             "ok": True,
             "id": event_id,
@@ -1542,20 +1846,18 @@ class MiniApp:
         )
 
     async def handle_event_report_send(self, request: web.Request) -> web.Response:
-        """Fallback for Telegram clients without downloadFile: send the HTML report to the admin's chat."""
-        csrf_err = _check_csrf(request)
-        if csrf_err:
-            return web.json_response({"ok": False, "error": csrf_err}, status=403)
-        ok, uid_or_err = self._authenticate(request)
-        if not ok:
-            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
-        built = self._build_event_report(request)
+        """Fallback for Telegram clients without downloadFile: send the HTML report to the user's chat."""
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        owner_filter = None if (self._use_legacy_scope(uid, actor) or self._is_superadmin(uid)) else uid
+        built = self._build_event_report(request, owner_id=owner_filter)
         if isinstance(built, web.Response):
             return built
         event_id, filename, html_doc, doc_title = built
         if not hasattr(self.m.notifier, "send_document"):
             return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
-        target_chat = uid_or_err if (uid_or_err and uid_or_err != "local") else ((self.m._backup_targets() or [None])[0])
+        target_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
         if not target_chat:
             return web.json_response({"ok": False, "error": "چت مقصد برای ارسال فایل مشخص نیست"}, status=400)
         try:
@@ -1570,23 +1872,29 @@ class MiniApp:
             return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
         return web.json_response({"ok": True, "id": event_id, "filename": filename, "sent_to_chat": True})
 
-    def _build_export_bundle(self, *, redact: bool = True) -> tuple[str, dict, int]:
+    def _build_export_bundle(self, *, redact: bool = True, owner_id: str | None = None) -> tuple[str, dict, int]:
+        records = (
+            self.m.registry.records(owner_id=owner_id)
+            if owner_id is not None
+            else self.m.registry.records(all_owners=True)
+        )
         specs = [
             redact_watch_spec(record.spec) if redact else dict(record.spec)
-            for record in self.m.registry.records(all_owners=True)
+            for record in records
         ]
         stamp = time.strftime("%Y%m%d-%H%M")
         bundle = {"exported": format_ts(time.time(), self.m.tz), "watches": specs}
         return f"watches-{stamp}.json", bundle, len(specs)
 
     async def handle_export(self, request: web.Request) -> web.Response:
-        """Export all watch definitions as a portable JSON bundle (redacting proxy/auth secrets by default)."""
-        ok, uid_or_err = self._authenticate(request)
-        if not ok:
-            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        """Export the caller's watch definitions as a portable JSON bundle (redacting secrets by default)."""
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
         redact = request.query.get("redact", "1") != "0"
-        filename, bundle, count = self._build_export_bundle(redact=redact)
-        dl_token = make_download_token(miniapp_secret(self.m.store), uid_or_err or "local", "export_watches")
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        filename, bundle, count = self._build_export_bundle(redact=redact, owner_id=owner_filter)
+        dl_token = make_download_token(miniapp_secret(self.m.store), uid or "local", "export_watches")
         return web.json_response({
             "ok": True,
             "count": count,
@@ -1600,7 +1908,13 @@ class MiniApp:
         err = self._verify_download_request(request, "export_watches")
         if err is not None:
             return err
-        filename, bundle, _ = self._build_export_bundle(redact=True)
+        token_q = (request.query.get("t") or "").strip()
+        uid = verify_download_token(token_q, miniapp_secret(self.m.store), "export_watches") if token_q else None
+        if not uid:
+            _, uid = self._authenticate(request)
+        actor = TenantUser.from_row(self.m.store.get_user(uid)) if (uid and uid != "local" and self.m.store.get_user(uid)) else None
+        owner_filter = None if self._use_legacy_scope(uid or "local", actor) else uid
+        filename, bundle, _ = self._build_export_bundle(redact=True, owner_id=owner_filter)
         body = json.dumps(bundle, ensure_ascii=False, indent=2)
         return web.Response(
             text=body,
@@ -1614,19 +1928,17 @@ class MiniApp:
         )
 
     async def handle_export_send(self, request: web.Request) -> web.Response:
-        """Fallback for Telegram clients without downloadFile: send the redacted JSON backup to the admin's chat."""
-        csrf_err = _check_csrf(request)
-        if csrf_err:
-            return web.json_response({"ok": False, "error": csrf_err}, status=403)
-        ok, uid_or_err = self._authenticate(request)
-        if not ok:
-            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        """Fallback for Telegram clients without downloadFile: send the redacted JSON backup to the user's chat."""
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
         if not hasattr(self.m.notifier, "send_document"):
             return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
-        target_chat = uid_or_err if (uid_or_err and uid_or_err != "local") else ((self.m._backup_targets() or [None])[0])
+        target_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
         if not target_chat:
             return web.json_response({"ok": False, "error": "چت مقصد برای ارسال فایل مشخص نیست"}, status=400)
-        filename, bundle, count = self._build_export_bundle(redact=True)
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        filename, bundle, count = self._build_export_bundle(redact=True, owner_id=owner_filter)
         body = json.dumps(bundle, ensure_ascii=False, indent=2).encode("utf-8")
         try:
             await self.m.notifier.send_document(
@@ -1642,13 +1954,13 @@ class MiniApp:
 
     async def handle_site_archive(self, request: web.Request) -> web.Response:
         """Prepare metadata and a scoped download URL for a site's full ZIP archive."""
-        ok, uid_or_err = self._authenticate(request)
-        if not ok:
-            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         page_count = self.m.store.page_count_for(record.id)
@@ -1659,7 +1971,7 @@ class MiniApp:
             )
         ws = self.m.store.watch_state(record.id)
         filename = archive_filename(record.id)
-        dl_token = make_download_token(miniapp_secret(self.m.store), uid_or_err or "local", f"site_archive:{record.id}")
+        dl_token = make_download_token(miniapp_secret(self.m.store), uid or "local", f"site_archive:{record.id}")
         return web.json_response({
             "ok": True,
             "filename": filename,
@@ -1717,22 +2029,19 @@ class MiniApp:
             archive.path.unlink(missing_ok=True)
 
     async def handle_site_archive_send(self, request: web.Request) -> web.Response:
-        """Fallback for Telegram clients without downloadFile: send the site ZIP archive to the admin's chat."""
-        csrf_err = _check_csrf(request)
-        if csrf_err:
-            return web.json_response({"ok": False, "error": csrf_err}, status=403)
-        ok, uid_or_err = self._authenticate(request)
-        if not ok:
-            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        """Fallback for Telegram clients without downloadFile: send the site ZIP archive to the user's chat."""
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
-        record = self.m.registry.get(key=key, all_owners=True)
+        record = self._get_scoped_record(key, uid, actor)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         if not hasattr(self.m.notifier, "send_document"):
             return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
-        target_chat = uid_or_err if (uid_or_err and uid_or_err != "local") else ((self.m._backup_targets() or [None])[0])
+        target_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
         if not target_chat:
             return web.json_response({"ok": False, "error": "چت مقصد برای ارسال فایل مشخص نیست"}, status=400)
         watch_url = record.watch.url if record.watch else str(record.spec.get("url") or "")
@@ -1777,8 +2086,8 @@ class MiniApp:
             archive.path.unlink(missing_ok=True)
 
     async def handle_import(self, request: web.Request) -> web.Response:
-        """Import a JSON backup bundle of watches with deduplication and SSRF host validation."""
-        err = self._require_auth(request)
+        """Import a JSON backup bundle of watches with deduplication, quota enforcement, and SSRF validation."""
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         try:
@@ -1800,7 +2109,7 @@ class MiniApp:
         if len(specs) > 200:
             return web.json_response({"ok": False, "error": "حداکثر ۲۰۰ سایت در هر بار درون‌ریزی مجاز است"}, status=400)
 
-        records = self.m.registry.records(all_owners=True)
+        records = self._list_scoped_records(uid, actor)
         known_ids = {r.id for r in records}
         known = {(r.spec.get("url"), r.spec.get("selector"), r.spec.get("item_selector")) for r in records}
         added, duplicates, invalid = 0, 0, 0
@@ -1831,10 +2140,15 @@ class MiniApp:
                 continue
             try:
                 async with self.m._registry_lock:
-                    record = self.m.registry.add(clean_spec, created_by="miniapp")
+                    if actor is not None:
+                        enforce_watch_limits(
+                            actor, clean_spec, is_new=True, current_watch_count=self.m.store.count_watches(uid)
+                        )
+                    owner_arg = None if self._use_legacy_scope(uid, actor) else uid
+                    record = self.m.registry.add(clean_spec, created_by=uid or "miniapp", owner_id=owner_arg)
                     await self.m.apply_watch(record.watch)
                     self.m.trigger(record.id)
-            except ConfigError as exc:
+            except (ConfigError, QuotaError) as exc:
                 invalid += 1
                 errors.append(str(exc))
                 continue
@@ -1850,12 +2164,25 @@ class MiniApp:
             "errors": errors[:5],
         })
 
+    def _get_scoped_challenge(self, token: str, uid: str, actor: TenantUser | None):
+        ch = getattr(self.m, "challenge", None)
+        if not ch:
+            return None
+        if self._use_legacy_scope(uid, actor):
+            return ch.get(token)
+        sess = ch.get(token, owner_id=uid)
+        if sess is None and actor is not None and actor.is_superadmin:
+            raw = ch.get(token)
+            if raw is not None and not getattr(raw, "owner_id", ""):
+                return raw
+        return sess
+
     async def handle_challenge_frame(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         token = request.match_info["token"]
-        sess = self.m.challenge.get(token) if getattr(self.m, "challenge", None) else None
+        sess = self._get_scoped_challenge(token, uid, actor)
         if sess is None or sess.frame_fn is None:
             return web.json_response({"ok": False, "error": "چالش منقضی یا بسته شده است"}, status=404)
         try:
@@ -1870,11 +2197,12 @@ class MiniApp:
         })
 
     async def handle_challenge_action(self, request: web.Request) -> web.Response:
-        err = self._require_auth(request)
+        uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
         token = request.match_info["token"]
-        sess = self.m.challenge.get(token) if getattr(self.m, "challenge", None) else None
+        owner_filter = None if self._use_legacy_scope(uid, actor) else uid
+        sess = self._get_scoped_challenge(token, uid, actor)
         if sess is None:
             return web.json_response({"ok": False, "error": "چالش منقضی شده است"}, status=404)
         try:
@@ -1929,9 +2257,252 @@ class MiniApp:
             await self.m.challenge.complete(token)
             return web.json_response({"ok": True, "completed": True})
         if act == "cancel":
-            await self.m.challenge.cancel(token)
+            await self.m.challenge.cancel(token, owner_id=owner_filter)
             return web.json_response({"ok": True, "cancelled": True})
         return web.json_response({"ok": False, "error": "عملیات نامعتبر"}, status=400)
+
+    # ------------------------------------------------------------------ Multi-tenant Account, Channels & Superadmin APIs
+
+    async def handle_redeem_invite(self, request: web.Request) -> web.Response:
+        """Allow a pending user to redeem an invite code and activate immediately."""
+        uid, actor, err = self._resolve_actor(request, allow_register=True)
+        if err is not None:
+            return err
+        if actor is None or not uid or uid == "local":
+            return web.json_response({"ok": False, "error": "نیازی به کد دعوت نیست"}, status=400)
+        if actor.status == "suspended":
+            return web.json_response({"ok": False, "error": "حساب شما معلق شده است"}, status=403)
+        try:
+            data = await request.json()
+            code = str((data or {}).get("code") or "").strip()
+        except Exception:
+            code = ""
+        if not code:
+            return web.json_response({"ok": False, "error": "کد دعوت را وارد کنید"}, status=400)
+        try:
+            inv = self.m.store.redeem_invite_code(code)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        plan = str(inv.get("plan") or "free")
+        updated = self.m.store.update_user(uid, status="active", plan=plan)
+        return web.json_response({
+            "ok": True,
+            "account": self._serialize_account(uid, TenantUser.from_row(updated), self.m.store.count_watches(uid)),
+        })
+
+    async def handle_channels_list(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        channels = [] if self._use_legacy_scope(uid, actor) else self.m.store.list_user_channels(uid)
+        return web.json_response({"ok": True, "channels": channels})
+
+    async def handle_channels_add(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        if not uid or not uid.isdigit():
+            return web.json_response({"ok": False, "error": "اتصال کانال در حالت محلی پشتیبانی نمی‌شود"}, status=400)
+        try:
+            data = await request.json()
+            raw_chat = str((data or {}).get("chat_id") or (data or {}).get("channel") or "").strip()
+        except Exception:
+            raw_chat = ""
+        if not raw_chat:
+            return web.json_response({"ok": False, "error": "شناسه یا @username کانال را وارد کنید"}, status=400)
+        tg = getattr(self.m, "bot", None).tg if getattr(self.m, "bot", None) else self.m.notifier
+        if not hasattr(tg, "call"):
+            return web.json_response({"ok": False, "error": "ارتباط با Bot API تلگرام در این حالت فعال نیست"}, status=400)
+        try:
+            ch = await verify_and_bind_channel(tg, self.m.store, owner_id=uid, chat_id=raw_chat)
+        except ChannelVerificationError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, "channel": ch})
+
+    async def handle_channel_test(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        try:
+            cid = int(request.match_info["id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ کانال نامعتبر"}, status=400)
+        ch = next((c for c in self.m.store.list_user_channels(uid) if int(c["id"]) == cid), None)
+        if ch is None:
+            return web.json_response({"ok": False, "error": "کانال یافت نشد"}, status=404)
+        if not hasattr(self.m.notifier, "send_text"):
+            return web.json_response({"ok": False, "error": "ارسال پیام تلگرام در این حالت فعال نیست"}, status=400)
+        try:
+            await self.m.notifier.send_text(
+                ch["chat_id"], "🧪 <b>پیام تست از مینی‌اپ مانیتور</b>\nاتصال این کانال برقرار و سالم است ✅"
+            )
+        except Exception as exc:
+            self.m.store.mark_channel_error(ch["chat_id"], str(exc))
+            return web.json_response({"ok": False, "error": f"ارسال ناموفق: {exc}"}, status=502)
+        return web.json_response({"ok": True})
+
+    async def handle_channel_toggle(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        try:
+            cid = int(request.match_info["id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ کانال نامعتبر"}, status=400)
+        ch = next((c for c in self.m.store.list_user_channels(uid) if int(c["id"]) == cid), None)
+        if ch is None:
+            return web.json_response({"ok": False, "error": "کانال یافت نشد"}, status=404)
+        new_state = not bool(ch["enabled"])
+        self.m.store.toggle_user_channel(uid, cid, new_state)
+        return web.json_response({"ok": True, "enabled": new_state})
+
+    async def handle_channel_delete(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        try:
+            cid = int(request.match_info["id"])
+        except (KeyError, TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "شناسهٔ کانال نامعتبر"}, status=400)
+        ch = next((c for c in self.m.store.list_user_channels(uid) if int(c["id"]) == cid), None)
+        if ch is None:
+            return web.json_response({"ok": False, "error": "کانال یافت نشد"}, status=404)
+        chat_id_str = str(ch["chat_id"])
+        self.m.store.remove_user_channel(uid, cid)
+        # Clear target_chat_id on any of this user's watches that pointed to the removed channel
+        for rec in self.m.registry.records(owner_id=uid):
+            if rec.target_chat_id == chat_id_str:
+                self.m.registry.update(rec.key, rec.spec, owner_id=uid, target_chat_id="")
+        return web.json_response({"ok": True})
+
+    async def handle_admin_overview(self, request: web.Request) -> web.Response:
+        _, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        store = self.m.store
+        users_raw = store.list_users()
+        users = []
+        for u in users_raw:
+            uid_s = str(u["user_id"])
+            users.append({
+                "user_id": uid_s,
+                "username": str(u["username"] or ""),
+                "name": str(u["name"] or ""),
+                "role": str(u["role"] or "user"),
+                "plan": str(u["plan"] or "free"),
+                "status": str(u["status"] or "pending"),
+                "watch_count": store.count_watches(uid_s),
+                "channel_count": len(store.list_user_channels(uid_s)),
+                "created_human": fa_datetime(u["created"], self.m.tz) if u["created"] else "—",
+            })
+        all_records = self.m.registry.records(all_owners=True)
+        invites = store.list_invite_codes()[:30]
+        bot_username = getattr(getattr(self.m, "bot", None), "username", "") or ""
+        return web.json_response({
+            "ok": True,
+            "registration_mode": store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE),
+            "bot_username": bot_username,
+            "stats": {
+                "users_total": len(users),
+                "users_active": sum(1 for u in users if u["status"] == "active"),
+                "users_pending": sum(1 for u in users if u["status"] == "pending"),
+                "users_suspended": sum(1 for u in users if u["status"] == "suspended"),
+                "watches_total": len(all_records),
+                "watches_enabled": sum(1 for r in all_records if r.watch and r.watch.enabled),
+                "pending_outbox": store.pending_count(),
+            },
+            "users": users,
+            "invites": invites,
+        })
+
+    async def handle_admin_registration_mode(self, request: web.Request) -> web.Response:
+        _, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        try:
+            data = await request.json()
+            mode = str((data or {}).get("mode") or "").strip().lower()
+        except Exception:
+            mode = ""
+        if mode not in ("approval", "open"):
+            return web.json_response({"ok": False, "error": "حالت ثبت‌نام نامعتبر است (approval یا open)"}, status=400)
+        self.m.store.set_setting("registration_mode", mode)
+        return web.json_response({"ok": True, "registration_mode": mode})
+
+    async def handle_admin_update_user(self, request: web.Request) -> web.Response:
+        actor_uid, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        target_uid = str(request.match_info.get("uid") or "").strip()
+        row = self.m.store.get_user(target_uid)
+        if row is None:
+            return web.json_response({"ok": False, "error": "کاربر یافت نشد"}, status=404)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError
+        except Exception:
+            return web.json_response({"ok": False, "error": "دادهٔ نامعتبر"}, status=400)
+        fields: dict = {}
+        new_status = str(data.get("status") or "").strip().lower()
+        if new_status:
+            if new_status not in ("active", "pending", "suspended"):
+                return web.json_response({"ok": False, "error": "وضعیت کاربر نامعتبر است"}, status=400)
+            if target_uid == actor_uid and new_status == "suspended":
+                return web.json_response({"ok": False, "error": "نمی‌توانید حساب سوپرادمین خودتان را معلق کنید"}, status=400)
+            fields["status"] = new_status
+        new_plan = str(data.get("plan") or "").strip().lower()
+        if new_plan:
+            if new_plan not in ("free", "pro", "superadmin"):
+                return web.json_response({"ok": False, "error": "پلن نامعتبر است"}, status=400)
+            fields["plan"] = new_plan
+        for bool_k in ("allow_browser", "allow_proxy"):
+            if bool_k in data:
+                fields[bool_k] = None if data[bool_k] is None else bool(data[bool_k])
+        prev_status = str(row["status"] or "")
+        updated = self.m.store.update_user(target_uid, **fields)
+        if prev_status != "active" and fields.get("status") == "active" and hasattr(self.m.notifier, "send_text"):
+            plan_label = str((updated["plan"] if updated else "free") or "free").capitalize()
+            try:
+                await self.m.notifier.send_text(
+                    target_uid,
+                    f"🎉 <b>حساب شما روی پلن {plan_label} تأیید و فعال شد!</b>\n"
+                    "اکنون می‌توانید وارد مینی‌اپ یا ربات (/panel) شوید.",
+                )
+            except Exception:
+                pass
+        return web.json_response({
+            "ok": True,
+            "user": {
+                "user_id": target_uid,
+                "role": str(updated["role"]),
+                "plan": str(updated["plan"]),
+                "status": str(updated["status"]),
+            },
+        })
+
+    async def handle_admin_create_invite(self, request: web.Request) -> web.Response:
+        actor_uid, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        plan = str(data.get("plan") or "free").strip().lower()
+        if plan not in ("free", "pro"):
+            plan = "free"
+        try:
+            max_uses = max(1, min(1000, int(data.get("max_uses") or 1)))
+        except (TypeError, ValueError):
+            max_uses = 1
+        code = generate_invite_code()
+        inv = self.m.store.create_invite_code(code, plan=plan, max_uses=max_uses, created_by=actor_uid)
+        bot_username = getattr(getattr(self.m, "bot", None), "username", "") or ""
+        link = f"https://t.me/{bot_username}?start={code}" if bot_username else ""
+        return web.json_response({"ok": True, "invite": inv, "link": link})
 
 
 # The page itself (HTML, CSS and JavaScript) lives in miniapp_ui.py.
