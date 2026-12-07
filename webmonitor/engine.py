@@ -8,6 +8,7 @@ import json
 import logging
 import random
 import re
+import shutil
 import time
 import zipfile
 from collections import Counter, defaultdict
@@ -241,6 +242,7 @@ class Monitor:
         self._suggestions: dict[str, dict] = {}      # selector found after the configured one stopped matching
         self._next_due: dict[str, float] = {}        # wall-clock time of the next scheduled check per watch
         self._checking: set[str] = set()             # watches with a check running right now
+        self._stagger_task: asyncio.Task | None = None
         self.db_integrity = "unchecked"
         self._warp: tuple[float, bool] | None = None  # (checked at, running) for the WARP proxy
         self.challenge = ChallengeManager(
@@ -310,6 +312,7 @@ class Monitor:
             log.info("Removed stored state of watches that no longer exist: %s", ", ".join(stale))
 
     async def close(self) -> None:
+        await self._cancel_stagger_task()
         for task in list(self._alarms.values()):
             task.cancel()
         try:
@@ -347,6 +350,7 @@ class Monitor:
         finally:
             log.info("Shutting down…")
             self._running = False
+            await self._cancel_stagger_task()
             for watch_id in list(self._tasks):
                 await self._stop_watch_tasks(watch_id)
             for task in tasks:
@@ -462,6 +466,187 @@ class Monitor:
         if errors >= 2:
             delay = min(delay * 2 ** min(errors - 1, 10), max(delay, BACKOFF_CAP))
         return delay
+
+    async def _cancel_stagger_task(self) -> None:
+        task = self._stagger_task
+        self._stagger_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    def _clear_shots_dir(self, watch_id: str | None = None) -> int:
+        """Delete stored screenshot files for one watch or for all watches. Returns removed file count."""
+        shots_root = self.config.data_dir / "shots"
+        if not shots_root.exists():
+            return 0
+        removed = 0
+        if watch_id:
+            target = shots_root / watch_id
+            if target.exists():
+                for p in target.rglob("*"):
+                    if p.is_file():
+                        removed += 1
+                shutil.rmtree(target, ignore_errors=True)
+            return removed
+        for child in list(shots_root.iterdir()):
+            try:
+                if child.is_dir():
+                    for p in child.rglob("*"):
+                        if p.is_file():
+                            removed += 1
+                    shutil.rmtree(child, ignore_errors=True)
+                elif child.is_file():
+                    child.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
+
+    async def _clear_all_cookie_files(self) -> int:
+        """Delete all saved browser/impersonate cookie files and close in-memory impersonate sessions."""
+        removed = 0
+        for sub in ("sessions", "sessions-impersonate"):
+            folder = self.config.data_dir / sub
+            if not folder.exists():
+                continue
+            for p in list(folder.glob("*.json")):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        if hasattr(self.impersonate, "close"):
+            try:
+                await self.impersonate.close()
+            except Exception:
+                log.debug("failed to close impersonate sessions during cleanup", exc_info=True)
+        return removed
+
+    async def reset_watch_runtime(
+        self,
+        watch_id: str,
+        *,
+        clear_cookies: bool = False,
+        clear_events: bool = False,
+        clear_shots: bool = False,
+    ) -> None:
+        """Reset a watch's baseline, subpage state, and in-memory caches, waking both watch and crawl loops."""
+        self.store.reset_watch(watch_id, clear_events=clear_events)
+        self._root_links.pop(watch_id, None)
+        self._root_final.pop(watch_id, None)
+        pending = self._crawl_pending.get(watch_id)
+        if pending is not None:
+            pending.clear()
+        self._suggestions.pop(watch_id, None)
+        self._drift.pop(watch_id, None)
+        if clear_shots:
+            self._clear_shots_dir(watch_id)
+        if clear_cookies:
+            clear_watch_cookies(self.config.data_dir, watch_id)
+            if hasattr(self.impersonate, "close_watch"):
+                await self.impersonate.close_watch(watch_id)
+        self.trigger(watch_id)
+        wake = self._crawl_wake.get(watch_id)
+        if wake is not None:
+            wake.set()
+
+    async def clear_all_cache_and_history(
+        self,
+        *,
+        clear_cookies: bool = False,
+        stagger_seconds: float = 2.0,
+    ) -> dict:
+        """Mode 1 (Clean Fresh Start): wipe all cached pages/history/shots while preserving watches & channels.
+
+        Stops all running watch tasks before wiping to prevent zombie writes, then restarts enabled
+        watches and staggers their initial check+crawl wake-up to avoid thundering-herd spikes.
+        """
+        async with self._registry_lock:
+            await self._cancel_stagger_task()
+            for wid in list(self._tasks):
+                await self._stop_watch_tasks(wid)
+            db_counts = self.store.clear_all_cache_and_history()
+            shots_removed = self._clear_shots_dir()
+            for cache in (self._root_links, self._root_final, self._crawl_pending, self._suggestions,
+                          self._drift, self._stats):
+                cache.clear()
+            cookie_files_removed = 0
+            if clear_cookies:
+                cookie_files_removed = await self._clear_all_cookie_files()
+            enabled_watches = list(self.watches)
+            if self._running:
+                for w in enabled_watches:
+                    self._start_watch_tasks(w)
+                if enabled_watches:
+                    async def _stagger_wake(watch_ids: list[str], delay: float) -> None:
+                        for idx, wid in enumerate(watch_ids):
+                            if self._stop.is_set():
+                                return
+                            if idx > 0 and delay > 0:
+                                if await self._sleep_or_stop(delay):
+                                    return
+                            self.trigger(wid)
+                            wake = self._crawl_wake.get(wid)
+                            if wake is not None:
+                                wake.set()
+
+                    self._stagger_task = asyncio.create_task(
+                        _stagger_wake([w.id for w in enabled_watches], max(0.0, float(stagger_seconds))),
+                        name="stagger-wake",
+                    )
+            return {
+                "watches_kept": len(self.registry.records()),
+                "enabled_watches": len(enabled_watches),
+                "pages": db_counts.get("pages", 0),
+                "seen_items": db_counts.get("seen_items", 0),
+                "events": db_counts.get("events", 0),
+                "shots_removed": shots_removed,
+                "cookies_cleared": bool(clear_cookies),
+                "cookie_files_removed": cookie_files_removed,
+            }
+
+    async def factory_reset_panel(self, *, disconnect_channels: bool = True) -> dict:
+        """Mode 2 (Factory Reset): wipe all watches, history, shots, cookies, and panel settings.
+
+        Preserves `monitor-config.json` on disk, `miniapp_secret`, and `admins` table.
+        Watches from `monitor-config.json` are tombstoned so they do not reappear on restart.
+        """
+        async with self._registry_lock:
+            await self._cancel_stagger_task()
+            for task in list(self._alarms.values()):
+                task.cancel()
+            if self._alarms:
+                await asyncio.gather(*list(self._alarms.values()), return_exceptions=True)
+            self._alarms.clear()
+            self._alarm_by_watch.clear()
+            for wid in list(self._tasks):
+                await self._stop_watch_tasks(wid)
+            self._by_id.clear()
+            for reg in (self._crawl_wake, self._crawl_pending, self._root_links, self._root_final,
+                        self._locks, self._stats, self._drift, self._suggestions, self._next_due):
+                reg.clear()
+            for task_name in [k for k in list(self._task_stats) if k.startswith(("watch:", "crawl:"))]:
+                self._task_stats.pop(task_name, None)
+                self._crash_alerts.pop(task_name, None)
+            if getattr(self, "challenge", None):
+                for tok in list(getattr(self.challenge, "_sessions", {})):
+                    try:
+                        await self.challenge.cancel(tok)
+                    except Exception:
+                        pass
+            db_counts = self.store.factory_reset_panel(disconnect_channels=disconnect_channels)
+            shots_removed = self._clear_shots_dir()
+            cookie_files_removed = await self._clear_all_cookie_files()
+            return {
+                "watches": db_counts.get("watches", 0),
+                "config_tombstoned": db_counts.get("config_tombstoned", 0),
+                "pages": db_counts.get("pages", 0),
+                "seen_items": db_counts.get("seen_items", 0),
+                "events": db_counts.get("events", 0),
+                "shots_removed": shots_removed,
+                "cookie_files_removed": cookie_files_removed,
+                "channels_disconnected": bool(disconnect_channels),
+            }
 
     def trigger_all(self) -> None:
         for event in self._triggers.values():
@@ -1313,6 +1498,8 @@ class Monitor:
     def _queue_unknown_links(self, w, links: list) -> None:
         state = self.store.watch_state(w.id)
         if not state.get("last_crawl") or state.get("crawl_fingerprint") != crawl_fingerprint(w):
+            # Wake any sleeping _crawl_loop so a reset or crawl-config change runs immediately.
+            self._crawl_wake.setdefault(w.id, asyncio.Event()).set()
             return  # the first full crawl will pick everything up
         known = self.store.page_urls(w.id) | self._root_aliases(w)
         fresh = {url for url, _ in self._scoped(w, links, set(known))}
@@ -1872,11 +2059,14 @@ class Monitor:
 
     def _targets(self, kind: str) -> list[str]:
         """Site changes go to the configured chats; operational messages to the panel admins (if any)."""
-        if (isinstance(self.notifier, TelegramNotifier) and kind in ("info", "error", "recovered")
-                and self.store.get_setting("system_messages", "admins") == "admins"):
-            admins = self.store.admin_ids()
-            if admins:
-                return admins
+        if isinstance(self.notifier, TelegramNotifier):
+            if (kind in ("info", "error", "recovered")
+                    and self.store.get_setting("system_messages", "admins") == "admins"):
+                admins = self.store.admin_ids()
+                if admins:
+                    return admins
+            if self.store.get_setting("channels_disconnected", "off") == "on":
+                return self.store.admin_ids()
         return self.chat_ids
 
     async def _deliver(self, events: list, w, targets: list[str] | None = None) -> bool:

@@ -627,16 +627,75 @@ class Store:
 
     # ------------------------------------------------------------------ maintenance
 
-    def reset_watch(self, watch_id: str) -> None:
+    def reset_watch(self, watch_id: str, *, clear_events: bool = False) -> None:
         with self._lock, self.conn:
             for table in ("pages", "seen_items", "watch_state"):
                 self.conn.execute(f"DELETE FROM {table} WHERE watch_id = ?", (watch_id,))
+            if clear_events:
+                self.conn.execute("DELETE FROM events WHERE watch_id = ?", (watch_id,))
             self.conn.executemany(
                 "DELETE FROM settings WHERE key = ?",
                 [(f"{prefix}{watch_id}",) for prefix in _WATCH_SETTING_PREFIXES],
             )
 
     clear_watch_state = reset_watch
+
+    def clear_all_cache_and_history(self) -> dict[str, int]:
+        """Wipe all cached snapshots, seen items, watch states, events, and per-watch settings.
+
+        Preserves watch definitions (`watches`), `admins`, `miniapp_secret`, and global panel settings.
+        """
+        counts: dict[str, int] = {}
+        with self._lock:
+            with self.conn:
+                for table in ("pages", "seen_items", "watch_state", "events"):
+                    cur = self.conn.execute(f"DELETE FROM {table}")
+                    counts[table] = max(0, cur.rowcount or 0)
+                like_clauses = " OR ".join("key LIKE ?" for _ in _WATCH_SETTING_PREFIXES)
+                params = [f"{prefix}%" for prefix in _WATCH_SETTING_PREFIXES]
+                cur = self.conn.execute(f"DELETE FROM settings WHERE {like_clauses}", params)
+                counts["settings"] = max(0, cur.rowcount or 0)
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+        return counts
+
+    def factory_reset_panel(self, *, disconnect_channels: bool = True) -> dict[str, int | bool]:
+        """Reset the panel to an empty state while preserving `admins` and `miniapp_secret`.
+
+        Watches originally seeded from `monitor-config.json` (`origin = 'config'`) are tombstoned
+        (`deleted = 1`) so `WatchRegistry.sync_from_config()` will NOT re-import them on restart.
+        """
+        now = time.time()
+        counts: dict[str, int | bool] = {}
+        with self._lock:
+            with self.conn:
+                active_watches = self.conn.execute("SELECT COUNT(*) FROM watches WHERE deleted = 0").fetchone()[0]
+                counts["watches"] = int(active_watches or 0)
+                cur_tomb = self.conn.execute(
+                    "UPDATE watches SET deleted = 1, updated = ? WHERE origin = 'config' AND deleted = 0",
+                    (now,),
+                )
+                counts["config_tombstoned"] = max(0, cur_tomb.rowcount or 0)
+                cur_del = self.conn.execute("DELETE FROM watches WHERE origin != 'config'")
+                counts["bot_watches_deleted"] = max(0, cur_del.rowcount or 0)
+                for table in ("pages", "seen_items", "watch_state", "events"):
+                    cur = self.conn.execute(f"DELETE FROM {table}")
+                    counts[table] = max(0, cur.rowcount or 0)
+                cur_set = self.conn.execute("DELETE FROM settings WHERE key != 'miniapp_secret'")
+                counts["settings"] = max(0, cur_set.rowcount or 0)
+                if disconnect_channels:
+                    self.conn.execute(
+                        "INSERT INTO settings (key, value) VALUES ('channels_disconnected', 'on') "
+                        "ON CONFLICT(key) DO UPDATE SET value = 'on'"
+                    )
+                counts["channels_disconnected"] = bool(disconnect_channels)
+            try:
+                self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            except sqlite3.Error:
+                pass
+        return counts
 
     def forget_unknown_watches(self, known_ids: list[str]) -> list[str]:
         known = set(known_ids)

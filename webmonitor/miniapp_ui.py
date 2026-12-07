@@ -2049,6 +2049,7 @@ function openSettingsModal() {
     ${switchRow("gs-quiet", "🌙 ساعت سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰)", "تغییرهای عادی بی‌صدا می‌آیند؛ بیدارباش‌ها با صدا", st.quiet_hours, `saveGlobalSetting('quiet_hours', ${!st.quiet_hours})`)}
     ${switchRow("gs-daily", "📊 گزارش خلاصهٔ روزانه", "هر روز آمار سلامت پایش ارسال شود", st.daily_digest, `saveGlobalSetting('daily_digest', ${!st.daily_digest})`)}
     ${switchRow("gs-start", "🚀 پیام شروع‌به‌کار سرویس", "هنگام ری‌استارت سرور اطلاع بده", st.startup_notify, `saveGlobalSetting('startup_notify', ${!st.startup_notify})`)}
+    ${switchRow("gs-ch-broadcast", "📢 ارسال تغییرات به کانال/گروه", st.channels_disconnected ? "در حال حاضر قطع است (تغییرات فقط خصوصی برای مدیران)" : "تغییر سایت‌ها در کانال/گروه اطلاع‌رسانی منتشر می‌شود", !st.channels_disconnected, `saveGlobalSetting('channels_disconnected', ${!st.channels_disconnected})`)}
     <div class="setting-row stack">
       <div class="setting-info"><b><label for="gs-fp-mode">🛡 پروکسی پشتیبان ضدمسدودی</label></b><small>وقتی سایتی IP سرور را مسدود کند، خودکار از این مسیر می‌رود</small></div>
       <select class="input" id="gs-fp-mode" onchange="onFallbackModeChange(this.value)">
@@ -2081,8 +2082,80 @@ function openSettingsModal() {
     <div class="setting-row">
       <div class="setting-info"><b>🧹 صف پیام‌های در انتظار</b><small>${fa(appState.pending_outbox || 0)} پیام منتظر ارسال است</small></div>
       <button class="btn danger" onclick="clearPendingOutbox()">پاکسازی</button>
+    </div>
+    <div class="setting-row stack">
+      <div class="setting-info"><b>🧼 پاکسازی کش و تاریخچه (شروع تازه)</b><small>همهٔ ${fa((appState.sites || []).length)} لینک و کانال‌ها حفظ می‌شوند؛ فقط کش صفحات، رویدادها و اسکرین‌شات‌ها پاک و پایش پلکانی از نو شروع می‌شود</small></div>
+      <label style="display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--muted);cursor:pointer">
+        <input type="checkbox" id="gs-clean-cookies">
+        <span>حذف کوکی‌ها و نشست‌های کلودفلر همزمان (اختیاری — پیش‌فرض حفظ می‌شود)</span>
+      </label>
+      <div>
+        <button class="btn sm" type="button" onclick="runCleanupCache(this)">🧹 پاکسازی کش و تاریخچه</button>
+      </div>
+    </div>
+    <div class="setting-row stack">
+      <div class="setting-info"><b>☢️ صفر کردن کامل پنل (Factory Reset)</b><small>حذف تمام سایت‌ها، تاریخچه، اسکرین‌شات‌ها و کوکی‌ها + قطع ارسال به کانال (مدیران، کلید مینی‌اپ و فایل کانفیگ حفظ می‌شوند)</small></div>
+      <div>
+        <button class="btn sm danger" type="button" onclick="runFactoryReset(this)">☢️ صفر کردن کامل پنل</button>
+      </div>
     </div>`;
   openModal("modal-settings");
+}
+
+async function runCleanupCache(btn) {
+  const siteCount = (appState && appState.sites) ? appState.sites.length : 0;
+  const clearCookies = Boolean(document.getElementById("gs-clean-cookies") && document.getElementById("gs-clean-cookies").checked);
+  const cookieMsg = clearCookies ? "کوکی‌ها و نشست‌ها نیز حذف می‌شوند." : "کوکی‌ها و نشست‌ها حفظ می‌شوند.";
+  const ok = await askConfirm(
+    `کش صفحات، تاریخچهٔ رویدادها و اسکرین‌شات‌های هر ${fa(siteCount)} سایت پاک شوند؟ لینک‌ها و کانال‌ها حفظ می‌شوند. ${cookieMsg}`
+  );
+  if (!ok) return;
+  haptic("medium");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ در حال پاکسازی…";
+  try {
+    const res = await api("/api/app/cleanup-cache", {method: "POST", body: JSON.stringify({clear_cookies: clearCookies})});
+    haptic("success");
+    toast(`✅ کش ${fa(res.watches_kept)} سایت پاک شد (${fa(res.pages)} صفحه · ${fa(res.events)} رویداد)`);
+    await loadState(true);
+    openSettingsModal();
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
+}
+
+async function runFactoryReset(btn) {
+  const siteCount = (appState && appState.sites) ? appState.sites.length : 0;
+  const step1 = await askConfirm(
+    `مرحلهٔ ۱ از ۲: همهٔ ${fa(siteCount)} سایت، تاریخچه، اسکرین‌شات‌ها و کوکی‌ها حذف و ارسال به کانال قطع شود؟ (مدیران و کلید مینی‌اپ حفظ می‌شوند)`
+  );
+  if (!step1) return;
+  const step2 = await askConfirm(
+    `تایید نهایی (مرحلهٔ ۲ از ۲): آیا از صفر کردن کامل پنل و حذف ${fa(siteCount)} سایت مطمئن هستید؟ این کار قابل بازگشت نیست.`
+  );
+  if (!step2) return;
+  haptic("heavy");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ در حال صفر کردن…";
+  try {
+    const res = await api("/api/app/factory-reset", {method: "POST", body: JSON.stringify({confirm: true, disconnect_channels: true})});
+    haptic("success");
+    toast(`✅ پنل صفر شد (${fa(res.watches)} سایت و ${fa(res.pages)} صفحه حذف شد)`);
+    closeModals();
+    await loadState(true);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
+  }
 }
 
 async function exportWatchesJson(btn) {

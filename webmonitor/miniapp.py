@@ -246,6 +246,8 @@ class MiniApp:
         app.router.add_post("/api/app/add", self.handle_add_site)
         app.router.add_post("/api/app/check-all", self.handle_check_all)
         app.router.add_post("/api/app/clear-outbox", self.handle_clear_outbox)
+        app.router.add_post("/api/app/cleanup-cache", self.handle_cleanup_cache)
+        app.router.add_post("/api/app/factory-reset", self.handle_factory_reset)
         app.router.add_post("/api/app/settings", self.handle_settings)
         app.router.add_get("/api/app/search", self.handle_search)
         app.router.add_get("/api/app/event/{event_id}/report", self.handle_event_report)
@@ -512,6 +514,7 @@ class MiniApp:
                 "quiet_hours": store.get_setting("quiet_hours", "off") == "on",
                 "daily_digest": store.get_setting("daily_report", "on") != "off",
                 "startup_notify": store.get_setting("startup_notify", "on") != "off",
+                "channels_disconnected": store.get_setting("channels_disconnected", "off") == "on",
                 "fallback_proxy": store.get_setting("fallback_proxy", "auto"),
             },
         })
@@ -953,11 +956,7 @@ class MiniApp:
         record = self.m.registry.get(key=key)
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
-        self.m.store.reset_watch(record.id)
-        clear_watch_cookies(self.m.config.data_dir, record.id)
-        getattr(self.m, "_suggestions", {}).pop(record.id, None)
-        getattr(self.m, "_drift", {}).pop(record.id, None)
-        self.m.trigger(record.id)
+        await self.m.reset_watch_runtime(record.id, clear_cookies=True)
         return web.json_response({"ok": True})
 
     async def handle_site_cookies(self, request: web.Request) -> web.Response:
@@ -1370,6 +1369,36 @@ class MiniApp:
         cleared = self.m.store.clear_pending_events(watch_id)
         return web.json_response({"ok": True, "cleared": cleared})
 
+    async def handle_cleanup_cache(self, request: web.Request) -> web.Response:
+        """Mode 1 (Clean Fresh Start): wipe all cached pages/history/shots while keeping watches & channels."""
+        err = self._require_auth(request)
+        if err is not None:
+            return err
+        clear_cookies = False
+        try:
+            data = await request.json()
+            if isinstance(data, dict):
+                clear_cookies = bool(data.get("clear_cookies", False))
+        except Exception:
+            pass
+        result = await self.m.clear_all_cache_and_history(clear_cookies=clear_cookies)
+        return web.json_response({"ok": True, **result})
+
+    async def handle_factory_reset(self, request: web.Request) -> web.Response:
+        """Mode 2 (Factory Reset): wipe all watches, history, shots, cookies, and panel settings."""
+        err = self._require_auth(request)
+        if err is not None:
+            return err
+        try:
+            data = await request.json()
+            if not isinstance(data, dict) or not data.get("confirm"):
+                return web.json_response({"ok": False, "error": "تایید صریح برای صفر کردن پنل الزامی است"}, status=400)
+        except Exception:
+            return web.json_response({"ok": False, "error": "تایید صریح برای صفر کردن پنل الزامی است"}, status=400)
+        disconnect_channels = bool(data.get("disconnect_channels", True))
+        result = await self.m.factory_reset_panel(disconnect_channels=disconnect_channels)
+        return web.json_response({"ok": True, **result})
+
     async def handle_settings(self, request: web.Request) -> web.Response:
         err = self._require_auth(request)
         if err is not None:
@@ -1391,6 +1420,8 @@ class MiniApp:
             store.set_setting("daily_report", "on" if data["daily_digest"] else "off")
         if "startup_notify" in data:
             store.set_setting("startup_notify", "on" if data["startup_notify"] else "off")
+        if "channels_disconnected" in data:
+            store.set_setting("channels_disconnected", "on" if data["channels_disconnected"] else "off")
         if "fallback_proxy" in data:
             raw_fp = str(data["fallback_proxy"] or "").strip()
             if raw_fp in ("", "auto", "-"):

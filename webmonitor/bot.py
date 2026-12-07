@@ -812,8 +812,21 @@ class AdminBot:
             await self.backup_full(chat_id)
         elif action == "st":
             await self.show_settings(chat_id, edit=mid)
-        elif action in ("sts", "std", "sfp", "ststyle", "stshot", "stquiet"):
+        elif action in ("sts", "std", "sfp", "ststyle", "stshot", "stquiet", "stch"):
             await self.toggle_setting(chat_id, action, edit=mid)
+        elif action == "cln":
+            await self.confirm_cleanup_cache(chat_id, edit=mid)
+        elif action == "clny":
+            clear_cookies = bool(args and args[0] == "1")
+            await ctx.ack("🧹 در حال پاکسازی کش و تاریخچه…")
+            await self.run_cleanup_cache(chat_id, clear_cookies=clear_cookies, edit=mid)
+        elif action == "frst":
+            await self.confirm_factory_reset(chat_id, step=1, edit=mid)
+        elif action == "frst2":
+            await self.confirm_factory_reset(chat_id, step=2, edit=mid)
+        elif action == "frsty":
+            await ctx.ack("☢️ در حال صفر کردن کامل پنل…")
+            await self.run_factory_reset(chat_id, edit=mid)
         elif action == "sfx":
             session.ask("fallback")
             await self.tg.send_text(chat_id, PROMPTS["fallback"], reply_markup=kb([("❌ انصراف", "st")]))
@@ -1674,18 +1687,14 @@ class AdminBot:
         await self._show(chat_id, text, kb([("✅ بله، ریست شود", f"rsy:{key}"), ("❌ خیر", f"c:{key}")]), edit)
 
     async def reset_site(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
-        """🧹 Reset baseline snapshot and cached sessions for a site, then trigger a fresh check."""
+        """🧹 Reset baseline snapshot, subpage state, and cached sessions for a site, then wake watch & crawl."""
         record = self._record(key)
         if record is None or record.watch is None:
             return
         w = record.watch
-        self.m.store.reset_watch(w.id)
-        clear_watch_cookies(self.m.config.data_dir, w.id)
-        getattr(self.m, "_suggestions", {}).pop(w.id, None)
-        getattr(self.m, "_drift", {}).pop(w.id, None)
-        self.m.trigger(w.id)
+        await self.m.reset_watch_runtime(w.id, clear_cookies=True)
         await self.show_card(chat_id, key, edit=edit,
-                             note="🧹 حافظه و نشست این سایت پاک شد؛ بررسی مجدد و ثبت نسخهٔ مرجع جدید شروع شد.")
+                             note="🧹 حافظه و نشست این سایت پاک شد؛ بررسی مجدد و کرال زیرصفحه‌ها از ابتدا شروع شد.")
 
     async def ask_cookies(self, chat_id: str, uid: str, key: int | None) -> None:
         """🍪 Ask admin to paste cookies or JSON storage state for this watch."""
@@ -1874,9 +1883,11 @@ class AdminBot:
         style_label = REPORT_STYLE_LABELS.get(def_style, REPORT_STYLE_LABELS["inline"])
         auto_shot = store.get_setting("auto_screenshot", "off") == "on"
         quiet = store.get_setting("quiet_hours", "off") == "on"
+        ch_disc = store.get_setting("channels_disconnected", "off") == "on"
         text = ("⚙️ <b>تنظیمات</b>\n" + RULE + "\n"
                 "📨 <b>پیام‌های سیستمی</b> (خطا، رفع خطا، گزارش روزانه، پیشنهادها):\n"
                 f"      {'خصوصی برای مدیران' if system == 'admins' else 'در کانال/گروه'}\n"
+                f"📢 <b>ارسال تغییرات به کانال/گروه:</b> {'⏸ قطع‌شده (خصوصی برای مدیران)' if ch_disc else '✅ فعال'}\n"
                 f"📝 <b>سبک پیش‌فرض گزارش تغییرات:</b> {style_label}\n"
                 f"📸 <b>ارسال خودکار اسکرین‌شات با هر تغییر:</b> {onoff(auto_shot)}\n"
                 f"🌙 <b>ساعات سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰ بدون صدا):</b> {onoff(quiet)}\n"
@@ -1884,10 +1895,11 @@ class AdminBot:
                 f"🛡 <b>پروکسی پشتیبان:</b> {await self._fallback_text()}\n"
                 "      وقتی سایتی IP سرور را مسدود کند، خودکار از این مسیر بررسی می‌شود.\n"
                 f"👤 مدیرانی که از ربات استفاده کرده‌اند: {fa_digits(len(store.admin_ids()))}\n\n"
-                "ℹ️ تغییرات سایت‌ها همیشه در کانال/گروه اعلام می‌شوند.")
+                "ℹ️ تغییرات سایت‌ها در صورت فعال بودن کانال، در کانال/گروه اعلام می‌شوند.")
         mode = {"auto": "خودکار (WARP)", "off": "خاموش"}.get(fallback, "دلخواه")
         style_short = REPORT_STYLE_SHORT.get(def_style, "درون‌خطی")
         rows = [[(f"📨 پیام‌های سیستمی: {'خصوصی' if system == 'admins' else 'کانال'}", "sts")],
+                [(f"📢 ارسال به کانال: {'قطع‌شده' if ch_disc else 'فعال'}", "stch")],
                 [(f"📝 سبک گزارش: {style_short}", "ststyle"),
                  (f"📸 عکس خودکار: {onoff(auto_shot)}", "stshot")],
                 [(f"🌙 سکوت شبانه: {onoff(quiet)}", "stquiet")]]
@@ -1895,14 +1907,84 @@ class AdminBot:
             rows[-1].append((f"🗓 گزارش روزانه: {onoff(daily)}", "std"))
         rows.append([(f"🛡 پروکسی پشتیبان: {mode}", "sfp"), ("✍️ پروکسی دلخواه", "sfx")])
         rows.append([("💾 فایل پشتیبان سایت‌ها", "x"), ("🗄 بکاپ کامل (ZIP)", "xdb")])
+        rows.append([("🧹 پاکسازی کش و تاریخچه", "cln"), ("☢️ صفر کردن کامل پنل", "frst")])
         rows.append([("🏠 داشبورد", "m")])
         await self._show(chat_id, text, kb(*rows), edit)
+
+    async def confirm_cleanup_cache(self, chat_id: str, edit: int | None = None) -> None:
+        """Mode 1 confirmation: Clean Fresh Start preserving all watches and channel links."""
+        watch_count = len(self.m.registry.records())
+        page_count = sum(self.m.store.page_counts().values())
+        text = (
+            "🧹 <b>پاکسازی کش و تاریخچه همهٔ سایت‌ها (شروع تازه)</b>\n" + RULE + "\n"
+            f"📋 <b>حفظ می‌شود:</b> هر {fa_digits(watch_count)} لینک ثبت‌شده، تنظیمات هر سایت، کانال‌ها و مدیران.\n"
+            f"🗑 <b>پاک می‌شود:</b> همهٔ اسنپ‌شات‌ها ({fa_digits(page_count)} صفحه)، تاریخچهٔ رویدادها، صف ارسال و اسکرین‌شات‌ها.\n"
+            "⚡ پس از پاکسازی، بررسی و کرال همهٔ سایت‌ها به‌صورت پلکانی (با فاصلهٔ ۲ ثانیه) از ابتدا شروع می‌شود.\n\n"
+            "کوکی‌ها و نشست‌های ذخیره‌شده (مثل کلودفلر) حفظ شوند یا همزمان پاک شوند؟"
+        )
+        rows = [
+            [("✅ پاکسازی با حفظ کوکی‌ها (پیشنهادی)", "clny:0")],
+            [("🍪 پاکسازی + حذف کوکی‌ها همزمان", "clny:1")],
+            [("❌ انصراف", "st")],
+        ]
+        await self._show(chat_id, text, kb(*rows), edit)
+
+    async def run_cleanup_cache(self, chat_id: str, *, clear_cookies: bool = False, edit: int | None = None) -> None:
+        res = await self.m.clear_all_cache_and_history(clear_cookies=clear_cookies)
+        cookie_note = (f" · {fa_digits(res['cookie_files_removed'])} فایل کوکی حذف شد"
+                       if clear_cookies else " · کوکی‌ها حفظ شدند")
+        text = (
+            "✅ <b>پاکسازی کش و تاریخچه انجام شد.</b>\n" + RULE + "\n"
+            f"📋 سایت‌های حفظ‌شده: <b>{fa_digits(res['watches_kept'])}</b>\n"
+            f"🗑 حذف‌شده: {fa_digits(res['pages'])} صفحه · {fa_digits(res['events'])} رویداد · "
+            f"{fa_digits(res['shots_removed'])} اسکرین‌شات{cookie_note}\n"
+            "⏳ بررسی مجدد و کرال زیرصفحه‌ها به‌صورت پلکانی شروع شد."
+        )
+        await self._show(chat_id, text, kb([("⚙️ تنظیمات", "st"), ("🏠 داشبورد", "m")]), edit)
+
+    async def confirm_factory_reset(self, chat_id: str, *, step: int = 1, edit: int | None = None) -> None:
+        """Mode 2 two-step confirmation: Factory Reset preserving admins, miniapp_secret, and config file."""
+        watch_count = len(self.m.registry.records())
+        page_count = sum(self.m.store.page_counts().values())
+        if step == 1:
+            text = (
+                "☢️ <b>صفر کردن کامل پنل (Factory Reset) — مرحلهٔ ۱ از ۲</b>\n" + RULE + "\n"
+                f"🗑 <b>پاک می‌شود:</b> همهٔ {fa_digits(watch_count)} سایت ثبت‌شده (حتی سایت‌های پیش‌فرض کانفیگ بدون بازگشت پس از ری‌استارت)، "
+                f"{fa_digits(page_count)} صفحه، کل تاریخچه، اسکرین‌شات‌ها، کوکی‌ها و تنظیمات پنل؛ ارسال به کانال‌ها نیز قطع می‌شود.\n"
+                "🛡 <b>حفظ می‌شود:</b> فهرست مدیران، کلید امنیتی مینی‌اپ و فایل <code>monitor-config.json</code> روی دیسک.\n\n"
+                "آیا مطمئن هستید که می‌خواهید به مرحلهٔ تایید نهایی بروید؟"
+            )
+            rows = [[("⚠️ ادامه به تایید نهایی", "frst2")], [("❌ انصراف", "st")]]
+        else:
+            text = (
+                "🚨 <b>تایید نهایی صفر کردن کامل پنل — مرحلهٔ ۲ از ۲</b>\n" + RULE + "\n"
+                f"با زدن دکمهٔ زیر، هر <b>{fa_digits(watch_count)}</b> سایت و تمام تاریخچه و کوکی‌ها فوراً حذف می‌شوند "
+                "و پنل کاملاً خالی (مثل روز اول) می‌شود.\n"
+                "این عملیات قابل بازگشت نیست (مگر از فایل پشتیبان JSON)."
+            )
+            rows = [[("☢️ بله، کل پنل صفر شود", "frsty")], [("❌ انصراف", "st")]]
+        await self._show(chat_id, text, kb(*rows), edit)
+
+    async def run_factory_reset(self, chat_id: str, edit: int | None = None) -> None:
+        res = await self.m.factory_reset_panel(disconnect_channels=True)
+        text = (
+            "✅ <b>پنل با موفقیت صفر شد (Factory Reset).</b>\n" + RULE + "\n"
+            f"🗑 حذف‌شده: {fa_digits(res['watches'])} سایت · {fa_digits(res['pages'])} صفحه · "
+            f"{fa_digits(res['events'])} رویداد · {fa_digits(res['shots_removed'])} اسکرین‌شات · "
+            f"{fa_digits(res['cookie_files_removed'])} فایل کوکی\n"
+            "📢 ارسال به کانال/گروه قطع شد (از بخش تنظیمات قابل بازگشت است).\n"
+            "🛡 دسترسی مدیران و مینی‌اپ حفظ شد."
+        )
+        await self._show(chat_id, text, kb([("⚙️ تنظیمات", "st"), ("🏠 داشبورد", "m")]), edit)
 
     async def toggle_setting(self, chat_id: str, action: str, edit: int | None = None) -> None:
         store = self.m.store
         if action == "sts":
             current = store.get_setting("system_messages", "admins")
             store.set_setting("system_messages", "channels" if current == "admins" else "admins")
+        elif action == "stch":
+            current = store.get_setting("channels_disconnected", "off")
+            store.set_setting("channels_disconnected", "off" if current == "on" else "on")
         elif action == "std":
             current = store.get_setting("daily_report", "on")
             store.set_setting("daily_report", "off" if current == "on" else "on")
