@@ -26,15 +26,19 @@ _PREFIX = re.compile(r"^\[([^\]\s]{1,64})\]\s")
 _COMPONENTS = frozenset({"supervisor"})  # bracket tags that name a part of the monitor, not a site
 _TOKEN_RE = re.compile(r"(?:bot)?\d{6,12}:[A-Za-z0-9_-]{20,}")
 _PROXY_CRED_RE = re.compile(r"((?:https?|socks4a?|socks5h?)://[^/\s:@]+:)([^@\s/]+)(@)", re.I)
+_GEMINI_KEY_RE = re.compile(r"AIza[0-9A-Za-z_-]{25,}")
+_GEMINI_HDR_RE = re.compile(r"(x-goog-api-key\s*[:=]\s*)([^\s,;\"']+)", re.I)
 MAX_TEXT = 4000
 
 
 def redact_secrets(text: str) -> str:
-    """Mask Telegram bot tokens and proxy credentials before writing to log files."""
+    """Mask Telegram bot tokens, proxy credentials, and Gemini API keys before writing to log files."""
     if not text:
         return text
     text = _TOKEN_RE.sub("<REDACTED_TOKEN>", text)
     text = _PROXY_CRED_RE.sub(r"\1<REDACTED>\3", text)
+    text = _GEMINI_KEY_RE.sub("<REDACTED_GEMINI_KEY>", text)
+    text = _GEMINI_HDR_RE.sub(r"\1<REDACTED_GEMINI_KEY>", text)
     return text
 
 

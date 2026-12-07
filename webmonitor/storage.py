@@ -880,6 +880,96 @@ class Store:
                 (str(owner_id).strip(), key, str(value)),
             )
 
+    def delete_user_setting(self, owner_id: str, key: str) -> None:
+        with self._lock, self.conn:
+            self.conn.execute(
+                "DELETE FROM user_settings WHERE owner_id = ? AND key = ?",
+                (str(owner_id).strip(), key),
+            )
+
+    def has_user_ai_key(self, owner_id: str) -> bool:
+        uid = str(owner_id or "").strip()
+        if not uid:
+            return False
+        return bool(self.get_user_setting(uid, "ai_api_key_enc", "").strip())
+
+    def get_user_ai_config(self, owner_id: str, secret: str):
+        from .ai_gemini import (
+            ALLOWED_LANGUAGES, ALLOWED_STYLES, AiUserConfig, DEFAULT_GEMINI_MODEL,
+            MAX_CUSTOM_PROMPT_CHARS, decrypt_api_key, validate_model_name,
+        )
+        uid = str(owner_id or "").strip()
+        enc = self.get_user_setting(uid, "ai_api_key_enc", "")
+        api_key = decrypt_api_key(enc, secret, uid) if enc else ""
+        raw_model = self.get_user_setting(uid, "ai_model", DEFAULT_GEMINI_MODEL)
+        try:
+            model = validate_model_name(raw_model)
+        except ValueError:
+            model = DEFAULT_GEMINI_MODEL
+        lang = self.get_user_setting(uid, "ai_language", "fa").strip().lower()
+        if lang not in ALLOWED_LANGUAGES:
+            lang = "fa"
+        style = self.get_user_setting(uid, "ai_style", "structured").strip().lower()
+        if style not in ALLOWED_STYLES:
+            style = "structured"
+        prompt = self.get_user_setting(uid, "ai_custom_prompt", "")[:MAX_CUSTOM_PROMPT_CHARS]
+        auto_curate = self.get_user_setting(uid, "ai_auto_curate", "off") == "on"
+        return AiUserConfig(
+            api_key=api_key,
+            model=model,
+            language=lang,
+            style=style,
+            custom_prompt=prompt,
+            auto_curate_enabled=auto_curate,
+        )
+
+    def save_user_ai_config(
+        self,
+        owner_id: str,
+        secret: str,
+        *,
+        api_key: str | None = None,
+        clear_api_key: bool = False,
+        model: str | None = None,
+        language: str | None = None,
+        style: str | None = None,
+        custom_prompt: str | None = None,
+        auto_curate_enabled: bool | None = None,
+    ):
+        from .ai_gemini import (
+            ALLOWED_LANGUAGES, ALLOWED_STYLES, MAX_CUSTOM_PROMPT_CHARS,
+            encrypt_api_key, validate_model_name,
+        )
+        uid = str(owner_id or "").strip()
+        if not uid:
+            raise ValueError("owner_id is required")
+        if clear_api_key:
+            self.delete_user_setting(uid, "ai_api_key_enc")
+        elif api_key is not None and str(api_key).strip():
+            blob = encrypt_api_key(str(api_key).strip(), secret, uid)
+            self.set_user_setting(uid, "ai_api_key_enc", blob)
+        if model is not None:
+            clean_m = validate_model_name(model)
+            self.set_user_setting(uid, "ai_model", clean_m)
+        if language is not None:
+            lang = str(language).strip().lower()
+            if lang not in ALLOWED_LANGUAGES:
+                raise ValueError("زبان خروجی AI نامعتبر است")
+            self.set_user_setting(uid, "ai_language", lang)
+        if style is not None:
+            st = str(style).strip().lower()
+            if st not in ALLOWED_STYLES:
+                raise ValueError("سبک خروجی AI نامعتبر است")
+            self.set_user_setting(uid, "ai_style", st)
+        if custom_prompt is not None:
+            pr = str(custom_prompt).strip()
+            if len(pr) > MAX_CUSTOM_PROMPT_CHARS:
+                raise ValueError(f"طول پرامپت سفارشی حداکثر {MAX_CUSTOM_PROMPT_CHARS} کاراکتر است")
+            self.set_user_setting(uid, "ai_custom_prompt", pr)
+        if auto_curate_enabled is not None:
+            self.set_user_setting(uid, "ai_auto_curate", "on" if auto_curate_enabled else "off")
+        return self.get_user_ai_config(uid, secret)
+
     def all_user_settings(self, owner_id: str) -> dict[str, str]:
         with self._lock:
             rows = self.conn.execute(
@@ -1158,6 +1248,7 @@ class Store:
                         counts[table] = max(0, cur.rowcount or 0)
                     cur_set = self.conn.execute("DELETE FROM settings WHERE key != 'miniapp_secret'")
                     counts["settings"] = max(0, cur_set.rowcount or 0)
+                    self.conn.execute("DELETE FROM user_settings")
                     if disconnect_channels:
                         self.conn.execute(
                             "INSERT INTO settings (key, value) VALUES ('channels_disconnected', 'on') "

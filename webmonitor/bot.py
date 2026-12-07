@@ -972,6 +972,8 @@ class AdminBot:
             await self.set_site_channel(chat_id, uid, key, int(args[1]), edit=mid)
         elif action == "ch":
             await self.handle_channel_action(ctx, chat_id, uid, args, edit=mid)
+        elif action == "ai" and args and not args[0].isdigit():
+            await self.handle_ai_action(ctx, chat_id, uid, args, edit=mid)
         elif action == "sa":
             await self.handle_superadmin_action(ctx, chat_id, uid, args, edit=mid)
         elif action == "enm":
@@ -2263,9 +2265,10 @@ class AdminBot:
             rows[-1].append((f"🗓 گزارش روزانه: {onoff(daily)}", "std"))
         if is_sa:
             rows.append([(f"🛡 پروکسی پشتیبان: {mode}", "sfp"), ("✍️ پروکسی دلخواه", "sfx")])
+            rows.append([("🤖 هوش مصنوعی (Gemini)", "ai:m")])
             rows.append([("💾 فایل پشتیبان سایت‌ها", "x"), ("🗄 بکاپ کامل (ZIP)", "xdb")])
         else:
-            rows.append([("💾 فایل پشتیبان سایت‌های من", "x")])
+            rows.append([("🤖 هوش مصنوعی (Gemini)", "ai:m"), ("💾 پشتیبان سایت‌ها", "x")])
         rows.append([("🧹 پاکسازی کش و تاریخچه", "cln"), ("☢️ صفر کردن کامل پنل", "frst")])
         rows.append([("🏠 داشبورد", "m")])
         await self._show(chat_id, "\n".join(lines), kb(*rows), edit)
@@ -2963,6 +2966,42 @@ class AdminBot:
         if awaiting == "channel":
             await self._bind_user_channel(chat_id, uid, text)
             return
+        if awaiting == "ai_key":
+            await self._delete_message_safely(chat_id, message_id)
+            actor = self._actor(uid)
+            if actor is not None and not actor.effective_limits().allow_ai:
+                await self.tg.send_text(chat_id, "⛔ دسترسی به هوش مصنوعی برای حساب شما غیرفعال است.")
+                return
+            from .miniapp import miniapp_secret
+            key_val = text.strip()
+            if not key_val or len(key_val) < 10:
+                session.ask("ai_key")
+                await self.tg.send_text(
+                    chat_id,
+                    "❌ کلید Gemini API معتبر نیست؛ لطفاً کلید کامل را ارسال کنید:",
+                    reply_markup=kb([("❌ انصراف", "ai:m")]),
+                )
+                return
+            self.m.store.save_user_ai_config(uid, miniapp_secret(self.m.store), api_key=key_val)
+            from .ai_gemini import mask_api_key
+            await self.show_ai_settings(
+                chat_id, uid,
+                note=f"✅ کلید Gemini API با رمزنگاری ذخیره شد (<code>{esc(mask_api_key(key_val))}</code>) و پیام شما برای امنیت حذف شد.",
+            )
+            return
+        if awaiting == "ai_prompt":
+            from .miniapp import miniapp_secret
+            raw_p = text.strip()
+            if raw_p in ("-", "حذف", "پاک"):
+                raw_p = ""
+            try:
+                self.m.store.save_user_ai_config(uid, miniapp_secret(self.m.store), custom_prompt=raw_p)
+            except ValueError as exc:
+                session.ask("ai_prompt")
+                await self.tg.send_text(chat_id, f"❌ {esc(str(exc))}", reply_markup=kb([("❌ انصراف", "ai:m")]))
+                return
+            await self.show_ai_settings(chat_id, uid, note="✅ پرامپت سفارشی ذخیره شد.")
+            return
         if awaiting == "sa_sc":
             if not self._is_superadmin(uid):
                 return
@@ -3494,3 +3533,133 @@ class AdminBot:
             [("⬅️ بازگشت به کاربر", f"sa:u:{u.user_id}"), ("👑 مدیریت پلتفرم", "sa:m")],
         ]
         await self._show(chat_id, text, kb(*rows), edit)
+
+    # ================================================================= Per-User Gemini AI Settings
+
+    async def handle_ai_action(self, ctx: _Callback, chat_id: str, uid: str, args: list[str],
+                               edit: int | None = None) -> None:
+        from .ai_gemini import (
+            ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, test_api_key,
+        )
+        from .miniapp import miniapp_secret
+        sub = args[0] if args else "m"
+        actor = self._actor(uid)
+        allow_ai = True if actor is None else actor.effective_limits().allow_ai
+        if not allow_ai and sub != "m":
+            await ctx.ack("⛔ دسترسی به هوش مصنوعی برای حساب شما غیرفعال است", alert=True)
+            return
+        secret = miniapp_secret(self.m.store)
+        if sub == "m":
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+        elif sub == "k":
+            self._session(uid).ask("ai_key")
+            await ctx.ack()
+            await self._show(
+                chat_id,
+                "🔑 <b>ارسال کلید Gemini API شخصی</b>\n" + RULE + "\n"
+                "کلید API خود را از Google AI Studio (<code>AIza...</code>) در همین چت ارسال کنید.\n"
+                "🛡 پیام شما بلافاصله پس از دریافت حذف و کلید به‌صورت رمزنگاری‌شده ذخیره می‌شود.",
+                kb([("❌ انصراف", "ai:m")]),
+                edit,
+            )
+        elif sub == "kd":
+            self.m.store.save_user_ai_config(uid, secret, clear_api_key=True)
+            await ctx.ack("🗑 کلید حذف شد")
+            await self.show_ai_settings(chat_id, uid, edit=edit, note="🗑 کلید Gemini API از حساب شما حذف شد.")
+        elif sub == "md":
+            cfg = self.m.store.get_user_ai_config(uid, secret)
+            rows = [
+                [(f"{'✅ ' if cfg.model == m else ''}{m}", f"ai:ms:{i}")]
+                for i, m in enumerate(ALLOWED_MODEL_PRESETS)
+            ]
+            rows.append([("⬅️ بازگشت", "ai:m")])
+            await self._show(chat_id, "🧠 <b>انتخاب مدل Gemini</b>\n" + RULE + f"\nمدل فعلی: <code>{esc(cfg.model)}</code>", kb(*rows), edit)
+        elif sub == "ms" and len(args) > 1 and args[1].isdigit():
+            idx = int(args[1])
+            if 0 <= idx < len(ALLOWED_MODEL_PRESETS):
+                self.m.store.save_user_ai_config(uid, secret, model=ALLOWED_MODEL_PRESETS[idx])
+                await ctx.ack("✅ مدل ذخیره شد")
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+        elif sub == "lg":
+            cfg = self.m.store.get_user_ai_config(uid, secret)
+            nxt = ALLOWED_LANGUAGES[(ALLOWED_LANGUAGES.index(cfg.language) + 1) % len(ALLOWED_LANGUAGES)]
+            self.m.store.save_user_ai_config(uid, secret, language=nxt)
+            await ctx.ack("✅ زبان خروجی تغییر کرد")
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+        elif sub == "st":
+            cfg = self.m.store.get_user_ai_config(uid, secret)
+            nxt = ALLOWED_STYLES[(ALLOWED_STYLES.index(cfg.style) + 1) % len(ALLOWED_STYLES)]
+            self.m.store.save_user_ai_config(uid, secret, style=nxt)
+            await ctx.ack("✅ سبک خروجی تغییر کرد")
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+        elif sub == "pr":
+            self._session(uid).ask("ai_prompt")
+            await ctx.ack()
+            await self._show(
+                chat_id,
+                "✍️ <b>پرامپت سفارشی هوش مصنوعی</b>\n" + RULE + "\n"
+                "دستور دلخواه خود (حداکثر ۱۵۰۰ کاراکتر) را ارسال کنید، یا <code>-</code> بفرستید تا پاک شود:",
+                kb([("❌ انصراف", "ai:m")]),
+                edit,
+            )
+        elif sub == "prd":
+            self.m.store.save_user_ai_config(uid, secret, custom_prompt="")
+            await ctx.ack("🗑 پرامپت پاک شد")
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+        elif sub == "ac":
+            cfg = self.m.store.get_user_ai_config(uid, secret)
+            self.m.store.save_user_ai_config(uid, secret, auto_curate_enabled=not cfg.auto_curate_enabled)
+            await ctx.ack("✅ ذخیره شد")
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+        elif sub == "t":
+            cfg = self.m.store.get_user_ai_config(uid, secret)
+            if not cfg.api_key:
+                await ctx.ack("⚠️ ابتدا کلید Gemini API را تنظیم کنید", alert=True)
+                return
+            await ctx.ack("🧪 در حال تست اتصال به Gemini…")
+            http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+            res = await test_api_key(http_sess, cfg.api_key, model=cfg.model)
+            note = (
+                f"✅ اتصال به Gemini (<code>{esc(res.model)}</code>) موفق بود ({fa_digits(res.elapsed_s)} ثانیه)."
+                if res.ok
+                else f"❌ تست اتصال ناموفق: {esc(res.error)}"
+            )
+            await self.show_ai_settings(chat_id, uid, edit=edit, note=note)
+        else:
+            await self.show_ai_settings(chat_id, uid, edit=edit)
+
+    async def show_ai_settings(self, chat_id: str, uid: str, edit: int | None = None, note: str = "") -> None:
+        from .ai_gemini import mask_api_key
+        from .miniapp import miniapp_secret
+        actor = self._actor(uid)
+        allow_ai = True if actor is None else actor.effective_limits().allow_ai
+        cfg = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+        lang_lbl = {"fa": "فارسی", "en": "انگلیسی", "de": "آلمانی", "auto": "خودکار"}.get(cfg.language, cfg.language)
+        style_lbl = {"structured": "ساختاریافته", "concise": "خلاصه", "executive": "مدیریتی"}.get(cfg.style, cfg.style)
+        key_txt = f"<code>{esc(mask_api_key(cfg.api_key))}</code> ✅" if cfg.api_key else "تنظیم نشده ❌"
+        lines = [
+            "🤖 <b>تنظیمات هوش مصنوعی (Gemini / AI Studio)</b>", RULE,
+        ]
+        if note:
+            lines += [note, ""]
+        if not allow_ai:
+            lines.append("⛔ دسترسی به هوش مصنوعی توسط مدیر سیستم برای حساب شما غیرفعال شده است.")
+            await self._show(chat_id, "\n".join(lines), kb([("⬅️ تنظیمات", "st"), ("🏠 داشبورد", "m")]), edit)
+            return
+        lines += [
+            f"🔑 <b>کلید API:</b> {key_txt}",
+            f"🧠 <b>مدل:</b> <code>{esc(cfg.model)}</code>",
+            f"🌐 <b>زبان خروجی:</b> {lang_lbl} · 🎨 <b>سبک:</b> {style_lbl}",
+            f"✍️ <b>پرامپت سفارشی:</b> {'تنظیم‌شده ✅' if cfg.custom_prompt else 'پیش‌فرض'}",
+            f"📢 <b>انتشار خودکار هوشمند:</b> {onoff(cfg.auto_curate_enabled)}",
+        ]
+        rows: list[list[tuple[str, str]]] = [
+            [("🔑 تنظیم/تغییر کلید API", "ai:k"), ("🧪 تست اتصال API", "ai:t")],
+            [(f"🧠 مدل: {cfg.model}", "ai:md")],
+            [(f"🌐 زبان: {lang_lbl}", "ai:lg"), (f"🎨 سبک: {style_lbl}", "ai:st")],
+            [("✍️ پرامپت سفارشی", "ai:pr"), (f"📢 خودکار: {onoff(cfg.auto_curate_enabled)}", "ai:ac")],
+        ]
+        if cfg.api_key:
+            rows.append([("🗑 حذف کلید API", "ai:kd")])
+        rows.append([("⬅️ تنظیمات", "st"), ("🏠 داشبورد", "m")])
+        await self._show(chat_id, "\n".join(lines), kb(*rows), edit)

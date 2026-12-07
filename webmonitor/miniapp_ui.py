@@ -2181,6 +2181,9 @@ function openSettingsModal() {
         <option value="light" ${localStorage.getItem("wm_theme_preference") === "light" ? "selected" : ""}>همیشه روشن (Light)</option>
       </select>
     </div>
+    <div class="setting-row stack" id="gs-ai-section">
+      <div class="setting-info"><b>🤖 هوش مصنوعی (Gemini / AI Studio)</b><small>در حال بارگذاری تنظیمات…</small></div>
+    </div>
     <div class="setting-row stack">
       <div class="setting-info"><b>💾 پشتیبان‌گیری و انتقال سایت‌ها</b><small>خروجی JSON بدون افشای رمز پروکسی · درون‌ریزی هوشمند با حذف تکراری‌ها</small></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">
@@ -2211,7 +2214,162 @@ function openSettingsModal() {
       </div>
     </div>`;
   openModal("modal-settings");
+  loadAiConfigSection();
 }
+
+async function loadAiConfigSection() {
+  const box = document.getElementById("gs-ai-section");
+  if (!box) return;
+  try {
+    const res = await api("/api/app/ai/config");
+    renderAiConfigSection(res.ai || {});
+  } catch (e) {
+    box.innerHTML = `<div class="setting-info"><b>🤖 هوش مصنوعی (Gemini / AI Studio)</b><small>خطا در بارگذاری: ${escHtml(e.message)}</small></div>`;
+  }
+}
+
+function renderAiConfigSection(ai) {
+  const box = document.getElementById("gs-ai-section");
+  if (!box) return;
+  if (ai.allow_ai === false) {
+    box.innerHTML = `<div class="setting-info">
+      <b>🤖 هوش مصنوعی (Gemini / AI Studio)</b>
+      <small>⛔ دسترسی به قابلیت هوش مصنوعی توسط مدیر سیستم برای حساب شما غیرفعال شده است.</small>
+    </div>`;
+    return;
+  }
+  const presets = Array.isArray(ai.model_presets) && ai.model_presets.length
+    ? ai.model_presets
+    : ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
+  const curModel = String(ai.model || "gemini-2.5-flash");
+  const isCustomModel = !presets.includes(curModel);
+  const statusBadge = ai.has_api_key
+    ? `<span class="badge ok" dir="ltr">متصل: ${escHtml(ai.api_key_masked || "****")}</span>`
+    : `<span class="badge neutral">تنظیم نشده</span>`;
+  box.innerHTML = `
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+      <b>🤖 هوش مصنوعی (Gemini / AI Studio)</b>
+      ${statusBadge}
+    </div>
+    <small style="color:var(--muted)">کلید API شخصی شما با رمزنگاری احرازشده ذخیره می‌شود و هرگز در پاسخ‌ها یا لاگ‌ها نمایش داده نمی‌شود.</small>
+    <div class="row-inline">
+      <input class="input" id="ai-key-input" type="password" dir="ltr" autocomplete="off" spellcheck="false" placeholder="${ai.has_api_key ? "کلید جدید برای جایگزینی (خالی = حفظ کلید فعلی)" : "کلید Gemini API (AIza...)"}" style="flex:1">
+      ${ai.has_api_key ? `<button class="btn sm danger" type="button" data-ai-action="clear_key">🗑 حذف کلید</button>` : ""}
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
+      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+        <span>مدل Gemini</span>
+        <select class="input" id="ai-model-select">
+          ${presets.map(m => `<option value="${escHtml(m)}" ${!isCustomModel && curModel === m ? "selected" : ""}>${escHtml(m)}</option>`).join("")}
+          <option value="__custom__" ${isCustomModel ? "selected" : ""}>مدل دلخواه…</option>
+        </select>
+      </label>
+      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+        <span>زبان خروجی</span>
+        <select class="input" id="ai-lang-select">
+          <option value="fa" ${ai.language === "fa" ? "selected" : ""}>فارسی</option>
+          <option value="en" ${ai.language === "en" ? "selected" : ""}>انگلیسی</option>
+          <option value="de" ${ai.language === "de" ? "selected" : ""}>آلمانی</option>
+          <option value="auto" ${ai.language === "auto" ? "selected" : ""}>خودکار</option>
+        </select>
+      </label>
+      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+        <span>سبک خلاصه‌سازی</span>
+        <select class="input" id="ai-style-select">
+          <option value="structured" ${ai.style === "structured" ? "selected" : ""}>ساختاریافته</option>
+          <option value="concise" ${ai.style === "concise" ? "selected" : ""}>خلاصه و فشرده</option>
+          <option value="executive" ${ai.style === "executive" ? "selected" : ""}>گزارش مدیریتی</option>
+        </select>
+      </label>
+    </div>
+    <input class="input" id="ai-model-custom" dir="ltr" autocapitalize="off" spellcheck="false" value="${isCustomModel ? escHtml(curModel) : ""}" placeholder="نام مدل دلخواه (مثلاً gemini-2.5-flash-lite)" ${isCustomModel ? "" : "hidden"}>
+    <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+      <span>پرامپت سفارشی (اختیاری — حداکثر ۱۵۰۰ کاراکتر)</span>
+      <textarea class="input" id="ai-prompt-input" rows="2" maxlength="1500" placeholder="مثلاً: تاریخ‌ها و لینک‌های ثبت‌نام را در بالای گزارش بیاور…">${escHtml(ai.custom_prompt || "")}</textarea>
+    </label>
+    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+      <input type="checkbox" id="ai-auto-curate" ${ai.auto_curate_enabled ? "checked" : ""}>
+      <span>انتشار خودکار هوشمند در کانال/گروه (فعال‌سازی در فاز D)</span>
+    </label>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="btn sm primary" type="button" data-ai-action="save">💾 ذخیره تنظیمات AI</button>
+      <button class="btn sm" type="button" data-ai-action="test">🧪 تست اتصال API</button>
+    </div>
+    <div id="ai-test-status" style="font-size:12px;color:var(--muted)" aria-live="polite"></div>`;
+}
+
+document.getElementById("global-settings-body").addEventListener("change", ev => {
+  if (ev.target && ev.target.id === "ai-model-select") {
+    const customInp = document.getElementById("ai-model-custom");
+    if (customInp) customInp.hidden = ev.target.value !== "__custom__";
+  }
+});
+
+document.getElementById("global-settings-body").addEventListener("click", async ev => {
+  const btn = ev.target && ev.target.closest ? ev.target.closest("button[data-ai-action]") : null;
+  if (!btn || btn.disabled) return;
+  const action = btn.getAttribute("data-ai-action");
+  const modelSel = document.getElementById("ai-model-select");
+  const modelCust = document.getElementById("ai-model-custom");
+  const resolvedModel = (modelSel && modelSel.value === "__custom__")
+    ? ((modelCust && modelCust.value.trim()) || "")
+    : ((modelSel && modelSel.value) || "gemini-2.5-flash");
+  if (action === "clear_key") {
+    const ok = await askConfirm("کلید Gemini API ذخیره‌شده از حساب شما حذف شود؟");
+    if (!ok) return;
+  }
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳…";
+  haptic("light");
+  try {
+    if (action === "clear_key") {
+      const res = await api("/api/app/ai/config", {method: "POST", body: JSON.stringify({clear_api_key: true})});
+      haptic("success");
+      toast("🗑 کلید Gemini API حذف شد");
+      renderAiConfigSection(res.ai || {});
+      await loadState(true);
+    } else if (action === "save") {
+      const keyInp = document.getElementById("ai-key-input");
+      const langSel = document.getElementById("ai-lang-select");
+      const styleSel = document.getElementById("ai-style-select");
+      const promptInp = document.getElementById("ai-prompt-input");
+      const autoChk = document.getElementById("ai-auto-curate");
+      const payload = {
+        model: resolvedModel,
+        language: langSel ? langSel.value : "fa",
+        style: styleSel ? styleSel.value : "structured",
+        custom_prompt: promptInp ? promptInp.value : "",
+        auto_curate_enabled: Boolean(autoChk && autoChk.checked),
+      };
+      const newKey = keyInp ? keyInp.value.trim() : "";
+      if (newKey) payload.api_key = newKey;
+      const res = await api("/api/app/ai/config", {method: "POST", body: JSON.stringify(payload)});
+      haptic("success");
+      toast("✅ تنظیمات هوش مصنوعی ذخیره شد");
+      renderAiConfigSection(res.ai || {});
+      await loadState(true);
+    } else if (action === "test") {
+      const keyInp = document.getElementById("ai-key-input");
+      const stEl = document.getElementById("ai-test-status");
+      if (stEl) stEl.textContent = "⏳ در حال تست ارتباط با Gemini API…";
+      const payload = {model: resolvedModel};
+      const typedKey = keyInp ? keyInp.value.trim() : "";
+      if (typedKey) payload.api_key = typedKey;
+      const res = await api("/api/app/ai/test", {method: "POST", body: JSON.stringify(payload)});
+      haptic("success");
+      toast(res.message || "✅ اتصال برقرار است");
+      if (stEl) stEl.textContent = res.message || "✅ اتصال برقرار است";
+    }
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+    const stEl = document.getElementById("ai-test-status");
+    if (action === "test" && stEl) stEl.textContent = "❌ " + e.message;
+  } finally {
+    if (btn.isConnected) { btn.disabled = false; btn.textContent = orig; }
+  }
+});
 
 async function runCleanupCache(btn) {
   const siteCount = (appState && appState.sites) ? appState.sites.length : 0;

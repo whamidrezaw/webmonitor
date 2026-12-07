@@ -28,6 +28,10 @@ from urllib.parse import parse_qsl, urlsplit
 from aiohttp import web
 
 from . import netguard
+from .ai_gemini import (
+    ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, DEFAULT_GEMINI_MODEL,
+    MAX_CUSTOM_PROMPT_CHARS, mask_api_key, test_api_key, validate_model_name,
+)
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
 from .bot import ENGINE_NAMES, _error_kind, normalize_input_url
@@ -244,6 +248,9 @@ class MiniApp:
         app.router.add_post("/api/app/channels/{id}/toggle", self.handle_channel_toggle)
         app.router.add_delete("/api/app/channels/{id}", self.handle_channel_delete)
         app.router.add_post("/api/app/channels/{id}/delete", self.handle_channel_delete)
+        app.router.add_get("/api/app/ai/config", self.handle_ai_config_get)
+        app.router.add_post("/api/app/ai/config", self.handle_ai_config_set)
+        app.router.add_post("/api/app/ai/test", self.handle_ai_test)
         app.router.add_get("/api/app/admin/overview", self.handle_admin_overview)
         app.router.add_post("/api/app/admin/registration-mode", self.handle_admin_registration_mode)
         app.router.add_post("/api/app/admin/settings", self.handle_admin_settings)
@@ -487,6 +494,7 @@ class MiniApp:
             "allow_browser": lim.allow_browser,
             "allow_proxy": lim.allow_proxy,
             "allow_ai": lim.allow_ai,
+            "ai_configured": self.m.store.has_user_ai_key(uid),
             "watch_count": watch_count,
             "channel_count": channels_count,
         }
@@ -2618,6 +2626,93 @@ class MiniApp:
         bot_username = getattr(getattr(self.m, "bot", None), "username", "") or ""
         link = f"https://t.me/{bot_username}?start={code}" if bot_username else ""
         return web.json_response({"ok": True, "invite": inv, "link": link})
+
+    # ------------------------------------------------------------------ Per-User Gemini AI BYOK APIs
+
+    def _serialize_ai_config(self, uid: str, actor: TenantUser | None) -> dict:
+        allow_ai = True if actor is None else actor.effective_limits().allow_ai
+        cfg = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+        return {
+            "allow_ai": allow_ai,
+            "has_api_key": bool(cfg.api_key),
+            "api_key_masked": mask_api_key(cfg.api_key) if cfg.api_key else "",
+            "model": cfg.model,
+            "model_presets": list(ALLOWED_MODEL_PRESETS),
+            "language": cfg.language,
+            "style": cfg.style,
+            "custom_prompt": cfg.custom_prompt,
+            "auto_curate_enabled": cfg.auto_curate_enabled,
+        }
+
+    async def handle_ai_config_get(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        return web.json_response({"ok": True, "ai": self._serialize_ai_config(uid, actor)})
+
+    async def handle_ai_config_set(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        if actor is not None and not actor.effective_limits().allow_ai:
+            return web.json_response({"ok": False, "error": "دسترسی به هوش مصنوعی برای حساب شما غیرفعال است"}, status=403)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                raise ValueError
+        except Exception:
+            return web.json_response({"ok": False, "error": "دادهٔ نامعتبر"}, status=400)
+        raw_key = data.get("api_key")
+        api_key = str(raw_key).strip() if raw_key is not None else None
+        clear_key = bool(data.get("clear_api_key"))
+        try:
+            self.m.store.save_user_ai_config(
+                uid,
+                miniapp_secret(self.m.store),
+                api_key=(api_key if api_key else None),
+                clear_api_key=clear_key,
+                model=(str(data["model"]) if "model" in data and data["model"] is not None else None),
+                language=(str(data["language"]) if "language" in data and data["language"] is not None else None),
+                style=(str(data["style"]) if "style" in data and data["style"] is not None else None),
+                custom_prompt=(str(data["custom_prompt"]) if "custom_prompt" in data and data["custom_prompt"] is not None else None),
+                auto_curate_enabled=(bool(data["auto_curate_enabled"]) if "auto_curate_enabled" in data else None),
+            )
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        return web.json_response({"ok": True, "ai": self._serialize_ai_config(uid, actor)})
+
+    async def handle_ai_test(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        if actor is not None and not actor.effective_limits().allow_ai:
+            return web.json_response({"ok": False, "error": "دسترسی به هوش مصنوعی برای حساب شما غیرفعال است"}, status=403)
+        try:
+            data = await request.json()
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        stored = self.m.store.get_user_ai_config(uid, miniapp_secret(self.m.store))
+        raw_key = str(data.get("api_key") or "").strip() or stored.api_key
+        if not raw_key:
+            return web.json_response({"ok": False, "error": "ابتدا کلید Gemini API را وارد یا ذخیره کنید"}, status=400)
+        raw_model = str(data.get("model") or "").strip() or stored.model or DEFAULT_GEMINI_MODEL
+        try:
+            model = validate_model_name(raw_model)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        http_sess = getattr(getattr(self.m, "http", None), "_session", None)
+        res = await test_api_key(http_sess, raw_key, model=model)
+        if not res.ok:
+            status_code = 401 if res.error_code == "auth" else (429 if res.error_code == "quota" else 400)
+            return web.json_response({"ok": False, "error": res.error, "error_code": res.error_code}, status=status_code)
+        return web.json_response({
+            "ok": True,
+            "model": res.model,
+            "elapsed_s": res.elapsed_s,
+            "message": f"✅ اتصال به Gemini ({res.model}) برقرار است ({res.elapsed_s} ثانیه)",
+        })
 
 
 # The page itself (HTML, CSS and JavaScript) lives in miniapp_ui.py.
