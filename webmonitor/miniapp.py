@@ -29,6 +29,7 @@ from aiohttp import web
 
 from . import netguard
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
+from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
 from .bot import ENGINE_NAMES, _error_kind, normalize_input_url
 from .challenge import _check_csrf
 from .config import REPORT_STYLES, ConfigError, Proxy, Watch, redact_watch_spec
@@ -240,6 +241,9 @@ class MiniApp:
         app.router.add_post("/api/app/site/{key}/delete", self.handle_site_delete)
         app.router.add_post("/api/app/site/{key}/apply-suggestion", self.handle_apply_suggestion)
         app.router.add_post("/api/app/site/{key}/clone", self.handle_site_clone)
+        app.router.add_get("/api/app/site/{key}/archive", self.handle_site_archive)
+        app.router.add_get("/api/app/site/{key}/archive/download", self.handle_site_archive_download)
+        app.router.add_post("/api/app/site/{key}/archive", self.handle_site_archive_send)
         app.router.add_get("/api/app/events", self.handle_recent_events)
         app.router.add_post("/api/app/bulk", self.handle_bulk)
         app.router.add_post("/api/app/analyze", self.handle_analyze)
@@ -1621,6 +1625,142 @@ class MiniApp:
         except Exception as exc:
             return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
         return web.json_response({"ok": True, "count": count, "filename": filename, "sent_to_chat": True})
+
+    async def handle_site_archive(self, request: web.Request) -> web.Response:
+        """Prepare metadata and a scoped download URL for a site's full ZIP archive."""
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
+        record = self.m.registry.get(key=key)
+        if record is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        page_count = self.m.store.page_count_for(record.id)
+        if page_count <= 0:
+            return web.json_response(
+                {"ok": False, "error": "هنوز دیتایی برای این سایت ذخیره نشده؛ ابتدا یک‌بار بررسی کنید."},
+                status=422,
+            )
+        ws = self.m.store.watch_state(record.id)
+        filename = archive_filename(record.id)
+        dl_token = make_download_token(miniapp_secret(self.m.store), uid_or_err or "local", f"site_archive:{record.id}")
+        return web.json_response({
+            "ok": True,
+            "filename": filename,
+            "page_count": page_count,
+            "last_ok": fa_datetime(ws["last_ok"], self.m.tz) if ws.get("last_ok") else "—",
+            "last_crawl": fa_datetime(ws["last_crawl"], self.m.tz) if ws.get("last_crawl") else "—",
+            "download_url": f"/api/app/site/{key}/archive/download?t={dl_token}",
+        })
+
+    async def handle_site_archive_download(self, request: web.Request) -> web.StreamResponse:
+        """Stream a disk-backed ZIP archive of a site and all its stored subpages in 64KB chunks."""
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
+        record = self.m.registry.get(key=key)
+        if record is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        err = self._verify_download_request(request, f"site_archive:{record.id}")
+        if err is not None:
+            return err
+        watch_url = record.watch.url if record.watch else str(record.spec.get("url") or "")
+        try:
+            archive = await asyncio.to_thread(
+                build_site_archive,
+                self.m.store.path,
+                self.m.config.data_dir,
+                watch_id=record.id,
+                watch_label=record.label,
+                watch_url=watch_url,
+                tz=self.m.tz,
+            )
+        except ArchiveEmptyError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        try:
+            resp = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "application/zip",
+                    "Content-Disposition": f'attachment; filename="{archive.filename}"',
+                    "Content-Length": str(archive.size_bytes),
+                    "Cache-Control": "private, no-store",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+            await resp.prepare(request)
+            with archive.path.open("rb") as fh:
+                while True:
+                    chunk = fh.read(65536)
+                    if not chunk:
+                        break
+                    await resp.write(chunk)
+            await resp.write_eof()
+            return resp
+        finally:
+            archive.path.unlink(missing_ok=True)
+
+    async def handle_site_archive_send(self, request: web.Request) -> web.Response:
+        """Fallback for Telegram clients without downloadFile: send the site ZIP archive to the admin's chat."""
+        csrf_err = _check_csrf(request)
+        if csrf_err:
+            return web.json_response({"ok": False, "error": csrf_err}, status=403)
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
+        record = self.m.registry.get(key=key)
+        if record is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        if not hasattr(self.m.notifier, "send_document"):
+            return web.json_response({"ok": False, "error": "ارسال فایل در چت تلگرام در این حالت فعال نیست"}, status=400)
+        target_chat = uid_or_err if (uid_or_err and uid_or_err != "local") else ((self.m._backup_targets() or [None])[0])
+        if not target_chat:
+            return web.json_response({"ok": False, "error": "چت مقصد برای ارسال فایل مشخص نیست"}, status=400)
+        watch_url = record.watch.url if record.watch else str(record.spec.get("url") or "")
+        try:
+            archive = await asyncio.to_thread(
+                build_site_archive,
+                self.m.store.path,
+                self.m.config.data_dir,
+                watch_id=record.id,
+                watch_label=record.label,
+                watch_url=watch_url,
+                tz=self.m.tz,
+            )
+        except ArchiveEmptyError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+        try:
+            if archive.size_bytes > TELEGRAM_MAX_ARCHIVE_BYTES:
+                mb = archive.size_bytes / (1024 * 1024)
+                return web.json_response(
+                    {"ok": False, "error": f"حجم فایل آرشیو ({mb:.1f} مگابایت) از سقف ۴۸ مگابایت تلگرام بیشتر است."},
+                    status=413,
+                )
+            data = archive.path.read_bytes()
+            caption = f"📦 آرشیو کامل «{esc(truncate(record.label, 80))}» ({fa_digits(archive.page_count)} صفحه)"
+            try:
+                await self.m.notifier.send_document(
+                    target_chat,
+                    archive.filename,
+                    data,
+                    caption,
+                    content_type="application/zip",
+                )
+            except Exception as exc:
+                return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+            return web.json_response({
+                "ok": True,
+                "filename": archive.filename,
+                "page_count": archive.page_count,
+                "sent_to_chat": True,
+            })
+        finally:
+            archive.path.unlink(missing_ok=True)
 
     async def handle_import(self, request: web.Request) -> web.Response:
         """Import a JSON backup bundle of watches with deduplication and SSRF host validation."""

@@ -724,6 +724,19 @@ async function deliverMiniAppFile({downloadUrl, filename, content, mimeType, sen
       return;
     }
   }
+  if (content === null || content === undefined) {
+    if (downloadUrl) {
+      const a = document.createElement("a");
+      a.href = downloadUrl;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      haptic("success");
+      toast(browserToast || "⬇️ دانلود فایل آغاز شد");
+      return;
+    }
+  }
   triggerBlobDownload(filename, content, mimeType);
   haptic("success");
   toast(browserToast || "⬇️ فایل دانلود شد");
@@ -1438,7 +1451,10 @@ function renderSiteProfile() {
       </div>
     </div>
     <div class="panel-box">
-      <h3 style="font-size:15px">📂 صفحه‌های کشف‌شده (${fa(subs.length)})</h3>
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <h3 style="font-size:15px;margin:0">📂 صفحه‌های کشف‌شده (${fa(subs.length)})</h3>
+        <button class="btn sm primary" type="button" onclick="downloadSiteArchive(${s.key}, this)">📦 دانلود کامل سایت (ZIP)</button>
+      </div>
       ${subs.length ? subs.map(p => `
         <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px">
           <div style="font-weight:700">${escHtml(p.title)}</div>
@@ -1788,6 +1804,30 @@ async function clearCookies(key) {
     await openSite(key, true);
   } catch (e) {
     toast("❌ " + e.message);
+  }
+}
+
+async function downloadSiteArchive(key, btn) {
+  haptic("light");
+  const orig = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "⏳ آماده‌سازی ZIP…";
+  try {
+    const res = await api(`/api/app/site/${key}/archive`);
+    await deliverMiniAppFile({
+      downloadUrl: res.download_url || "",
+      filename: res.filename || "site-archive.zip",
+      content: null,
+      mimeType: "application/zip",
+      sendToChat: () => api(`/api/app/site/${key}/archive`, {method: "POST", body: JSON.stringify({send_to_chat: true})}),
+      browserToast: `📦 آرشیو ${fa(res.page_count)} صفحه آمادهٔ دانلود شد`,
+    });
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = orig;
   }
 }
 

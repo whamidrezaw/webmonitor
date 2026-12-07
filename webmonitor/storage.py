@@ -359,6 +359,12 @@ class Store:
             rows = self.conn.execute("SELECT watch_id, COUNT(*) AS n FROM pages GROUP BY watch_id").fetchall()
         return {row["watch_id"]: row["n"] for row in rows}
 
+    def page_count_for(self, watch_id: str) -> int:
+        """Count tracked pages for one watch without loading snapshot blobs."""
+        with self._lock:
+            row = self.conn.execute("SELECT COUNT(*) FROM pages WHERE watch_id = ?", (watch_id,)).fetchone()
+        return int(row[0] or 0) if row else 0
+
     def page_summaries(self, watch_id: str, limit: int = 80) -> list[sqlite3.Row]:
         """Return lightweight metadata for subpages of a watch without loading large snapshot blobs."""
         with self._lock:

@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 
 from . import report
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
+from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, build_site_archive
 from .config import REPORT_STYLES, ConfigError, Proxy, Watch, check_selector, redact_watch_spec
 from .engine import DIGESTABLE, ENGINE_LABELS
 from .extract import ExtractError, detect_block, normalize_url, parse_feed
@@ -751,6 +752,9 @@ class AdminBot:
         elif action == "ss":
             await ctx.ack("📸 در حال گرفتن عکس صفحه…")
             await self.screenshot(chat_id, key, uid=uid)
+        elif action == "zip":
+            await ctx.ack("📦 در حال ساخت آرشیو ZIP…")
+            await self.send_site_archive(chat_id, key)
         elif action == "enm":
             await self.cycle_notify_mode(chat_id, key, edit=mid)
         elif action == "esr":
@@ -1186,11 +1190,10 @@ class AdminBot:
                          [("✅ حل شد (ذخیره کوکی)", f"ck:{tok}:ok"), ("❌ لغو چالش", f"cc:{tok}")]]
             rows += [[("🔄 بررسی الان", f"k:{key}"), ("👁 پیش‌نمایش", f"v:{key}")],
                      [("📸 عکس صفحه", f"ss:{key}"), ("🧪 تست دسترسی", f"dg:{key}")],
+                     [("📦 دانلود کل سایت (ZIP)", f"zip:{key}"), ("📜 تاریخچه", f"h:{key}")],
                      [("🍪 ارسال کوکی", f"cku:{key}"), ("🌐 تست IP خروجی", f"eip:{key}")],
-                     [("📜 تاریخچه", f"h:{key}"), ("✏️ ویرایش", f"e:{key}")],
-                     [("🧹 ریست حافظه", f"rs:{key}"),
-                      ("▶️ ادامهٔ پایش" if not record.watch.enabled else "⏸ توقف", f"t:{key}")],
-                     [("🗑 حذف", f"d:{key}")]]
+                     [("✏️ ویرایش", f"e:{key}"), ("🧹 ریست حافظه", f"rs:{key}")],
+                     [("▶️ ادامهٔ پایش" if not record.watch.enabled else "⏸ توقف", f"t:{key}"), ("🗑 حذف", f"d:{key}")]]
         else:
             rows.append([("🗑 حذف", f"d:{key}")])
         rows.append([("⬅️ فهرست", "l:0"), ("🏠 داشبورد", "m")])
@@ -1287,6 +1290,58 @@ class AdminBot:
             await self.tg.call("deleteMessage", {"chat_id": chat_id, "message_id": mid})
         except NotifyError:
             pass
+
+    async def send_site_archive(self, chat_id: str, key: int | None) -> None:
+        """📦 Build a streaming ZIP archive of the site's stored pages and send it to the admin chat."""
+        record = self._record(key)
+        if record is None:
+            await self.tg.send_text(chat_id, "این سایت دیگر وجود ندارد.")
+            return
+        watch_url = record.watch.url if record.watch else str(record.spec.get("url") or "")
+        try:
+            archive = await asyncio.to_thread(
+                build_site_archive,
+                self.m.store.path,
+                self.m.config.data_dir,
+                watch_id=record.id,
+                watch_label=record.label,
+                watch_url=watch_url,
+                tz=self.m.tz,
+            )
+        except ArchiveEmptyError as exc:
+            await self.tg.send_text(
+                chat_id,
+                f"ℹ️ {esc(str(exc))}",
+                reply_markup=kbn([("📄 کارت سایت", f"c:{key}")]),
+            )
+            return
+        try:
+            if archive.size_bytes > TELEGRAM_MAX_ARCHIVE_BYTES:
+                mb = archive.size_bytes / (1024 * 1024)
+                await self.tg.send_text(
+                    chat_id,
+                    f"⚠️ <b>حجم فایل آرشیو ({mb:.1f} مگابایت) از سقف ۴۸ مگابایت تلگرام بیشتر است</b> "
+                    "و ارسال آن در چت امکان‌پذیر نیست.",
+                    reply_markup=kbn([("📄 کارت سایت", f"c:{key}")]),
+                )
+                return
+            data = archive.path.read_bytes()
+            caption = (
+                f"📦 <b>آرشیو کامل «{esc(truncate(record.label, 80))}»</b>\n"
+                f"📂 {fa_digits(archive.page_count)} صفحه و زیرصفحه · 🕒 {archive.exported_at}"
+            )
+            try:
+                await self.tg.send_document(
+                    chat_id,
+                    archive.filename,
+                    data,
+                    caption,
+                    content_type="application/zip",
+                )
+            except NotifyError as exc:
+                await self.tg.send_text(chat_id, f"⚠️ ارسال فایل آرشیو ناموفق بود: {esc(str(exc))}")
+        finally:
+            archive.path.unlink(missing_ok=True)
 
     async def show_history(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
         record = self._record(key)
