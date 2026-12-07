@@ -59,6 +59,7 @@ class ChallengeSession:
     watch_id: str
     watch_label: str
     url: str
+    owner_id: str = ""
     created_at: float = field(default_factory=time.time)
     ttl: float = DEFAULT_TTL_SECONDS
     last_frame: bytes = b""
@@ -235,16 +236,30 @@ class ChallengeManager:
     def new_token(self) -> str:
         return secrets.token_hex(16)  # 32 hex chars
 
-    def create(self, *, watch_id: str, watch_label: str, url: str) -> ChallengeSession:
+    def create(self, *, watch_id: str, watch_label: str, url: str, owner_id: str = "") -> ChallengeSession:
         token = self.new_token()
-        session = ChallengeSession(token=token, watch_id=watch_id, watch_label=watch_label, url=url,
-                                   ttl=self.ttl_seconds)
+        session = ChallengeSession(
+            token=token, watch_id=watch_id, watch_label=watch_label, url=url,
+            owner_id=str(owner_id or "").strip(), ttl=self.ttl_seconds,
+        )
         self._sessions[token] = session
         return session
 
-    def get(self, token: str) -> ChallengeSession | None:
+    def list_active(self, *, owner_id: str | None = None) -> list[ChallengeSession]:
+        """Return active (non-expired) sessions, strictly scoped to `owner_id` when given."""
+        scoped = str(owner_id).strip() if owner_id is not None else None
+        result: list[ChallengeSession] = []
+        for tok in list(self._sessions):
+            sess = self.get(tok, owner_id=scoped)
+            if sess is not None:
+                result.append(sess)
+        return result
+
+    def get(self, token: str, *, owner_id: str | None = None) -> ChallengeSession | None:
         session = self._sessions.get(token)
         if session is None:
+            return None
+        if owner_id is not None and session.owner_id != str(owner_id).strip():
             return None
         if session.expired:
             if session.cancel_fn is None and token not in self._pending_watchers:
@@ -265,7 +280,12 @@ class ChallengeManager:
     def count(self) -> int:
         return len(self._sessions)
 
-    async def cancel(self, token: str, notify: bool = True) -> bool:
+    async def cancel(self, token: str, notify: bool = True, *, owner_id: str | None = None) -> bool:
+        existing = self._sessions.get(token)
+        if existing is None:
+            return False
+        if owner_id is not None and existing.owner_id != str(owner_id).strip():
+            return False
         session = self._sessions.pop(token, None)
         if session is None:
             return False
@@ -279,7 +299,12 @@ class ChallengeManager:
             fut.set_result(("cancelled", None))
         return True
 
-    async def complete(self, token: str) -> bool:
+    async def complete(self, token: str, *, owner_id: str | None = None) -> bool:
+        existing = self._sessions.get(token)
+        if existing is None:
+            return False
+        if owner_id is not None and existing.owner_id != str(owner_id).strip():
+            return False
         session = self._sessions.pop(token, None)
         if session is None:
             return False

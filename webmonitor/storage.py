@@ -825,12 +825,22 @@ class Store:
             )
             return (cur.rowcount or 0) > 0
 
-    def mark_channel_error(self, chat_id: str, error: str) -> None:
-        with self._lock, self.conn:
-            self.conn.execute(
-                "UPDATE user_channels SET last_error = ? WHERE chat_id = ?",
-                (str(error or "")[:500], str(chat_id).strip()),
-            )
+    def mark_channel_error(self, chat_id: str, error: str, *, disable: bool = False) -> dict | None:
+        cid = str(chat_id).strip()
+        with self._lock:
+            with self.conn:
+                if disable:
+                    self.conn.execute(
+                        "UPDATE user_channels SET last_error = ?, enabled = 0 WHERE chat_id = ?",
+                        (str(error or "")[:500], cid),
+                    )
+                else:
+                    self.conn.execute(
+                        "UPDATE user_channels SET last_error = ? WHERE chat_id = ?",
+                        (str(error or "")[:500], cid),
+                    )
+            row = self.conn.execute("SELECT * FROM user_channels WHERE chat_id = ?", (cid,)).fetchone()
+        return dict(row) if row else None
 
     def get_user_setting(self, owner_id: str, key: str, default: str = "") -> str:
         with self._lock:
@@ -1039,57 +1049,143 @@ class Store:
 
     clear_watch_state = reset_watch
 
-    def clear_all_cache_and_history(self) -> dict[str, int]:
-        """Wipe all cached snapshots, seen items, watch states, events, and per-watch settings.
+    def clear_all_cache_and_history(self, *, owner_id: str | None = None) -> dict[str, int]:
+        """Wipe cached snapshots, seen items, watch states, events, and per-watch settings.
 
-        Preserves watch definitions (`watches`), `admins`, `miniapp_secret`, and global panel settings.
+        When `owner_id` is given, strictly scopes the cleanup to that tenant's watches and events.
+        Preserves watch definitions (`watches`), `admins`, `users`, `miniapp_secret`, and global panel settings.
         """
-        counts: dict[str, int] = {}
+        counts: dict[str, int] = {"pages": 0, "seen_items": 0, "watch_state": 0, "events": 0, "settings": 0}
+        scoped = str(owner_id).strip() if owner_id is not None else None
+        if owner_id is not None and not scoped:
+            raise ValueError("owner_id must not be empty")
         with self._lock:
             with self.conn:
-                for table in ("pages", "seen_items", "watch_state", "events"):
-                    cur = self.conn.execute(f"DELETE FROM {table}")
-                    counts[table] = max(0, cur.rowcount or 0)
-                like_clauses = " OR ".join("key LIKE ?" for _ in _WATCH_SETTING_PREFIXES)
-                params = [f"{prefix}%" for prefix in _WATCH_SETTING_PREFIXES]
-                cur = self.conn.execute(f"DELETE FROM settings WHERE {like_clauses}", params)
-                counts["settings"] = max(0, cur.rowcount or 0)
+                if scoped is None:
+                    for table in ("pages", "seen_items", "watch_state", "events"):
+                        cur = self.conn.execute(f"DELETE FROM {table}")
+                        counts[table] = max(0, cur.rowcount or 0)
+                    like_clauses = " OR ".join("key LIKE ?" for _ in _WATCH_SETTING_PREFIXES)
+                    params = [f"{prefix}%" for prefix in _WATCH_SETTING_PREFIXES]
+                    cur = self.conn.execute(f"DELETE FROM settings WHERE {like_clauses}", params)
+                    counts["settings"] = max(0, cur.rowcount or 0)
+                else:
+                    wids = [
+                        r[0] for r in self.conn.execute(
+                            "SELECT watch_id FROM watches WHERE owner_id = ?", (scoped,)
+                        ).fetchall()
+                    ]
+                    if wids:
+                        marks = ",".join("?" * len(wids))
+                        for table in ("pages", "seen_items", "watch_state"):
+                            cur = self.conn.execute(f"DELETE FROM {table} WHERE watch_id IN ({marks})", wids)
+                            counts[table] = max(0, cur.rowcount or 0)
+                        cur_ev = self.conn.execute(
+                            f"DELETE FROM events WHERE owner_id = ? OR watch_id IN ({marks})", (scoped, *wids)
+                        )
+                        counts["events"] = max(0, cur_ev.rowcount or 0)
+                        setting_keys = [(f"{prefix}{wid}",) for wid in wids for prefix in _WATCH_SETTING_PREFIXES]
+                        cur_set = self.conn.executemany("DELETE FROM settings WHERE key = ?", setting_keys)
+                        counts["settings"] = max(0, cur_set.rowcount or 0)
+                    else:
+                        cur_ev = self.conn.execute("DELETE FROM events WHERE owner_id = ?", (scoped,))
+                        counts["events"] = max(0, cur_ev.rowcount or 0)
             try:
                 self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.Error:
                 pass
         return counts
 
-    def factory_reset_panel(self, *, disconnect_channels: bool = True) -> dict[str, int | bool]:
-        """Reset the panel to an empty state while preserving `admins` and `miniapp_secret`.
+    def factory_reset_panel(
+        self,
+        *,
+        owner_id: str | None = None,
+        disconnect_channels: bool = True,
+    ) -> dict[str, int | bool | list[str]]:
+        """Reset the panel (or a single tenant's panel when `owner_id` is given).
 
+        Preserves `admins`, `users`, and `miniapp_secret`.
         Watches originally seeded from `monitor-config.json` (`origin = 'config'`) are tombstoned
         (`deleted = 1`) so `WatchRegistry.sync_from_config()` will NOT re-import them on restart.
         """
         now = time.time()
-        counts: dict[str, int | bool] = {}
+        scoped = str(owner_id).strip() if owner_id is not None else None
+        if owner_id is not None and not scoped:
+            raise ValueError("owner_id must not be empty")
+        counts: dict[str, int | bool | list[str]] = {
+            "watches": 0, "config_tombstoned": 0, "bot_watches_deleted": 0,
+            "pages": 0, "seen_items": 0, "watch_state": 0, "events": 0, "settings": 0,
+            "channels_removed": 0, "channels_disconnected": bool(disconnect_channels), "watch_ids": [],
+        }
         with self._lock:
             with self.conn:
-                active_watches = self.conn.execute("SELECT COUNT(*) FROM watches WHERE deleted = 0").fetchone()[0]
-                counts["watches"] = int(active_watches or 0)
-                cur_tomb = self.conn.execute(
-                    "UPDATE watches SET deleted = 1, updated = ? WHERE origin = 'config' AND deleted = 0",
-                    (now,),
-                )
-                counts["config_tombstoned"] = max(0, cur_tomb.rowcount or 0)
-                cur_del = self.conn.execute("DELETE FROM watches WHERE origin != 'config'")
-                counts["bot_watches_deleted"] = max(0, cur_del.rowcount or 0)
-                for table in ("pages", "seen_items", "watch_state", "events"):
-                    cur = self.conn.execute(f"DELETE FROM {table}")
-                    counts[table] = max(0, cur.rowcount or 0)
-                cur_set = self.conn.execute("DELETE FROM settings WHERE key != 'miniapp_secret'")
-                counts["settings"] = max(0, cur_set.rowcount or 0)
-                if disconnect_channels:
-                    self.conn.execute(
-                        "INSERT INTO settings (key, value) VALUES ('channels_disconnected', 'on') "
-                        "ON CONFLICT(key) DO UPDATE SET value = 'on'"
+                if scoped is None:
+                    wids = [r[0] for r in self.conn.execute("SELECT watch_id FROM watches").fetchall()]
+                    counts["watch_ids"] = wids
+                    active_watches = self.conn.execute("SELECT COUNT(*) FROM watches WHERE deleted = 0").fetchone()[0]
+                    counts["watches"] = int(active_watches or 0)
+                    cur_tomb = self.conn.execute(
+                        "UPDATE watches SET deleted = 1, updated = ? WHERE origin = 'config' AND deleted = 0",
+                        (now,),
                     )
-                counts["channels_disconnected"] = bool(disconnect_channels)
+                    counts["config_tombstoned"] = max(0, cur_tomb.rowcount or 0)
+                    cur_del = self.conn.execute("DELETE FROM watches WHERE origin != 'config'")
+                    counts["bot_watches_deleted"] = max(0, cur_del.rowcount or 0)
+                    for table in ("pages", "seen_items", "watch_state", "events"):
+                        cur = self.conn.execute(f"DELETE FROM {table}")
+                        counts[table] = max(0, cur.rowcount or 0)
+                    cur_set = self.conn.execute("DELETE FROM settings WHERE key != 'miniapp_secret'")
+                    counts["settings"] = max(0, cur_set.rowcount or 0)
+                    if disconnect_channels:
+                        self.conn.execute(
+                            "INSERT INTO settings (key, value) VALUES ('channels_disconnected', 'on') "
+                            "ON CONFLICT(key) DO UPDATE SET value = 'on'"
+                        )
+                else:
+                    wids = [
+                        r[0] for r in self.conn.execute(
+                            "SELECT watch_id FROM watches WHERE owner_id = ?", (scoped,)
+                        ).fetchall()
+                    ]
+                    counts["watch_ids"] = wids
+                    active_watches = self.conn.execute(
+                        "SELECT COUNT(*) FROM watches WHERE deleted = 0 AND owner_id = ?", (scoped,)
+                    ).fetchone()[0]
+                    counts["watches"] = int(active_watches or 0)
+                    cur_tomb = self.conn.execute(
+                        "UPDATE watches SET deleted = 1, updated = ? "
+                        "WHERE origin = 'config' AND owner_id = ? AND deleted = 0",
+                        (now, scoped),
+                    )
+                    counts["config_tombstoned"] = max(0, cur_tomb.rowcount or 0)
+                    cur_del = self.conn.execute(
+                        "DELETE FROM watches WHERE origin != 'config' AND owner_id = ?", (scoped,)
+                    )
+                    counts["bot_watches_deleted"] = max(0, cur_del.rowcount or 0)
+                    if wids:
+                        marks = ",".join("?" * len(wids))
+                        for table in ("pages", "seen_items", "watch_state"):
+                            cur = self.conn.execute(f"DELETE FROM {table} WHERE watch_id IN ({marks})", wids)
+                            counts[table] = max(0, cur.rowcount or 0)
+                        cur_ev = self.conn.execute(
+                            f"DELETE FROM events WHERE owner_id = ? OR watch_id IN ({marks})", (scoped, *wids)
+                        )
+                        counts["events"] = max(0, cur_ev.rowcount or 0)
+                        setting_keys = [(f"{prefix}{wid}",) for wid in wids for prefix in _WATCH_SETTING_PREFIXES]
+                        self.conn.executemany("DELETE FROM settings WHERE key = ?", setting_keys)
+                    else:
+                        cur_ev = self.conn.execute("DELETE FROM events WHERE owner_id = ?", (scoped,))
+                        counts["events"] = max(0, cur_ev.rowcount or 0)
+                    cur_ch = self.conn.execute("DELETE FROM user_channels WHERE owner_id = ?", (scoped,))
+                    counts["channels_removed"] = max(0, cur_ch.rowcount or 0)
+                    cur_us = self.conn.execute("DELETE FROM user_settings WHERE owner_id = ?", (scoped,))
+                    counts["settings"] = max(0, cur_us.rowcount or 0)
+                    if disconnect_channels:
+                        self.conn.execute(
+                            "INSERT INTO user_settings (owner_id, key, value) VALUES (?, 'channels_disconnected', 'on') "
+                            "ON CONFLICT(owner_id, key) DO UPDATE SET value = 'on'",
+                            (scoped,),
+                        )
             try:
                 self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
             except sqlite3.Error:

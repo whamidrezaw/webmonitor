@@ -40,6 +40,7 @@ from .notifier import (
 )
 from .registry import WatchRegistry
 from .storage import Store
+from .tenants import TenantUser, _is_private_or_loopback_proxy_host
 from .util import (
     esc, fa_datetime, fa_digits, fa_elapsed, fa_number, find_keywords, human_duration, load_timezone, sha256_text,
     truncate,
@@ -556,27 +557,54 @@ class Monitor:
     async def clear_all_cache_and_history(
         self,
         *,
+        owner_id: str | None = None,
         clear_cookies: bool = False,
         stagger_seconds: float = 2.0,
     ) -> dict:
-        """Mode 1 (Clean Fresh Start): wipe all cached pages/history/shots while preserving watches & channels.
+        """Mode 1 (Clean Fresh Start): wipe cached pages/history/shots while preserving watches & channels.
 
-        Stops all running watch tasks before wiping to prevent zombie writes, then restarts enabled
-        watches and staggers their initial check+crawl wake-up to avoid thundering-herd spikes.
+        When `owner_id` is specified, strictly scopes cleanup and task restarts to that tenant's watches.
         """
+        scoped = str(owner_id).strip() if owner_id is not None else None
+        if owner_id is not None and not scoped:
+            raise ValueError("owner_id must not be empty")
         async with self._registry_lock:
-            await self._cancel_stagger_task()
-            for wid in list(self._tasks):
-                await self._stop_watch_tasks(wid)
-            db_counts = self.store.clear_all_cache_and_history()
-            shots_removed = self._clear_shots_dir()
-            for cache in (self._root_links, self._root_final, self._crawl_pending, self._suggestions,
-                          self._drift, self._stats):
-                cache.clear()
-            cookie_files_removed = 0
-            if clear_cookies:
-                cookie_files_removed = await self._clear_all_cookie_files()
-            enabled_watches = list(self.watches)
+            if scoped is None:
+                await self._cancel_stagger_task()
+                for wid in list(self._tasks):
+                    await self._stop_watch_tasks(wid)
+                db_counts = self.store.clear_all_cache_and_history()
+                shots_removed = self._clear_shots_dir()
+                for cache in (self._root_links, self._root_final, self._crawl_pending, self._suggestions,
+                              self._drift, self._stats):
+                    cache.clear()
+                cookie_files_removed = 0
+                if clear_cookies:
+                    cookie_files_removed = await self._clear_all_cookie_files()
+                enabled_watches = list(self.watches)
+                watches_kept = len(self.registry.records(all_owners=True))
+            else:
+                owner_records = self.registry.records(owner_id=scoped)
+                target_wids = [r.id for r in owner_records]
+                for wid in target_wids:
+                    if wid in self._tasks:
+                        await self._stop_watch_tasks(wid)
+                db_counts = self.store.clear_all_cache_and_history(owner_id=scoped)
+                shots_removed = sum(self._clear_shots_dir(wid) for wid in target_wids)
+                for wid in target_wids:
+                    for cache in (self._root_links, self._root_final, self._crawl_pending, self._suggestions,
+                                  self._drift, self._stats):
+                        cache.pop(wid, None)
+                cookie_files_removed = 0
+                if clear_cookies:
+                    for wid in target_wids:
+                        if clear_watch_cookies(self.config.data_dir, wid):
+                            cookie_files_removed += 1
+                        if hasattr(self.impersonate, "close_watch"):
+                            await self.impersonate.close_watch(wid)
+                enabled_watches = [self._by_id[wid] for wid in target_wids if wid in self._by_id and self._by_id[wid].enabled]
+                watches_kept = len(owner_records)
+
             if self._running:
                 for w in enabled_watches:
                     self._start_watch_tasks(w)
@@ -593,12 +621,14 @@ class Monitor:
                             if wake is not None:
                                 wake.set()
 
-                    self._stagger_task = asyncio.create_task(
+                    task = asyncio.create_task(
                         _stagger_wake([w.id for w in enabled_watches], max(0.0, float(stagger_seconds))),
-                        name="stagger-wake",
+                        name="stagger-wake" if scoped is None else f"stagger-wake:{scoped}",
                     )
+                    if scoped is None:
+                        self._stagger_task = task
             return {
-                "watches_kept": len(self.registry.records(all_owners=True)),
+                "watches_kept": watches_kept,
                 "enabled_watches": len(enabled_watches),
                 "pages": db_counts.get("pages", 0),
                 "seen_items": db_counts.get("seen_items", 0),
@@ -608,38 +638,73 @@ class Monitor:
                 "cookie_files_removed": cookie_files_removed,
             }
 
-    async def factory_reset_panel(self, *, disconnect_channels: bool = True) -> dict:
-        """Mode 2 (Factory Reset): wipe all watches, history, shots, cookies, and panel settings.
+    async def factory_reset_panel(self, *, owner_id: str | None = None, disconnect_channels: bool = True) -> dict:
+        """Mode 2 (Factory Reset): wipe watches, history, shots, cookies, and panel settings.
 
-        Preserves `monitor-config.json` on disk, `miniapp_secret`, and `admins` table.
-        Watches from `monitor-config.json` are tombstoned so they do not reappear on restart.
+        When `owner_id` is specified, strictly wipes ONLY that tenant's resources without touching any
+        other user's watches, tasks, files, channels, settings, `admins`, or `miniapp_secret`.
         """
+        scoped = str(owner_id).strip() if owner_id is not None else None
+        if owner_id is not None and not scoped:
+            raise ValueError("owner_id must not be empty")
         async with self._registry_lock:
-            await self._cancel_stagger_task()
-            for task in list(self._alarms.values()):
-                task.cancel()
-            if self._alarms:
-                await asyncio.gather(*list(self._alarms.values()), return_exceptions=True)
-            self._alarms.clear()
-            self._alarm_by_watch.clear()
-            for wid in list(self._tasks):
-                await self._stop_watch_tasks(wid)
-            self._by_id.clear()
-            for reg in (self._crawl_wake, self._crawl_pending, self._root_links, self._root_final,
-                        self._locks, self._stats, self._drift, self._suggestions, self._next_due):
-                reg.clear()
-            for task_name in [k for k in list(self._task_stats) if k.startswith(("watch:", "crawl:"))]:
-                self._task_stats.pop(task_name, None)
-                self._crash_alerts.pop(task_name, None)
-            if getattr(self, "challenge", None):
-                for tok in list(getattr(self.challenge, "_sessions", {})):
-                    try:
-                        await self.challenge.cancel(tok)
-                    except Exception:
-                        pass
-            db_counts = self.store.factory_reset_panel(disconnect_channels=disconnect_channels)
-            shots_removed = self._clear_shots_dir()
-            cookie_files_removed = await self._clear_all_cookie_files()
+            if scoped is None:
+                await self._cancel_stagger_task()
+                for task in list(self._alarms.values()):
+                    task.cancel()
+                if self._alarms:
+                    await asyncio.gather(*list(self._alarms.values()), return_exceptions=True)
+                self._alarms.clear()
+                self._alarm_by_watch.clear()
+                for wid in list(self._tasks):
+                    await self._stop_watch_tasks(wid)
+                self._by_id.clear()
+                for reg in (self._crawl_wake, self._crawl_pending, self._root_links, self._root_final,
+                            self._locks, self._stats, self._drift, self._suggestions, self._next_due):
+                    reg.clear()
+                for task_name in [k for k in list(self._task_stats) if k.startswith(("watch:", "crawl:"))]:
+                    self._task_stats.pop(task_name, None)
+                    self._crash_alerts.pop(task_name, None)
+                if getattr(self, "challenge", None):
+                    for tok in list(getattr(self.challenge, "_sessions", {})):
+                        try:
+                            await self.challenge.cancel(tok)
+                        except Exception:
+                            pass
+                db_counts = self.store.factory_reset_panel(disconnect_channels=disconnect_channels)
+                shots_removed = self._clear_shots_dir()
+                cookie_files_removed = await self._clear_all_cookie_files()
+            else:
+                db_counts = self.store.factory_reset_panel(owner_id=scoped, disconnect_channels=disconnect_channels)
+                target_wids = list(db_counts.get("watch_ids") or [])
+                for wid in target_wids:
+                    alarm_id = self._alarm_by_watch.pop(wid, None)
+                    if alarm_id is not None:
+                        t = self._alarms.pop(alarm_id, None)
+                        if t is not None:
+                            t.cancel()
+                    if wid in self._tasks:
+                        await self._stop_watch_tasks(wid)
+                    self._by_id.pop(wid, None)
+                    for reg in (self._crawl_wake, self._crawl_pending, self._root_links, self._root_final,
+                                self._locks, self._stats, self._drift, self._suggestions, self._next_due):
+                        reg.pop(wid, None)
+                    for task_name in (f"watch:{wid}", f"crawl:{wid}"):
+                        self._task_stats.pop(task_name, None)
+                        self._crash_alerts.pop(task_name, None)
+                if getattr(self, "challenge", None):
+                    for sess in self.challenge.list_active(owner_id=scoped):
+                        try:
+                            await self.challenge.cancel(sess.token, owner_id=scoped)
+                        except Exception:
+                            pass
+                shots_removed = sum(self._clear_shots_dir(wid) for wid in target_wids)
+                cookie_files_removed = 0
+                for wid in target_wids:
+                    if clear_watch_cookies(self.config.data_dir, wid):
+                        cookie_files_removed += 1
+                    if hasattr(self.impersonate, "close_watch"):
+                        await self.impersonate.close_watch(wid)
             return {
                 "watches": db_counts.get("watches", 0),
                 "config_tombstoned": db_counts.get("config_tombstoned", 0),
@@ -648,6 +713,7 @@ class Monitor:
                 "events": db_counts.get("events", 0),
                 "shots_removed": shots_removed,
                 "cookie_files_removed": cookie_files_removed,
+                "channels_removed": db_counts.get("channels_removed", 0),
                 "channels_disconnected": bool(disconnect_channels),
             }
 
@@ -906,19 +972,77 @@ class Monitor:
                 return replace(w, proxy=proxy)
         return w
 
+    # ------------------------------------------------------------------ multi-tenant runtime helpers
+
+    def _watch_owner_info(self, w) -> tuple[str, str]:
+        """Return `(owner_id, target_chat_id)` for a watch, or `('', '')` when unowned."""
+        if w is None:
+            return "", ""
+        row = self.store.get_spec(watch_id=w.id)
+        if row is None:
+            return "", ""
+        keys = row.keys() if hasattr(row, "keys") else ()
+        owner = str(row["owner_id"] or "").strip() if "owner_id" in keys else ""
+        target = str(row["target_chat_id"] or "").strip() if "target_chat_id" in keys else ""
+        return owner, target
+
+    def _tenant_user(self, owner_id: str) -> TenantUser | None:
+        uid = str(owner_id or "").strip()
+        if not uid:
+            return None
+        row = self.store.get_user(uid)
+        return TenantUser.from_row(row) if row is not None else None
+
+    def _superadmin_ids(self) -> list[str]:
+        rows = self.store.list_users(status="active")
+        sa = [str(r["user_id"]) for r in rows if str(r["role"] or "") == "superadmin"]
+        if sa:
+            return sa
+        admins = self.store.admin_ids()
+        if admins:
+            return admins
+        return [str(x) for x in (self.config.telegram.admin_ids or []) if str(x)]
+
+    def _owner_setting(self, owner_id: str, key: str, default: str) -> str:
+        uid = str(owner_id or "").strip()
+        if uid:
+            val = self.store.get_user_setting(uid, key, "")
+            if val != "":
+                return val
+        return self.store.get_setting(key, default)
+
+    def _browser_allowed_for(self, w) -> bool:
+        """Return False if the watch's tenant plan forbids Playwright/Browser (anti-OOM runtime lock)."""
+        owner_id, _ = self._watch_owner_info(w)
+        user = self._tenant_user(owner_id)
+        if user is None:
+            return True
+        return user.effective_limits().allow_browser
+
+    def _is_superadmin_watch(self, w) -> bool:
+        owner_id, _ = self._watch_owner_info(w)
+        user = self._tenant_user(owner_id)
+        return True if user is None else user.is_superadmin
+
     # ------------------------------------------------------------------ fetching
 
     async def _engine_chain(self, w, url: str, parse, *, conditional, wait_for: str, allow_switch: bool,
                             remember: bool):
+        allow_browser = self._browser_allowed_for(w)
         engine = self.engine_for(w)
+        if engine == "browser" and not allow_browser:
+            engine = "impersonate" if self._fetcher("impersonate").supports(w) else "http"
         chain = [engine]
         if allow_switch and w.engine == "auto":
             # escalate to stronger engines; a blocked browser falls back to the lighter Chrome impersonation
             chain += {"http": ["impersonate", "browser"], "impersonate": ["browser"],
                       "browser": ["impersonate"]}.get(engine, [])
+        if not allow_browser:
+            chain = [name for name in chain if name != "browser"] or ["http"]
         usable = [name for name in chain if self._fetcher(name).supports(w)]
         if not usable and w.engine == "auto":  # e.g. a SOCKS proxy while aiohttp-socks is missing
-            usable = [name for name in ("impersonate", "browser") if self._fetcher(name).supports(w)]
+            fallback_candidates = ("impersonate", "browser") if allow_browser else ("impersonate", "http")
+            usable = [name for name in fallback_candidates if self._fetcher(name).supports(w)]
         chain = usable or chain[:1]
         for index, candidate in enumerate(chain):
             try:
@@ -945,6 +1069,8 @@ class Monitor:
         hides its content, and stick with the first engine that works. When a site blocks this server's
         IP itself, retry through the fallback proxy (Cloudflare WARP) and keep using the route that works."""
         w = self._prepare_watch(w)
+        if not self._is_superadmin_watch(w) and w.proxy is not None and _is_private_or_loopback_proxy_host(w.proxy.server):
+            w = replace(w, proxy=None)
         fallback = await self.fallback_proxy() if self._may_reroute(w) else None
         current = self.route_of(w)
         routes = ["direct"]
@@ -1016,7 +1142,7 @@ class Monitor:
         Rate-limited to once per watch per 30 minutes so repeated blocked checks do
         not spam the admins. The admin needs the SSH tunnel open (see README).
         """
-        if not self._challenge_ready or not self.browser.available:
+        if not self._challenge_ready or not self.browser.available or not self._browser_allowed_for(w):
             return False
         if exc is not None and _is_rate_limit(exc):
             await self._notify_rate_limit(w)
@@ -1042,7 +1168,8 @@ class Monitor:
             log.warning("[%s] could not open challenge browser: %s", w.id, exc)
             return False
 
-        session = self.challenge.create(watch_id=w.id, watch_label=w.label, url=w.page_url)
+        owner_id, _ = self._watch_owner_info(w)
+        session = self.challenge.create(watch_id=w.id, watch_label=w.label, url=w.page_url, owner_id=owner_id)
         session.frame_fn = cb.frame
         session.click_fn = cb.click
         session.type_fn = cb.type
@@ -1178,7 +1305,7 @@ class Monitor:
             buttons.append([{"text": "📄 کارت سایت", "callback_data": f"+c:{self._key(w)}"}])
         payload["buttons"] = buttons
         payload["deliver_mode"] = "text"
-        targets = self._targets("info")
+        targets = self._targets("info", w=w)
         parts = [content for kind, content in build_parts(payload) if kind == "text"]
         frame = b""
         if session.frame_fn is not None:
@@ -1337,7 +1464,8 @@ class Monitor:
             self.store.record_page(w.id, url, **fields)
             return "content only re-ordered (ignored)"
         eff_style = getattr(w, "report_style", "inline")
-        default_style = self.store.get_setting("default_report_style", "inline")
+        owner_id, _ = self._watch_owner_info(w)
+        default_style = self._owner_setting(owner_id, "default_report_style", "inline")
         if eff_style == "inline" and default_style in ("before_after", "side_by_side"):
             eff_style = default_style
         drift = None
@@ -1357,7 +1485,7 @@ class Monitor:
         # Sprint 2.1: capture a screenshot if this watch or global auto_screenshot asks for one.
         deliver_mode = "text"
         eff_notify = getattr(w, "notify_mode", "text")
-        if eff_notify == "text" and self.store.get_setting("auto_screenshot", "off") == "on":
+        if eff_notify == "text" and self._owner_setting(owner_id, "auto_screenshot", "off") == "on":
             eff_notify = "both"
         if status == "pending" and eff_notify in ("screenshot", "both"):
             deliver_mode = eff_notify
@@ -2017,9 +2145,11 @@ class Monitor:
     # ------------------------------------------------------------------ delivery
 
     def _enqueue_info(self, header: str, blocks: list[str] | None = None, silent: bool = True,
-                      buttons: list | None = None) -> None:
+                      buttons: list | None = None, *, owner_id: str | None = None) -> None:
         summary = re.sub(r"<[^>]+>", "", header.split("\n", 1)[0])
-        self.store.add_event(SYSTEM, None, "info", summary, report.info_event(header, blocks, silent, buttons))
+        self.store.add_event(
+            SYSTEM, None, "info", summary, report.info_event(header, blocks, silent, buttons), owner_id=owner_id
+        )
         self._outbox.set()
 
     async def _dispatch_loop(self) -> None:
@@ -2060,9 +2190,20 @@ class Monitor:
                 delivered += len(batch)
         return delivered
 
-    def _targets(self, kind: str) -> list[str]:
-        """Site changes go to the configured chats; operational messages to the panel admins (if any)."""
-        if isinstance(self.notifier, TelegramNotifier):
+    def _targets(self, kind: str, w=None, *, owner_id: str | None = None) -> list[str]:
+        """Route notifications per tenant owner/channel, keeping system alerts strictly to superadmins."""
+        if not isinstance(self.notifier, TelegramNotifier):
+            return self.chat_ids
+
+        w_owner, w_target_chat = self._watch_owner_info(w) if w is not None else ("", "")
+        resolved_owner = str(owner_id or "").strip() or w_owner
+
+        # 1. Global system/health/startup notices (no specific watch and no specific owner) -> superadmins only
+        if kind == "system" or (w is None and not resolved_owner):
+            if kind == "system" or self.store.is_multitenant_active():
+                sa = self._superadmin_ids()
+                if sa:
+                    return sa
             if (kind in ("info", "error", "recovered")
                     and self.store.get_setting("system_messages", "admins") == "admins"):
                 admins = self.store.admin_ids()
@@ -2070,6 +2211,34 @@ class Monitor:
                     return admins
             if self.store.get_setting("channels_disconnected", "off") == "on":
                 return self.store.admin_ids()
+            return self.chat_ids
+
+        # 2. Multi-tenant per-owner routing when the owner is registered in `users`
+        if resolved_owner and self.store.get_user(resolved_owner) is not None:
+            if (kind in ("info", "error", "recovered")
+                    and self._owner_setting(resolved_owner, "system_messages", "admins") == "admins"):
+                return [resolved_owner]
+            if w_target_chat:
+                ch = self.store.get_channel_by_chat_id(w_target_chat)
+                if ch is not None and str(ch["owner_id"]) == resolved_owner and bool(ch["enabled"]):
+                    return [w_target_chat]
+            if self._owner_setting(resolved_owner, "channels_disconnected", "off") != "on":
+                active_channels = [
+                    str(c["chat_id"]) for c in self.store.list_user_channels(resolved_owner, only_enabled=True)
+                ]
+                if active_channels:
+                    return active_channels
+            # Always fall back to the owner's private chat so no user goes silent
+            return [resolved_owner]
+
+        # 3. Legacy single-tenant fallback
+        if (kind in ("info", "error", "recovered")
+                and self.store.get_setting("system_messages", "admins") == "admins"):
+            admins = self.store.admin_ids()
+            if admins:
+                return admins
+        if self.store.get_setting("channels_disconnected", "off") == "on":
+            return self.store.admin_ids()
         return self.chat_ids
 
     async def _deliver(self, events: list, w, targets: list[str] | None = None) -> bool:
@@ -2080,7 +2249,11 @@ class Monitor:
         markup = {"inline_keyboard": payload["buttons"]} if payload.get("buttons") else None
         last_text = max((index for index, (kind, _) in enumerate(parts) if kind == "text"), default=-1)
         single = len(events) == 1
-        targets = targets or self._targets(events[0]["kind"])
+        ev_keys = events[0].keys() if hasattr(events[0], "keys") else ()
+        ev_owner = str(events[0]["owner_id"] or "").strip() if "owner_id" in ev_keys else ""
+        if not ev_owner and w is not None:
+            ev_owner, _ = self._watch_owner_info(w)
+        targets = targets or self._targets(events[0]["kind"], w=w, owner_id=ev_owner)
         progress = set(json.loads(events[0]["progress"] or "[]")) if single else set()
         failures: dict[str, NotifyError] = {}
 
@@ -2092,25 +2265,33 @@ class Monitor:
         text_targets = list(targets)
         shot_targets: list[str] = []
         if shots:
-            # Sprint 2.3: use self.chat_ids as the canonical "channel" target. For "info"
-            # events the text targets may be admins only, so we must not derive shots from them.
             audience = payload.get("screenshot_audience") or "channel"
-            if audience == "channel":
-                shot_targets = list(self.chat_ids)
-            elif audience == "admins":
-                shot_targets = list(self.store.admin_ids())
-                if not shot_targets:
-                    shot_targets = list(self.chat_ids)  # no admin registered yet
-            elif audience == "both":
-                seen = set()
-                for t in [*self.chat_ids, *self.store.admin_ids()]:
-                    if t not in seen:
-                        shot_targets.append(t)
-                        seen.add(t)
+            is_tenant_owned = bool(ev_owner and self.store.get_user(ev_owner) is not None)
+            if is_tenant_owned:
+                ch_targets = self._targets("change", w=w, owner_id=ev_owner)
+                if audience == "channel":
+                    shot_targets = ch_targets
+                elif audience == "admins":
+                    shot_targets = [ev_owner]
+                elif audience == "both":
+                    shot_targets = list(dict.fromkeys([*ch_targets, ev_owner]))
+            else:
+                if audience == "channel":
+                    shot_targets = list(self.chat_ids)
+                elif audience == "admins":
+                    shot_targets = list(self.store.admin_ids())
+                    if not shot_targets:
+                        shot_targets = list(self.chat_ids)  # no admin registered yet
+                elif audience == "both":
+                    seen = set()
+                    for t in [*self.chat_ids, *self.store.admin_ids()]:
+                        if t not in seen:
+                            shot_targets.append(t)
+                            seen.add(t)
 
         # --- text parts (skipped in "screenshot"-only mode)
         is_silent = bool(payload.get("silent"))
-        if not is_silent and self.store.get_setting("quiet_hours", "off") == "on":
+        if not is_silent and self._owner_setting(ev_owner, "quiet_hours", "off") == "on":
             now_hour = datetime.now(self.tz).hour
             if now_hour >= 23 or now_hour < 7:
                 is_silent = True
@@ -2163,6 +2344,30 @@ class Monitor:
                 self.store.update_watch(w.id, last_notified=time.time())
             return True
 
+        # Anti-Poison-Pill: if Telegram permanently rejects a bound user_channel (403/kicked/chat not found),
+        # disable ONLY that channel, notify its owner privately, and never block the outbox for other users.
+        disabled_channel_owners: set[str] = set()
+        for failed_chat, exc in list(failures.items()):
+            if (isinstance(exc, TelegramApiError) and exc.code in (400, 403)
+                    and not _CONTENT_ERROR.search(exc.description)):
+                ch = self.store.get_channel_by_chat_id(failed_chat)
+                if ch is not None and bool(ch["enabled"]):
+                    self.store.mark_channel_error(failed_chat, str(exc), disable=True)
+                    ch_owner = str(ch["owner_id"] or "").strip()
+                    if ch_owner:
+                        disabled_channel_owners.add(ch_owner)
+                        if hasattr(self.notifier, "send_text"):
+                            try:
+                                await self.notifier.send_text(
+                                    ch_owner,
+                                    f"⚠️ <b>کانال «{esc(ch['title'] or failed_chat)}» به‌طور خودکار غیرفعال شد</b>\n"
+                                    "ربات دیگر دسترسی ارسال پیام در این کانال را ندارد (احتمالاً اخراج یا دسترسی آن برداشته شده است).\n"
+                                    "اعلان‌های شما تا زمان اتصال مجدد به همین چت خصوصی ارسال می‌شود.",
+                                    disable_notification=False,
+                                )
+                            except Exception:
+                                log.debug("could not notify owner %s about disabled channel %s", ch_owner, failed_chat)
+
         attempts = max(event["attempts"] for event in events) + 1
         details = "; ".join(f"chat {chat}: {exc}" for chat, exc in failures.items())
         advice = " ".join(filter(None, {explain_telegram_error(exc) for exc in failures.values()}))
@@ -2171,9 +2376,17 @@ class Monitor:
                           and _CONTENT_ERROR.search(exc.description) for exc in failures.values())
         all_targets = set(text_targets if deliver_mode != "screenshot" else ()) | set(shot_targets)
         delivered_somewhere = bool(all_targets) and len(failures) < len(all_targets)
+        if disabled_channel_owners and not delivered_somewhere and not bad_message:
+            # Deliver this event privately to the owner(s) whose channel just failed, then close it cleanly.
+            owner_targets = [o for o in sorted(disabled_channel_owners) if o not in all_targets]
+            if owner_targets:
+                return await self._deliver(events, w, targets=owner_targets)
+            self.store.finish_events(ids, "failed", details)
+            return True
         if rejected and not delivered_somewhere and targets != self.chat_ids and not bad_message:
-            log.warning("Admins cannot be reached (%s); sending to the configured chats instead", details)
-            return await self._deliver(events, w, targets=self.chat_ids)
+            if not (ev_owner and self.store.get_user(ev_owner) is not None):
+                log.warning("Admins cannot be reached (%s); sending to the configured chats instead", details)
+                return await self._deliver(events, w, targets=self.chat_ids)
         if (rejected and delivered_somewhere) or (bad_message and attempts >= 3):
             # Retrying a message Telegram rejects (bad chat id, invalid content) would block every
             # later notification of this watch, so close it and move on.
@@ -2243,12 +2456,17 @@ class Monitor:
             blocks.append("🛠 برای مدیریت سایت‌ها، ربات را در چت خصوصی باز کنید (/panel).")
         return header, blocks
 
-    def status_report(self, daily: bool = False) -> tuple[str, list[str]]:
+    def status_report(self, daily: bool = False, *, owner_id: str | None = None) -> tuple[str, list[str]]:
         now = time.time()
         counts = self.store.event_counts_since(now - 86400)
         groups: dict[str, list[str]] = {"failing": [], "ok": [], "waiting": [], "paused": []}
         total = 0
-        for w in self.all_watches:
+        if owner_id is not None:
+            owner_wids = {r.id for r in self.registry.records(owner_id=owner_id)}
+            scoped_watches = [w for w in self.all_watches if w.id in owner_wids]
+        else:
+            scoped_watches = list(self.all_watches)
+        for w in scoped_watches:
             state = self.store.watch_state(w.id)
             changes = sum(counts.get(w.id, Counter())[k] for k in DIGESTABLE)
             total += changes
@@ -2274,11 +2492,12 @@ class Monitor:
         if groups["paused"]:
             summary.append(f"⏸ {fa_digits(len(groups['paused']))} متوقف")
         lines = [title, f"🕒 {fa_datetime(now, self.tz)}", f"⏱ روشن از {human_duration(now - self.started_at)} پیش",
-                 f"👁 {fa_digits(len(self.all_watches))} سایت: " + " · ".join(summary),
+                 f"👁 {fa_digits(len(scoped_watches))} سایت: " + " · ".join(summary),
                  f"🔔 تغییرات و خبرهای ۲۴ ساعت اخیر: <b>{fa_digits(total)}</b>"]
-        pending = self.store.pending_count()
-        if pending:
-            lines.append(f"📮 {fa_digits(pending)} پیام در صف ارسال")
+        if owner_id is None:
+            pending = self.store.pending_count()
+            if pending:
+                lines.append(f"📮 {fa_digits(pending)} پیام در صف ارسال")
         lines.append(report.RULE)
         blocks = []
         for key, heading in (("failing", "⚠️ <b>نیازمند توجه</b>"), ("ok", "✅ <b>سالم</b>"),
@@ -2287,9 +2506,26 @@ class Monitor:
             for index in range(0, len(entries), 8):
                 chunk = "\n\n".join(entries[index:index + 8])
                 blocks.append(f"{heading} ({fa_digits(len(entries))})\n\n{chunk}" if index == 0 else chunk)
-        if not self.all_watches:
+        if not scoped_watches:
             blocks.append("هنوز سایتی اضافه نشده است.")
         return "\n".join(lines), blocks
+
+    async def _send_daily_reports(self) -> int:
+        """Enqueue per-owner daily reports for active users (or one global report in legacy single-tenant mode)."""
+        active_users = self.store.list_users(status="active")
+        sent = 0
+        if active_users:
+            for row in active_users:
+                uid = str(row["user_id"])
+                if self._owner_setting(uid, "daily_report", "on") != "on":
+                    continue
+                self._enqueue_info(*self.status_report(daily=True, owner_id=uid), owner_id=uid)
+                sent += 1
+        elif self.store.get_setting("daily_report", "on") == "on":
+            self._enqueue_info(*self.status_report(daily=True))
+            sent += 1
+        await self._enqueue_daily_screenshots()
+        return sent
 
     async def _housekeeping_loop(self) -> None:
         next_report = self._next_report_time()
@@ -2311,9 +2547,7 @@ class Monitor:
             await self._maybe_backup(now)
             if next_report and now >= next_report:
                 try:
-                    if self.store.get_setting("daily_report", "on") == "on":
-                        self._enqueue_info(*self.status_report(daily=True))
-                        await self._enqueue_daily_screenshots()
+                    await self._send_daily_reports()
                 except Exception:
                     log.exception("daily report failed")
                 next_report = self._next_report_time()

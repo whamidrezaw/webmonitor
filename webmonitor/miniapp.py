@@ -158,7 +158,7 @@ def make_download_token(secret: str, user_id: str, scope: str, ttl: int = DOWNLO
 
 
 def verify_download_token(token: str, secret: str, expected_scope: str,
-                          now: float | None = None) -> str | None:
+                          now: float | None = None, *, expected_owner_id: str | None = None) -> str | None:
     """Verify a scoped download token; returns ``user_id`` or ``None`` (never accepted as an admin token)."""
     if not token or not secret or not expected_scope:
         return None
@@ -176,6 +176,8 @@ def verify_download_token(token: str, secret: str, expected_scope: str,
     mac_input = f"dl.{exp}.{uid}|{expected_scope}"
     expected = hmac.new(secret.encode("utf-8"), mac_input.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
     if not hmac.compare_digest(sig, expected):
+        return None
+    if expected_owner_id is not None and str(expected_owner_id).strip() and uid != str(expected_owner_id).strip():
         return None
     return uid
 
@@ -273,11 +275,24 @@ class MiniApp:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def _is_superadmin(self, uid: str) -> bool:
+        s = str(uid or "").strip()
+        if not s:
+            return False
+        user_row = self.m.store.get_user(s)
+        if user_row is not None:
+            return str(user_row["role"] or "") == "superadmin" and str(user_row["status"] or "") == "active"
+        cfg_admins = {str(x) for x in (self.m.config.telegram.admin_ids or [])}
+        return s in cfg_admins
+
     def _is_authorized_user(self, uid: str) -> bool:
-        """Only people the bot knows as admins (configured, or seen using the panel) may use the Mini App."""
+        """Authorize active registered users, static config admins, or legacy DB admins."""
         uid = str(uid or "").strip()
         if not uid:
             return False
+        user_row = self.m.store.get_user(uid)
+        if user_row is not None:
+            return str(user_row["status"] or "") == "active"
         cfg_admins = {str(x) for x in (self.m.config.telegram.admin_ids or [])}
         cfg_chats = {str(x) for x in (self.m.config.telegram.chat_ids or []) if not str(x).startswith("-")}
         static_admins = cfg_admins | cfg_chats
@@ -679,24 +694,12 @@ class MiniApp:
         digest = (request.match_info.get("digest") or "").strip().lower()
         if key is None or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
             return web.json_response({"ok": False, "error": "تصویر معتبر نیست"}, status=400)
-        token_q = (request.query.get("t") or "").strip()
-        authed = False
-        if token_q:
-            uid = verify_download_token(token_q, miniapp_secret(self.m.store), f"shot:{key}:{digest}")
-            if uid:
-                if self._is_authorized_user(uid):
-                    authed = True
-                elif (uid == "local" and not self.m.config.telegram.token
-                      and not any(request.headers.get(h) for h in _PROXY_HEADERS)
-                      and netguard.is_direct_loopback(getattr(request, "remote", None), request.headers)):
-                    authed = True
-        if not authed:
-            err = self._require_auth(request)
-            if err is not None:
-                return err
         record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        err = self._verify_download_request(request, f"shot:{key}:{digest}", owner_id=record.owner_id or None)
+        if err is not None:
+            return err
         path = self.m._shot_path(record.id, digest)
         if path is None:
             return web.json_response({"ok": False, "error": "فایل تصویر پیدا نشد"}, status=404)
@@ -1450,19 +1453,28 @@ class MiniApp:
         rows = await asyncio.to_thread(self.m.store.search_events, q, 25)
         return web.json_response({"ok": True, "results": [self._serialize_event(r) for r in rows]})
 
-    def _verify_download_request(self, request: web.Request, scope: str) -> web.Response | None:
-        """Authorize a scoped ?t=dl.... download request, or fall back to normal header auth."""
+    def _verify_download_request(self, request: web.Request, scope: str,
+                                 *, owner_id: str | None = None) -> web.Response | None:
+        """Authorize a scoped ?t=dl.... download request, enforcing owner_id isolation when present."""
+        expected_owner = str(owner_id or "").strip()
         token_q = (request.query.get("t") or "").strip()
         if token_q:
             uid = verify_download_token(token_q, miniapp_secret(self.m.store), scope)
             if uid:
                 if self._is_authorized_user(uid):
+                    if expected_owner and uid != expected_owner and not self._is_superadmin(uid):
+                        return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
                     return None
                 if (uid == "local" and not self.m.config.telegram.token
                         and not any(request.headers.get(h) for h in _PROXY_HEADERS)
                         and netguard.is_direct_loopback(getattr(request, "remote", None), request.headers)):
                     return None
-        return self._require_auth(request)
+        ok, uid_or_err = self._authenticate(request)
+        if not ok:
+            return web.json_response({"ok": False, "error": uid_or_err}, status=403)
+        if expected_owner and uid_or_err != "local" and uid_or_err != expected_owner and not self._is_superadmin(uid_or_err):
+            return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
+        return None
 
     def _build_event_report(self, request: web.Request) -> tuple[int, str, str, str] | web.Response:
         try:
@@ -1508,7 +1520,9 @@ class MiniApp:
             event_id = int(request.match_info["event_id"])
         except (KeyError, TypeError, ValueError):
             return web.json_response({"ok": False, "error": "شناسهٔ رویداد نامعتبر است"}, status=400)
-        err = self._verify_download_request(request, f"event_report:{event_id}")
+        row = self.m.store.get_event(event_id)
+        ev_owner = str(row["owner_id"] or "").strip() if (row is not None and "owner_id" in row.keys()) else ""
+        err = self._verify_download_request(request, f"event_report:{event_id}", owner_id=ev_owner or None)
         if err is not None:
             return err
         built = self._build_event_report(request)
@@ -1663,7 +1677,7 @@ class MiniApp:
         record = self.m.registry.get(key=key, all_owners=True)
         if record is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
-        err = self._verify_download_request(request, f"site_archive:{record.id}")
+        err = self._verify_download_request(request, f"site_archive:{record.id}", owner_id=record.owner_id or None)
         if err is not None:
             return err
         watch_url = record.watch.url if record.watch else str(record.spec.get("url") or "")
