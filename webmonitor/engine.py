@@ -1321,10 +1321,22 @@ class Monitor:
             pending |= fresh
             self._crawl_wake.setdefault(w.id, asyncio.Event()).set()
 
+    async def _sleep_or_stop(self, seconds: float) -> bool:
+        """Sleep up to ``seconds`` but wake immediately when ``self._stop`` is set; returns True if stopped."""
+        if seconds <= 0:
+            return self._stop.is_set()
+        try:
+            await asyncio.wait_for(self._stop.wait(), timeout=seconds)
+            return True
+        except asyncio.TimeoutError:
+            return False
+
     async def _crawl_loop(self, w) -> None:
         wake, pending = self._crawl_wake[w.id], self._crawl_pending[w.id]
-        await asyncio.sleep(random.uniform(10, 20))  # let the start page get its baseline first
-        while True:
+        if await self._sleep_or_stop(random.uniform(10, 20)):  # let the start page get its baseline first
+            return
+        consecutive_skips = 0
+        while not self._stop.is_set():
             state = self.store.watch_state(w.id)
             last = state.get("last_crawl") or 0
             stale = state.get("crawl_fingerprint") != crawl_fingerprint(w)
@@ -1340,14 +1352,25 @@ class Monitor:
             try:
                 if time.time() >= due or stale:
                     pending.clear()
-                    await self.crawl(w)
+                    outcome = await self.crawl(w)
+                    if isinstance(outcome, str) and outcome.startswith("crawl skipped"):
+                        consecutive_skips += 1
+                        backoff = min(max(60.0, float(crawl_interval) / 4.0) * (2 ** min(consecutive_skips - 1, 2)), 300.0)
+                        if await self._sleep_or_stop(backoff):
+                            return
+                    else:
+                        consecutive_skips = 0
                 else:
                     urls = sorted(pending)
                     pending.clear()
                     await self._crawl_new_urls(w, urls)
+                    consecutive_skips = 0
             except Exception:
                 log.exception("[%s] crawl failed", w.id)
-                await asyncio.sleep(60)
+                consecutive_skips += 1
+                backoff = min(60.0 * (2 ** min(consecutive_skips - 1, 2)), 300.0)
+                if await self._sleep_or_stop(backoff):
+                    return
 
     async def crawl(self, w) -> str:
         """Full crawl: check every tracked page/file and discover new ones within the scope."""

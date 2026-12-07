@@ -41,6 +41,28 @@ MAX_FILE_BYTES = 40 * 1024 * 1024
 LAUNCH_ARGS = ["--disable-dev-shm-usage", "--no-first-run", "--no-default-browser-check", "--disable-gpu"]
 BLOCKED_RESOURCES = frozenset({"image", "media", "font"})
 HAS_SOCKS = importlib.util.find_spec("aiohttp_socks") is not None  # SOCKS proxies for the plain HTTP engine
+_SOCKS_TIMEOUT_ERRORS: tuple[type[BaseException], ...] = ()
+_SOCKS_PROXY_ERRORS: tuple[type[BaseException], ...] = ()
+try:
+    from python_socks import (
+        ProxyConnectionError as _PsConnErr,
+        ProxyError as _PsErr,
+        ProxyTimeoutError as _PsTimeErr,
+    )
+    _SOCKS_TIMEOUT_ERRORS = (_PsTimeErr,)
+    _SOCKS_PROXY_ERRORS = (_PsErr, _PsConnErr)
+except ImportError:
+    pass
+try:
+    from aiohttp_socks import (
+        ProxyConnectionError as _AsConnErr,
+        ProxyError as _AsErr,
+        ProxyTimeoutError as _AsTimeErr,
+    )
+    _SOCKS_TIMEOUT_ERRORS = tuple(dict.fromkeys((*_SOCKS_TIMEOUT_ERRORS, _AsTimeErr)))
+    _SOCKS_PROXY_ERRORS = tuple(dict.fromkeys((*_SOCKS_PROXY_ERRORS, _AsErr, _AsConnErr)))
+except ImportError:
+    pass
 
 
 class FetchError(Exception):
@@ -290,9 +312,16 @@ class HttpFetcher:
             raise FetchError("network", f"{type(exc).__name__}: {first_line(exc)}") from None
         except ValueError as exc:
             raise FetchError("network", f"invalid request: {exc}") from None
+        except _SOCKS_TIMEOUT_ERRORS:
+            raise FetchError("timeout", f"proxy timed out after {watch.timeout_seconds:g}s") from None
+        except _SOCKS_PROXY_ERRORS as exc:
+            raise FetchError("network", f"{type(exc).__name__}: {first_line(exc)}") from None
         except Exception as exc:
-            if "timeout" in type(exc).__name__.lower():
+            err_name = type(exc).__name__.lower()
+            if "timeout" in err_name:
                 raise FetchError("timeout", f"timed out after {watch.timeout_seconds:g}s") from None
+            if "proxy" in err_name or "replyerror" in err_name:
+                raise FetchError("network", f"{type(exc).__name__}: {first_line(exc)}") from None
             raise FetchError("network", f"{type(exc).__name__}: {first_line(exc)}") from None
         text = decode_body(body, content_type) if body and is_textual(content_type, body) else ""
         if status >= 400:

@@ -788,8 +788,16 @@ function toast(msg) {
 }
 function askConfirm(message) {
   return new Promise(resolve => {
-    if (tg && tg.showConfirm) tg.showConfirm(message, ok => resolve(!!ok));
-    else resolve(window.confirm(message));
+    const inTelegram = Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
+    const canShowConfirm = inTelegram && typeof tg.showConfirm === "function"
+      && (typeof tg.isVersionAtLeast !== "function" || tg.isVersionAtLeast("6.2"));
+    if (canShowConfirm) {
+      try {
+        tg.showConfirm(message, ok => resolve(!!ok));
+        return;
+      } catch (_) {}
+    }
+    resolve(window.confirm(message));
   });
 }
 function toggleSwitch(btn) {
@@ -1304,14 +1312,14 @@ function renderSiteProfile() {
         <div class="setting-info"><b><label for="edit-name">📝 نام نمایشی سایت</label></b><small>نام دلخواه برای شناسایی سریع در اعلان‌ها و داشبورد</small></div>
         <div class="row-inline">
           <input class="input" id="edit-name" value="${escHtml(s.name || '')}" placeholder="نام دلخواه سایت" style="flex:1">
-          <button class="btn" onclick="saveSiteName()">ذخیره نام</button>
+          <button class="btn" onclick="saveSiteName(this)">ذخیره نام</button>
         </div>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-url">🔗 آدرس صفحه (URL)</label></b><small>تغییر آدرس بدون از دست رفتن تنظیمات یا تاریخچه</small></div>
         <div class="row-inline">
           <input class="input" id="edit-url" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.url || '')}" placeholder="https://example.com" style="flex:1">
-          <button class="btn" onclick="saveSiteUrl()">تغییر آدرس</button>
+          <button class="btn" onclick="saveSiteUrl(this)">تغییر آدرس</button>
         </div>
       </div>
       <div class="setting-row stack">
@@ -1505,12 +1513,13 @@ async function captureSiteScreenshot(key, btn) {
     const dlUrl = res.download_url || "";
     const fname = res.filename || `site-${key}.jpg`;
     const digest = res.digest || "";
+    window._currentLiveShot = {key, digest, downloadUrl: dlUrl, filename: fname};
     document.getElementById("live-shot-box").innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
         <div style="font-size:12px;color:var(--muted)">📸 تصویر زنده، ثبت‌شده در ${escHtml(res.taken_at)}:</div>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <button type="button" class="btn sm primary" onclick="sendLiveShotToChat(${key}, '${escHtml(digest)}', this)">📨 ارسال به چت تلگرام</button>
-          <button type="button" class="btn sm" onclick="downloadLiveShot('${escHtml(dlUrl)}', '${escHtml(fname)}')">📥 دانلود فایل عکس</button>
+          <button type="button" class="btn sm" onclick="downloadLiveShot(this)">📥 دانلود فایل عکس</button>
         </div>
       </div>
       <img class="live-shot" src="${safeImageDataUrl(res.image_data_url)}" alt="تصویر زندهٔ صفحه">`;
@@ -1544,20 +1553,60 @@ async function sendLiveShotToChat(key, digest, btn) {
   }
 }
 
-function downloadLiveShot(downloadUrl, filename) {
+async function downloadLiveShot(btnOrUrl, legacyFilename) {
   haptic("light");
+  const isBtn = Boolean(btnOrUrl && typeof btnOrUrl === "object" && "disabled" in btnOrUrl);
+  const btn = isBtn ? btnOrUrl : null;
+  const shot = isBtn ? (window._currentLiveShot || {}) : {downloadUrl: btnOrUrl, filename: legacyFilename};
+  const downloadUrl = shot.downloadUrl || "";
+  const filename = shot.filename || "screenshot.jpg";
   if (!downloadUrl) {
     toast("⚠️ لینک دانلود در دسترس نیست؛ از «ارسال به چت تلگرام» استفاده کنید.");
     return;
   }
-  const absUrl = new URL(downloadUrl, window.location.origin).href;
-  if (tg && typeof tg.downloadFile === "function") {
-    try {
-      tg.downloadFile({url: absUrl, file_name: filename || "screenshot.jpg"});
-      return;
-    } catch (_) {}
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ آماده‌سازی…"; }
+  try {
+    const absUrl = new URL(downloadUrl, window.location.origin).href;
+    const inTelegram = Boolean(tg && (tg.initData || (tg.platform && tg.platform !== "unknown")));
+    if (inTelegram) {
+      if (absUrl.startsWith("https://") && typeof tg.downloadFile === "function") {
+        try {
+          tg.downloadFile({url: absUrl, file_name: filename}, accepted => {
+            if (accepted === false) {
+              toast("دانلود لغو شد");
+            } else {
+              haptic("success");
+              toast("⬇️ دانلود فایل آغاز شد");
+            }
+          });
+          return;
+        } catch (_) {}
+      }
+      if (shot.key && shot.digest) {
+        await api(`/api/app/site/${shot.key}/screenshot`, {
+          method: "POST",
+          body: JSON.stringify({digest: shot.digest, send_to_chat: true}),
+        });
+        haptic("success");
+        toast("📨 عکس به چت تلگرام شما ارسال شد");
+        return;
+      }
+    }
+    const a = document.createElement("a");
+    a.href = absUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    haptic("success");
+    toast("⬇️ دانلود فایل آغاز شد");
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + (e.message || "دانلود ناموفق بود"));
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
-  openExternalLink(absUrl);
 }
 
 function _captureSiteDraft(excludeField) {
@@ -1933,11 +1982,19 @@ function selectWizardChoice(idx) {
 async function onWizardCityChange(city) {
   wizardCity = city;
   if (!wizardData) return;
+  const sel = document.getElementById("add-city");
+  if (sel) sel.disabled = true;
   try {
     const res = await api("/api/app/analyze", {method: "POST", body: JSON.stringify({url: wizardData.url, city})});
     wizardData = res;
     renderWizardBox();
-  } catch (_) {}
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + (e.message || "خطا در به‌روزرسانی فیلتر شهر"));
+  } finally {
+    const curSel = document.getElementById("add-city");
+    if (curSel) curSel.disabled = false;
+  }
 }
 
 function renderWizardBox() {
@@ -2018,6 +2075,7 @@ function openSettingsModal() {
         <button class="btn sm" type="button" onclick="document.getElementById('gs-import-file').click()">📥 درون‌ریزی فایل JSON</button>
         <input type="file" id="gs-import-file" accept=".json,application/json" hidden onchange="importWatchesFile(this)">
       </div>
+      <small style="color:var(--muted)">💡 اگر انتخاب فایل در موبایل باز نشد، فایل JSON را مستقیماً برای چت ربات بفرستید.</small>
     </div>
     <div class="setting-row">
       <div class="setting-info"><b>🧹 صف پیام‌های در انتظار</b><small>${fa(appState.pending_outbox || 0)} پیام منتظر ارسال است</small></div>
@@ -2302,10 +2360,12 @@ function selectAddProfile(id) {
   }
 }
 
-async function saveSiteName() {
+async function saveSiteName(btn) {
   if (!currentSiteData) return;
   const name = (document.getElementById("edit-name").value || "").trim();
   haptic("light");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳…"; }
   try {
     await api(`/api/app/site/${currentSiteData.site.key}/update`, {
       method: "POST",
@@ -2318,14 +2378,18 @@ async function saveSiteName() {
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 
-async function saveSiteUrl() {
+async function saveSiteUrl(btn) {
   if (!currentSiteData) return;
   const url = (document.getElementById("edit-url").value || "").trim();
   if (!url) { toast("آدرس سایت نمی‌تواند خالی باشد"); return; }
   haptic("light");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳…"; }
   try {
     await api(`/api/app/site/${currentSiteData.site.key}/update`, {
       method: "POST",
@@ -2338,6 +2402,8 @@ async function saveSiteUrl() {
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 

@@ -680,6 +680,8 @@ class AdminBot:
         elif command == "/cancel":
             session.draft = None
             await self.show_menu(chat_id, note="لغو شد.")
+        elif command == "/help":
+            await self.show_help(chat_id)
         else:
             await self.show_help(chat_id)
 
@@ -859,6 +861,8 @@ class AdminBot:
             await self._analysis_action(ctx, chat_id, mid, uid, args[0] if args else "")
         elif action in ("as", "ar", "ap", "ai", "ab", "af", "ac", "ay", "aq", "aw", "ax", "al"):
             await self._draft_action(ctx, chat_id, mid, uid, action, args)
+        else:
+            await ctx.ack("⌛ این دکمه منقضی شده یا نامعتبر است؛ /panel را بزنید.", alert=True)
 
     # ================================================================= output helpers
 
