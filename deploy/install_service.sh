@@ -87,6 +87,9 @@ echo "==> [6/9] کتابخانه‌های سیستمی لازم برای مرو�
 chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR"
 chmod 750 "$APP_DIR"
 chmod 640 "$APP_DIR/monitor-config.json"   # contains the bot token
+if [[ -f "$APP_DIR/.env" ]]; then
+  chmod 600 "$APP_DIR/.env"
+fi
 
 echo "==> [7/9] نصب مرورگر برای کاربر سرویس"
 # Installed into $APP_DIR/.cache (the service user's home), where the service can find it.

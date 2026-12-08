@@ -20,6 +20,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
 import time
@@ -114,8 +115,18 @@ def _split_list(raw, *, commas: bool = True) -> list[str]:
 
 
 def miniapp_secret(store) -> str:
-    """Key that signs admin links: random, kept in the database and independent of the bot token, so a
-    leaked bot token alone cannot be used to forge a Mini App login."""
+    """Key that signs admin links and encrypts user AI keys.
+
+    Prefers ``WEBMONITOR_MINIAPP_SECRET`` from the environment (e.g. systemd ``EnvironmentFile``)
+    so the master key stays out of SQLite backups; falls back to the DB setting for tests and
+    pre-migration installs.
+    """
+    if "WEBMONITOR_MINIAPP_SECRET" in os.environ:
+        env_secret = os.environ.get("WEBMONITOR_MINIAPP_SECRET", "").strip()
+        if env_secret:
+            if len(env_secret) < 32:
+                raise RuntimeError("WEBMONITOR_MINIAPP_SECRET must be at least 32 characters long")
+            return env_secret
     secret = store.get_setting("miniapp_secret", "")
     if len(secret) < 32:
         secret = secrets.token_hex(32)

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import shutil
@@ -14,6 +15,7 @@ import zipfile
 from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import aiohttp
@@ -2712,6 +2714,8 @@ class Monitor:
         return zip_path
 
     def _backup_targets(self) -> list[str]:
+        if self.store.user_count() > 0:
+            return self._superadmin_ids()
         admins = [str(x) for x in self.store.admin_ids() if str(x)]
         if not admins:
             admins = [str(x) for x in (self.config.telegram.admin_ids or []) if str(x)]
@@ -2731,6 +2735,30 @@ class Monitor:
         ).encode("utf-8")
         return f"watches-{stamp}.json", body, len(specs)
 
+    @staticmethod
+    def _sanitize_external_backup_copy(src_db: Path) -> Path:
+        """Copy an externally-supplied backup DB to a temp file and strip miniapp_secret with secure_delete."""
+        import sqlite3
+        import tempfile
+
+        fd, tmp_name = tempfile.mkstemp(prefix="wm-tg-backup-", suffix=".db", dir=str(src_db.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copy2(src_db, tmp_path)
+            conn = sqlite3.connect(str(tmp_path))
+            try:
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.execute("PRAGMA secure_delete=ON")
+                conn.execute("DELETE FROM settings WHERE key = 'miniapp_secret'")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return tmp_path
+
     async def send_telegram_backup(self, target_db=None, chat_ids: list[str] | None = None,
                                    *, silent: bool = True) -> bool:
         """Send a compressed SQLite backup (.db.zip) plus lightweight watches export.json to Telegram admins."""
@@ -2739,46 +2767,61 @@ class Monitor:
         recipients = chat_ids or self._backup_targets()
         if not recipients:
             return False
+        temp_sanitized: Path | None = None
         if target_db is None:
-            target_db = await asyncio.to_thread(self.store.backup, self.config.data_dir / "backups", BACKUP_KEEP)
-        if target_db is None:
-            return False
-        zip_path = await asyncio.to_thread(self._compress_backup_db, target_db, BACKUP_KEEP)
-        zip_size = zip_path.stat().st_size
-        export_name, export_bytes, watch_count = self._export_watches_bundle()
-        sent_any = False
-        for chat_id in recipients:
-            try:
-                if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
-                    zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
-                    size_mb = zip_size / (1024 * 1024)
+            target_db = await asyncio.to_thread(
+                self.store.backup, self.config.data_dir / "backups", BACKUP_KEEP, strip_master_secret=True
+            )
+            if target_db is None:
+                return False
+            db_to_zip = target_db
+        else:
+            temp_sanitized = await asyncio.to_thread(self._sanitize_external_backup_copy, Path(target_db))
+            db_to_zip = temp_sanitized
+        try:
+            zip_path = await asyncio.to_thread(self._compress_backup_db, db_to_zip, BACKUP_KEEP)
+        finally:
+            if temp_sanitized is not None:
+                temp_sanitized.unlink(missing_ok=True)
+        try:
+            zip_size = zip_path.stat().st_size
+            export_name, export_bytes, watch_count = self._export_watches_bundle()
+            sent_any = False
+            for chat_id in recipients:
+                try:
+                    if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
+                        zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
+                        size_mb = zip_size / (1024 * 1024)
+                        await self.notifier.send_document(
+                            chat_id,
+                            zip_path.name,
+                            zip_bytes,
+                            f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
+                            silent=silent,
+                            content_type="application/zip",
+                        )
+                    else:
+                        await self.notifier.send_text(
+                            chat_id,
+                            f"⚠️ حجم پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{zip_size / (1024 * 1024):.1f}')} مگابایت) "
+                            "بیشتر از سقف ارسال ربات تلگرام است؛ فایل سبک سایت‌ها ارسال می‌شود.",
+                            silent=silent,
+                        )
                     await self.notifier.send_document(
                         chat_id,
-                        zip_path.name,
-                        zip_bytes,
-                        f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
+                        export_name,
+                        export_bytes,
+                        f"💾 پشتیبان سبک {fa_digits(watch_count)} سایت (JSON). برای بازگردانی، همین فایل را برای ربات بفرستید.",
                         silent=silent,
-                        content_type="application/zip",
+                        content_type="application/json",
                     )
-                else:
-                    await self.notifier.send_text(
-                        chat_id,
-                        f"⚠️ حجم پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{zip_size / (1024 * 1024):.1f}')} مگابایت) "
-                        "بیشتر از سقف ارسال ربات تلگرام است؛ فایل سبک سایت‌ها ارسال می‌شود.",
-                        silent=silent,
-                    )
-                await self.notifier.send_document(
-                    chat_id,
-                    export_name,
-                    export_bytes,
-                    f"💾 پشتیبان سبک {fa_digits(watch_count)} سایت (JSON). برای بازگردانی، همین فایل را برای ربات بفرستید.",
-                    silent=silent,
-                    content_type="application/json",
-                )
-                sent_any = True
-            except Exception as exc:
-                log.warning("Telegram backup delivery to %s failed: %s", chat_id, exc)
-        return sent_any
+                    sent_any = True
+                except Exception as exc:
+                    log.warning("Telegram backup delivery to %s failed: %s", chat_id, exc)
+            return sent_any
+        finally:
+            if temp_sanitized is not None:
+                zip_path.unlink(missing_ok=True)
 
     async def _maybe_backup(self, now: float) -> None:
         """One copy of monitor.db per day: sites added from the Telegram panel exist only in that file."""
