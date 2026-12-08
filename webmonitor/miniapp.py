@@ -2241,16 +2241,17 @@ class MiniApp:
                     {"ok": False, "error": f"حجم فایل آرشیو ({mb:.1f} مگابایت) از سقف ۴۸ مگابایت تلگرام بیشتر است."},
                     status=413,
                 )
-            data = archive.path.read_bytes()
             caption = f"📦 آرشیو کامل «{esc(truncate(record.label, 80))}» ({fa_digits(archive.page_count)} صفحه)"
             try:
-                await self.m.notifier.send_document(
-                    target_chat,
-                    archive.filename,
-                    data,
-                    caption,
-                    content_type="application/zip",
-                )
+                async with self.m._heavy_upload_sem:
+                    data = await asyncio.to_thread(archive.path.read_bytes)
+                    await self.m.notifier.send_document(
+                        target_chat,
+                        archive.filename,
+                        data,
+                        caption,
+                        content_type="application/zip",
+                    )
             except Exception as exc:
                 return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
             return web.json_response({

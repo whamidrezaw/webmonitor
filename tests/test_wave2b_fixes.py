@@ -59,9 +59,9 @@ class TestSec004AdminRevocation(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(await bot.is_admin("111"))
                 self.assertTrue(mon.miniapp._is_authorized_user("111"))
 
-                # Case 3: network error preserves admin in DB & access
+                # Case 3: network error fails closed for non-static admin while preserving admin in DB
                 bot.tg.call = mock.AsyncMock(side_effect=NotifyError("timeout"))
-                self.assertTrue(await bot.is_admin("333"))
+                self.assertFalse(await bot.is_admin("333"))
                 self.assertIn("333", mon.store.admin_ids())
                 self.assertTrue(mon.miniapp._is_authorized_user("333"))
 

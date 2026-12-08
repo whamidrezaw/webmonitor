@@ -240,6 +240,7 @@ class Monitor:
         self._alarm_owners: dict[int, str] = {}
         self._alarm_by_watch: dict[str, int] = {}
         self._alarm_seq = 0
+        self._heavy_upload_sem = asyncio.Semaphore(2)
         self._crash_alerts: dict[str, float] = {}
         self._task_stats: dict[str, dict] = {}       # restarts per supervised task (see supervise)
         self._core_tasks: dict[str, asyncio.Task] = {}  # dispatch, housekeeping, heartbeat, bot
@@ -1171,15 +1172,16 @@ class Monitor:
             return False
         self.store.set_setting(ck, str(time.time()))
 
-        # Open a live browser context for the admin.
+        # Open a live browser context for the admin (evict expired/excess challenges first so _challenge_sem is free).
+        owner_id, _ = self._watch_owner_info(w)
         try:
             await self._guard_watch_proxy(w)
+            await self.challenge.make_room(owner_id=owner_id)
             cb = await self.browser.open_challenge(url, replace(w, persist_session=True))
         except Exception as exc:
             log.warning("[%s] could not open challenge browser: %s", w.id, exc)
             return False
 
-        owner_id, _ = self._watch_owner_info(w)
         session = self.challenge.create(watch_id=w.id, watch_label=w.label, url=w.page_url, owner_id=owner_id)
         session.frame_fn = cb.frame
         session.click_fn = cb.click
@@ -2790,16 +2792,17 @@ class Monitor:
             for chat_id in recipients:
                 try:
                     if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
-                        zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
-                        size_mb = zip_size / (1024 * 1024)
-                        await self.notifier.send_document(
-                            chat_id,
-                            zip_path.name,
-                            zip_bytes,
-                            f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
-                            silent=silent,
-                            content_type="application/zip",
-                        )
+                        async with self._heavy_upload_sem:
+                            zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
+                            size_mb = zip_size / (1024 * 1024)
+                            await self.notifier.send_document(
+                                chat_id,
+                                zip_path.name,
+                                zip_bytes,
+                                f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
+                                silent=silent,
+                                content_type="application/zip",
+                            )
                     else:
                         await self.notifier.send_text(
                             chat_id,

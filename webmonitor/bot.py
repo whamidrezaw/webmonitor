@@ -1627,19 +1627,20 @@ class AdminBot:
                     reply_markup=kbn([("📄 کارت سایت", f"c:{key}")]),
                 )
                 return
-            data = archive.path.read_bytes()
             caption = (
                 f"📦 <b>آرشیو کامل «{esc(truncate(record.label, 80))}»</b>\n"
                 f"📂 {fa_digits(archive.page_count)} صفحه و زیرصفحه · 🕒 {archive.exported_at}"
             )
             try:
-                await self.tg.send_document(
-                    chat_id,
-                    archive.filename,
-                    data,
-                    caption,
-                    content_type="application/zip",
-                )
+                async with self.m._heavy_upload_sem:
+                    data = await asyncio.to_thread(archive.path.read_bytes)
+                    await self.tg.send_document(
+                        chat_id,
+                        archive.filename,
+                        data,
+                        caption,
+                        content_type="application/zip",
+                    )
             except NotifyError as exc:
                 await self.tg.send_text(chat_id, f"⚠️ ارسال فایل آرشیو ناموفق بود: {esc(str(exc))}")
         finally:
@@ -2560,8 +2561,16 @@ class AdminBot:
     async def _analyze(self, url: str, proxy=None, *, allow_browser: bool = True) -> Analysis:
         try:
             return await asyncio.wait_for(
-                analyze(self.m.config, url, http=self.m.http, browser=self.m.browser, impersonate=self.m.impersonate,
-                        proxy=proxy, allow_browser=allow_browser), timeout=150)
+                analyze(
+                    self.m.config,
+                    url,
+                    http=self.m.http,
+                    browser=(self.m.browser if allow_browser else None),
+                    impersonate=self.m.impersonate,
+                    proxy=proxy,
+                ),
+                timeout=150,
+            )
         except asyncio.TimeoutError:
             return Analysis(url=url, error="بررسی صفحه بیش از حد طول کشید")
 

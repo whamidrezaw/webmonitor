@@ -196,6 +196,7 @@ class HttpFetcher:
         self.user_agent = config.user_agent
         self._session: aiohttp.ClientSession | None = None
         self._socks: OrderedDict[str, aiohttp.ClientSession] = OrderedDict()
+        self._closing_tasks: set[asyncio.Task] = set()
 
     def _new_session(self, connector=None) -> aiohttp.ClientSession:
         if connector is None:
@@ -213,6 +214,9 @@ class HttpFetcher:
             self._session = self._new_session()
 
     async def close(self) -> None:
+        if self._closing_tasks:
+            await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
+            self._closing_tasks.clear()
         for session in [self._session, *self._socks.values()]:
             if session is not None and not session.closed:
                 await session.close()
@@ -242,7 +246,9 @@ class HttpFetcher:
                     _, old_session = self._socks.popitem(last=False)
                     if old_session is not None and not old_session.closed:
                         try:
-                            asyncio.get_running_loop().create_task(old_session.close())
+                            task = asyncio.get_running_loop().create_task(old_session.close())
+                            self._closing_tasks.add(task)
+                            task.add_done_callback(self._closing_tasks.discard)
                         except RuntimeError:
                             pass
             return self._socks[key], None
@@ -385,12 +391,14 @@ class ImpersonateFetcher:
     """
 
     engine = "impersonate"
+    _MAX_IMPERSONATE_SESSIONS = 16
 
     def __init__(self, config):
         self.config = config
         self.target = config.impersonate or "chrome"
-        self._sessions: dict[str | None, object] = {}
+        self._sessions: OrderedDict[str | None, object] = OrderedDict()
         self._cookie_mtimes: dict[str | None, float] = {}
+        self._closing_tasks: set[asyncio.Task] = set()
         self.sessions_dir = config.data_dir / "sessions-impersonate"
         self.unavailable: str | None = None
         if importlib.util.find_spec("curl_cffi") is None:
@@ -417,6 +425,8 @@ class ImpersonateFetcher:
         persist = bool(watch.persist_session or mtime > 0)
         key = f"{watch.id}:{proxy_url or ''}"
         session = self._sessions.get(key)
+        if session is not None:
+            self._sessions.move_to_end(key)
         if session is not None and self._cookie_mtimes.get(key, 0.0) != mtime:
             if mtime == 0.0:
                 try:
@@ -434,6 +444,16 @@ class ImpersonateFetcher:
                                    max_clients=self.config.max_concurrent_http,
                                    trust_env=False)
             self._sessions[key] = session
+            while len(self._sessions) > self._MAX_IMPERSONATE_SESSIONS:
+                old_key, old_session = self._sessions.popitem(last=False)
+                self._cookie_mtimes.pop(old_key, None)
+                if old_session is not None and hasattr(old_session, "close"):
+                    try:
+                        task = asyncio.get_running_loop().create_task(old_session.close())
+                        self._closing_tasks.add(task)
+                        task.add_done_callback(self._closing_tasks.discard)
+                    except RuntimeError:
+                        pass
             if persist:
                 self._load_cookies(session, watch)
             self._cookie_mtimes[key] = mtime
@@ -496,6 +516,9 @@ class ImpersonateFetcher:
                     pass
 
     async def close(self) -> None:
+        if self._closing_tasks:
+            await asyncio.gather(*list(self._closing_tasks), return_exceptions=True)
+            self._closing_tasks.clear()
         for session in self._sessions.values():
             try:
                 await session.close()
@@ -978,8 +1001,8 @@ class BrowserFetcher:
         self._pw = None
         self._browser = None
         self._lock = asyncio.Lock()
-        self._sem = asyncio.Semaphore(self.cfg.max_pages)
-        self._challenge_sem = asyncio.Semaphore(max(2, self.cfg.max_pages))
+        self._sem = asyncio.Semaphore(max(1, self.cfg.max_pages))
+        self._challenge_sem = asyncio.Semaphore(2)
         self._uses = 0
         self._active = 0
         self._challenges_active = 0
@@ -1283,7 +1306,7 @@ class BrowserFetcher:
                 await ensure_public_browser_url(url)
             except UnsafeTarget as exc:
                 raise FetchError("unsafe", str(exc)) from None
-        max_challenges = max(2, self.cfg.max_pages)
+        max_challenges = 2
         if self._challenges_active >= max_challenges or self._challenge_sem.locked():
             raise FetchError("browser", f"too many interactive challenges already open ({self._challenges_active})")
         await self._challenge_sem.acquire()

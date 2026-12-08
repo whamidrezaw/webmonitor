@@ -177,14 +177,14 @@ class Wave12AuthzIsolationTests(unittest.IsolatedAsyncioTestCase):
         bot.tg.send_text.assert_awaited()
         self.assertNotEqual(self.monitor.store.watch_state(rec.id).get("engine"), "browser")
 
-        # start_analysis passes allow_browser=False for free user
+        # start_analysis passes browser=None (allow_browser=False) for free user, matching analyzer.analyze signature
         with patch("webmonitor.bot.is_public_host", new=AsyncMock(return_value=True)), \
-             patch("webmonitor.bot.analyze", new=AsyncMock(return_value=SimpleNamespace(
+             patch("webmonitor.bot.analyze", autospec=True, return_value=SimpleNamespace(
                  final_url="", error="blocked", blocked=True, regions=[], notes=[], via_proxy="", block_hint="",
-             ))) as mock_analyze:
+             )) as mock_analyze:
             await bot.start_analysis("2001", "2001", "https://example.com/test")
         self.assertTrue(mock_analyze.await_count >= 1)
-        self.assertIs(mock_analyze.await_args_list[0].kwargs.get("allow_browser"), False)
+        self.assertIsNone(mock_analyze.await_args_list[0].kwargs.get("browser"))
 
     async def test_sec005_rate_limits_and_xff_spoof_resistance(self):
         u1_tok = make_admin_token(self.secret, "2001")
