@@ -17,12 +17,13 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import re
 import secrets
 import time
-from collections import Counter
+from collections import Counter, OrderedDict, deque
 from dataclasses import replace
 from urllib.parse import parse_qsl, urlsplit
 
@@ -234,6 +235,37 @@ def validate_init_data(init_data: str, bot_token: str, max_age: int = 86400,
         return None
 
 
+class _RateLimiter:
+    """Bounded in-memory sliding-window rate limiter (O(1) key eviction to protect 1536M VPS)."""
+
+    def __init__(self, max_keys: int = 2048):
+        self.max_keys = max(16, int(max_keys))
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def check(self, key: str, limit: int, window_s: float, *, consume: bool = True, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        cutoff = cur - window_s
+        bucket = self._buckets.get(key)
+        if bucket is not None:
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                self._buckets.pop(key, None)
+                bucket = None
+        if bucket is not None and len(bucket) >= limit:
+            self._buckets.move_to_end(key)
+            return False
+        if consume:
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+            bucket.append(cur)
+            self._buckets.move_to_end(key)
+            while len(self._buckets) > self.max_keys:
+                self._buckets.popitem(last=False)
+        return True
+
+
 class MiniApp:
     """Serves the Telegram Mini App UI and JSON API on the ChallengeManager aiohttp server."""
 
@@ -242,6 +274,38 @@ class MiniApp:
     def __init__(self, monitor):
         self.m = monitor
         self._bg_checks: set[asyncio.Task] = set()
+        self._auth_fail_limiter = _RateLimiter()
+        self._invite_limiter = _RateLimiter()
+        self._heavy_limiter = _RateLimiter()
+
+    @staticmethod
+    def _client_ip(request: web.Request) -> str:
+        remote = str(getattr(request, "remote", "") or "").strip()
+        if remote:
+            try:
+                ip_obj = ipaddress.ip_address(remote.split("%", 1)[0])
+                mapped = getattr(ip_obj, "ipv4_mapped", None)
+                if (mapped or ip_obj).is_loopback:
+                    real_ip = str(request.headers.get("X-Real-IP") or "").strip()
+                    if real_ip:
+                        try:
+                            ipaddress.ip_address(real_ip.split("%", 1)[0])
+                            return real_ip
+                        except ValueError:
+                            pass
+            except ValueError:
+                pass
+            return remote
+        return "unknown"
+
+    def _check_heavy_rate_limit(self, request: web.Request, uid: str) -> web.Response | None:
+        key = f"heavy:{uid or self._client_ip(request)}"
+        if not self._heavy_limiter.check(key, 15, 60.0):
+            return web.json_response(
+                {"ok": False, "error": "تعداد درخواست‌های سنگین بیش از حد مجاز است؛ کمی صبر کنید."},
+                status=429,
+            )
+        return None
 
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/app", self.handle_app_page)
@@ -330,6 +394,8 @@ class MiniApp:
         cfg_chats = {str(x) for x in (self.m.config.telegram.chat_ids or []) if not str(x).startswith("-")}
         if uid in (cfg_admins | cfg_chats):
             return True
+        if self.m.store.user_count() > 0:
+            return False
         if uid in set(self.m.store.admin_ids()):
             bot = getattr(self.m, "bot", None)
             cache = getattr(bot, "_admin_cache", None) if bot is not None else None
@@ -374,23 +440,33 @@ class MiniApp:
         return None
 
     def _resolve_actor(self, request: web.Request, *, allow_register: bool = False) -> tuple[str | None, TenantUser | None, web.Response | None]:
+        client_ip = self._client_ip(request)
+        if not self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=False):
+            return None, None, web.json_response(
+                {"ok": False, "error": "تعداد تلاش‌های ناموفق بیش از حد مجاز است؛ کمی بعد امتحان کنید."},
+                status=429,
+            )
         if "_authenticate" in self.__dict__:
             ok, legacy_uid = self._authenticate(request)
             if ok:
                 uid_s = str(legacy_uid or "local")
                 actor = self._ensure_user_from_identity(uid_s, None, allow_register=allow_register) if uid_s != "local" else None
                 return uid_s, actor, None
+            self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
             return None, None, web.json_response({"ok": False, "error": "دسترسی غیرمجاز"}, status=403)
         if getattr(request, "method", "GET") in ("POST", "PUT", "DELETE", "PATCH"):
             csrf_err = _check_csrf(request)
             if csrf_err:
+                self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
                 return None, None, web.json_response({"ok": False, "error": csrf_err}, status=403)
         bot_token = self.m.config.telegram.token
         if not bot_token:
             if any(request.headers.get(h) for h in _PROXY_HEADERS):
+                self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
                 return None, None, web.json_response({"ok": False, "error": "حالت بدون توکن فقط از روی خود سیستم (localhost مستقیم) مجاز است."}, status=403)
             remote = getattr(request, "remote", None)
             if remote is not None and not netguard.is_direct_loopback(remote, request.headers):
+                self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
                 return None, None, web.json_response({"ok": False, "error": "حالت بدون توکن فقط از روی localhost مجاز است."}, status=403)
             return "local", None, None
 
@@ -402,6 +478,7 @@ class MiniApp:
                 actor = self._ensure_user_from_identity(uid, user, allow_register=allow_register)
                 if actor is not None:
                     return uid, actor, None
+                self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
                 return None, None, web.json_response({"ok": False, "error": "این اکانت تلگرام دسترسی ندارد."}, status=403)
 
         token = request.headers.get("X-Admin-Token", "")
@@ -413,6 +490,7 @@ class MiniApp:
                 actor = self._ensure_user_from_identity(uid, None, allow_register=False)
                 if actor is not None:
                     return uid, actor, None
+        self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
         return None, None, web.json_response(
             {"ok": False, "error": "نشست منقضی شده یا دسترسی غیرمجاز است. لطفاً دوباره از داخل ربات دکمهٔ «🚀 مینی‌اپ» را بزنید."},
             status=403,
@@ -882,6 +960,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         key = self._parse_key(request)
         if key is None:
             return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
@@ -919,6 +1000,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         if actor is not None and not actor.effective_limits().allow_browser:
             return web.json_response(
                 {"ok": False, "error": "گرفتن اسکرین‌شات زنده (مرورگر) در پلن فعلی شما فعال نیست."},
@@ -1339,6 +1423,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         allow_browser = actor is None or actor.effective_limits().allow_browser
         try:
             data = await request.json()
@@ -1822,14 +1909,24 @@ class MiniApp:
 
     def _verify_download_request(self, request: web.Request, scope: str,
                                  *, owner_id: str | None = None) -> web.Response | None:
-        """Authorize a scoped ?t=dl.... download request, enforcing owner_id isolation when present."""
+        """Authorize a scoped ?t=dl.... download request, enforcing owner_id isolation (fail-closed in multi-tenant)."""
+        client_ip = self._client_ip(request)
+        if not self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=False):
+            return web.json_response(
+                {"ok": False, "error": "تعداد تلاش‌های ناموفق بیش از حد مجاز است؛ کمی بعد امتحان کنید."},
+                status=429,
+            )
         expected_owner = str(owner_id or "").strip()
+        multi_tenant = self.m.store.user_count() > 0
         token_q = (request.query.get("t") or "").strip()
         if token_q:
             uid = verify_download_token(token_q, miniapp_secret(self.m.store), scope)
             if uid:
                 if self._is_authorized_user(uid):
-                    if expected_owner and uid != expected_owner and not self._is_superadmin(uid):
+                    if expected_owner:
+                        if uid != expected_owner and not self._is_superadmin(uid):
+                            return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
+                    elif multi_tenant and not self._is_superadmin(uid):
                         return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
                     return None
                 if (uid == "local" and not self.m.config.telegram.token
@@ -1838,9 +1935,14 @@ class MiniApp:
                     return None
         ok, uid_or_err = self._authenticate(request)
         if not ok:
+            self._auth_fail_limiter.check(f"auth:{client_ip}", 20, 60.0, consume=True)
             return web.json_response({"ok": False, "error": uid_or_err}, status=403)
-        if expected_owner and uid_or_err != "local" and uid_or_err != expected_owner and not self._is_superadmin(uid_or_err):
-            return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
+        if expected_owner:
+            if uid_or_err != "local" and uid_or_err != expected_owner and not self._is_superadmin(uid_or_err):
+                return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
+        elif multi_tenant:
+            if uid_or_err != "local" and not self._is_superadmin(uid_or_err):
+                return web.json_response({"ok": False, "error": "دسترسی به این فایل مجاز نیست"}, status=403)
         return None
 
     def _build_event_report(self, request: web.Request, *, owner_id: str | None = None) -> tuple[int, str, str, str] | web.Response:
@@ -2339,6 +2441,13 @@ class MiniApp:
             return web.json_response({"ok": False, "error": "نیازی به کد دعوت نیست"}, status=400)
         if actor.status == "suspended":
             return web.json_response({"ok": False, "error": "حساب شما معلق شده است"}, status=403)
+        client_ip = self._client_ip(request)
+        if (not self._invite_limiter.check(f"invite:uid:{uid}", 10, 600.0)
+                or not self._invite_limiter.check(f"invite:ip:{client_ip}", 10, 600.0)):
+            return web.json_response(
+                {"ok": False, "error": "تعداد تلاش‌های کد دعوت بیش از حد مجاز است؛ کمی بعد امتحان کنید."},
+                status=429,
+            )
         try:
             data = await request.json()
             code = str((data or {}).get("code") or "").strip()
@@ -2725,6 +2834,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         if actor is not None and not actor.effective_limits().allow_ai:
             return web.json_response({"ok": False, "error": "دسترسی به هوش مصنوعی برای حساب شما غیرفعال است"}, status=403)
         try:
@@ -2766,6 +2878,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         if actor is not None and not actor.effective_limits().allow_ai:
             return web.json_response({"ok": False, "error": "دسترسی به هوش مصنوعی برای حساب شما غیرفعال است"}, status=403)
         try:
@@ -2839,6 +2954,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         cfg, ai_err = self._require_ai_ready(uid, actor)
         if ai_err is not None:
             return ai_err
@@ -2884,6 +3002,9 @@ class MiniApp:
         uid, actor, err = self._require_active_actor(request)
         if err is not None:
             return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
         cfg, ai_err = self._require_ai_ready(uid, actor)
         if ai_err is not None:
             return ai_err

@@ -439,7 +439,8 @@ class AdminBot:
                 ok = True
                 break
         if not ok and net_err:
-            if uid in set(self.m.store.admin_ids()):
+            row = self.m.store.get_user(uid)
+            if row is not None and str(row["role"] or "") == "superadmin" and str(row["status"] or "") == "active":
                 return True
             return False
         if not ok:
@@ -1104,7 +1105,12 @@ class AdminBot:
                 self.m.store.set_setting(f"tip:noisy:{record.id}", "off")
             await ctx.ack("👌 باشد؛ برای این سایت دیگر پیشنهاد داده نمی‌شود.")
         elif action == "ak":
-            stopped = self.m.ack_alarm(key) if key is not None else False
+            actor = self._actor(uid)
+            is_sa = bool(actor is not None and actor.is_superadmin) if actor is not None else self._use_legacy_scope(uid)
+            stopped = self.m.ack_alarm(key, owner_id=uid, is_superadmin=is_sa) if key is not None else False
+            if not stopped and key is not None and key in getattr(self.m, "_alarms", {}):
+                await ctx.ack("⛔ این هشدار متعلق به شما نیست.", alert=True)
+                return
             await ctx.ack("✅ هشدار قطع شد" if stopped else "هشدار قبلاً تمام شده بود")
             await self._show(chat_id, "✅ <b>هشدار قطع شد.</b> موفق باشید!", None, mid)
         elif action == "an":
@@ -1914,6 +1920,16 @@ class AdminBot:
             return
         fields = {"route": "fallback" if route == "fallback" else None}
         if engine in ENGINE_ORDER and record.watch.engine == "auto":
+            actor = self._actor(self._owner(chat_id))
+            if actor is not None:
+                try:
+                    enforce_watch_limits(
+                        actor, dict(record.spec, engine=engine), is_new=False,
+                        system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                    )
+                except QuotaError as exc:
+                    await self.tg.send_text(chat_id, f"⚠️ {esc(str(exc))}")
+                    return
             fields["engine"] = engine
         self.m.store.update_watch(record.id, **fields)
         self.m.trigger(record.id)
@@ -2541,11 +2557,11 @@ class AdminBot:
                 result.append(record)
         return result
 
-    async def _analyze(self, url: str, proxy=None) -> Analysis:
+    async def _analyze(self, url: str, proxy=None, *, allow_browser: bool = True) -> Analysis:
         try:
             return await asyncio.wait_for(
                 analyze(self.m.config, url, http=self.m.http, browser=self.m.browser, impersonate=self.m.impersonate,
-                        proxy=proxy), timeout=150)
+                        proxy=proxy, allow_browser=allow_browser), timeout=150)
         except asyncio.TimeoutError:
             return Analysis(url=url, error="بررسی صفحه بیش از حد طول کشید")
 
@@ -2578,9 +2594,11 @@ class AdminBot:
         mid = await self._show(chat_id, progress, cancel_kb, edit)
         record = self._record(edit_key) if edit_key is not None else None
         own_proxy = record.watch.proxy if record is not None and record.watch is not None else None
+        actor = self._actor(uid)
+        allow_browser = True if actor is None else actor.effective_limits().allow_browser
         op_task = self._enter_slow_op(uid)
         try:
-            analysis = await self._analyze(url, own_proxy)
+            analysis = await self._analyze(url, own_proxy, allow_browser=allow_browser)
             direct = analysis
             if not self._usable(analysis) and own_proxy is None and self.m.config.global_proxy is None:
                 fallback = await self.m.fallback_proxy()
@@ -2588,7 +2606,7 @@ class AdminBot:
                     reason = "مسدود است" if analysis.blocked or _error_kind(analysis.error) == "blocked" else "ناموفق بود"
                     await self._show(chat_id, f"🛡 <b>دسترسی مستقیم {reason}</b>\nتلاش از طریق پروکسی پشتیبان…\n"
                                               f"🔗 {esc(truncate(url, 90))}", cancel_kb, mid)
-                    proxied = await self._analyze(url, fallback)
+                    proxied = await self._analyze(url, fallback, allow_browser=allow_browser)
                     if self._usable(proxied):
                         analysis = proxied
                     else:

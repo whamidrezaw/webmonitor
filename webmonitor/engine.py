@@ -235,6 +235,7 @@ class Monitor:
         self._root_final: dict[str, str] = {}
         self._stats: dict[str, Counter] = defaultdict(Counter)
         self._alarms: dict[int, asyncio.Task] = {}
+        self._alarm_owners: dict[int, str] = {}
         self._alarm_by_watch: dict[str, int] = {}
         self._alarm_seq = 0
         self._crash_alerts: dict[str, float] = {}
@@ -656,6 +657,7 @@ class Monitor:
                 if self._alarms:
                     await asyncio.gather(*list(self._alarms.values()), return_exceptions=True)
                 self._alarms.clear()
+                self._alarm_owners.clear()
                 self._alarm_by_watch.clear()
                 for wid in list(self._tasks):
                     await self._stop_watch_tasks(wid)
@@ -681,6 +683,7 @@ class Monitor:
                 for wid in target_wids:
                     alarm_id = self._alarm_by_watch.pop(wid, None)
                     if alarm_id is not None:
+                        self._alarm_owners.pop(alarm_id, None)
                         t = self._alarms.pop(alarm_id, None)
                         if t is not None:
                             t.cancel()
@@ -2013,18 +2016,26 @@ class Monitor:
             return
         if w.keywords and not hits:
             return  # with keywords set, only matching changes are urgent
-        admins = self.store.admin_ids()
-        if not admins:
-            log.warning("[%s] wake-up alarm skipped: no admin has opened the bot yet", w.id)
+        owner_id, _ = self._watch_owner_info(w)
+        if owner_id and self._tenant_user(owner_id) is not None:
+            recipients = [owner_id]
+        elif self.store.user_count() > 0:
+            recipients = self._superadmin_ids()
+        else:
+            recipients = self.store.admin_ids()
+        if not recipients:
+            log.warning("[%s] wake-up alarm skipped: no recipient available", w.id)
             return
         previous = self._alarm_by_watch.pop(w.id, None)
         if previous in self._alarms:
             self._alarms.pop(previous).cancel()
+        self._alarm_owners.pop(previous, None)
         self._alarm_seq += 1
         alarm_id = self._alarm_seq
         self._alarm_by_watch[w.id] = alarm_id
+        self._alarm_owners[alarm_id] = owner_id
         self._alarms[alarm_id] = asyncio.create_task(
-            self._alarm_loop(alarm_id, w, detail, url or w.page_url, admins), name=f"alarm:{w.id}")
+            self._alarm_loop(alarm_id, w, detail, url or w.page_url, recipients), name=f"alarm:{w.id}")
 
     async def _alarm_loop(self, alarm_id: int, w, detail: str, url: str, admins: list[str]) -> None:
         markup = {"inline_keyboard": [[{"text": "✅ دیدم — قطع هشدار", "callback_data": f"ak:{alarm_id}"}],
@@ -2044,13 +2055,20 @@ class Monitor:
                 await asyncio.sleep(ALARM_INTERVAL)
         finally:
             self._alarms.pop(alarm_id, None)
+            self._alarm_owners.pop(alarm_id, None)
             if self._alarm_by_watch.get(w.id) == alarm_id:
                 self._alarm_by_watch.pop(w.id, None)
 
-    def ack_alarm(self, alarm_id: int) -> bool:
-        task = self._alarms.pop(alarm_id, None)
+    def ack_alarm(self, alarm_id: int, *, owner_id: str | None = None, is_superadmin: bool = False) -> bool:
+        task = self._alarms.get(alarm_id)
         if task is None:
             return False
+        alarm_owner = self._alarm_owners.get(alarm_id, "")
+        if owner_id is not None and not is_superadmin:
+            if not alarm_owner or str(owner_id).strip() != alarm_owner:
+                return False
+        self._alarms.pop(alarm_id, None)
+        self._alarm_owners.pop(alarm_id, None)
         task.cancel()
         return True
 
