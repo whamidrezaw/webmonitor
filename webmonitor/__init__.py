@@ -1,3 +1,3 @@
 """webmonitor — reliable website change monitoring with Telegram alerts."""
 
-__version__ = "2.2.0"
+__version__ = "3.1.2"

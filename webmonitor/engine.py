@@ -22,7 +22,7 @@ from . import report
 from .config import ConfigError, Proxy, Watch, redact_watch_spec
 from .extract import (
     ASSET_EXTENSIONS, FILE_EXTENSIONS, ExtractError, Snapshot, detect_block, document_base, extract_headlines,
-    extract_items, extract_links, json_snapshot, looks_like_feed, normalize_url, page_snapshot, parse_feed,
+    extract_items, extract_links, is_crawler_trap_url, json_snapshot, looks_like_feed, normalize_url, page_snapshot, parse_feed,
     parse_html, parse_json_body, same_site, suggest_selector, url_extension, visible_text_length,
 )
 from .challenge import ChallengeManager
@@ -1464,7 +1464,7 @@ class Monitor:
         ok, resolved_owner, ai_cfg = self._should_auto_curate(w, kind=kind, owner_id=owner_id)
         if not ok or ai_cfg is None:
             return None
-        from .ai_gemini import analyze_event, chunk_telegram_html
+        from .ai_gemini import MAX_AUTO_CURATE_INPUT_CHARS, analyze_event, chunk_telegram_html
         from .logfmt import redact_secrets
         http_sess = getattr(self.http, "_session", None)
         try:
@@ -1476,12 +1476,13 @@ class Monitor:
                         event={"summary": summary, "url": url, "payload": payload},
                         watch_label=w.label,
                         watch_url=w.page_url,
-                        timeout_s=18.0,
+                        timeout_s=24.0,
+                        max_input_chars=MAX_AUTO_CURATE_INPUT_CHARS,
                     ),
-                    timeout=18.5,
+                    timeout=25.0,
                 )
         except asyncio.TimeoutError:
-            log.warning("[%s] Auto-AI curation timed out (>18s); falling back to standard alert", w.id)
+            log.warning("[%s] Auto-AI curation timed out (>25s); falling back to standard alert", w.id)
             return None
         except Exception as exc:
             log.warning("[%s] Auto-AI curation failed (%s); falling back to standard alert", w.id, redact_secrets(str(exc)))
@@ -1686,7 +1687,7 @@ class Monitor:
     def _crawl_kind(self, w, url: str) -> str | None:
         """'page' or 'file' when ``url`` is inside the crawl scope of ``w``."""
         parts, root = urlsplit(url), urlsplit(w.url)
-        if not same_site(parts.hostname, root.hostname) or _CRAWL_SKIP.search(url):
+        if not same_site(parts.hostname, root.hostname) or _CRAWL_SKIP.search(url) or is_crawler_trap_url(url):
             return None
         extension = url_extension(url)
         if extension in ASSET_EXTENSIONS or any(p.search(url) for p in w.crawl.exclude):

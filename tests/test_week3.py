@@ -163,7 +163,7 @@ class MonitorHelpersPresenceTests(unittest.TestCase):
 class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_version_matches_release(self):
         import webmonitor
-        self.assertEqual(webmonitor.__version__, "2.2.0")
+        self.assertEqual(webmonitor.__version__, "3.1.2")
 
     def test_config_validates_challenge_port_and_ttl(self):
         from pathlib import Path

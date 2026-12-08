@@ -1202,9 +1202,17 @@ async function quickCheck(key, btn) {
   try {
     const r = await api(`/api/app/site/${key}/check`, {method: "POST"});
     haptic("success");
-    toast(`✅ بررسی شد (${fa(r.elapsed)} ثانیه): ${r.outcome}`);
-    await loadState(true);
-    if (currentSiteKey === key) await openSite(key, true);
+    if (r && r.background) {
+      toast("⏳ بررسی در پس‌زمینه آغاز شد؛ نتیجه به‌زودی ثبت می‌شود");
+      setTimeout(() => {
+        loadState(true);
+        if (currentSiteKey === key) openSite(key, true);
+      }, 3500);
+    } else {
+      toast(`✅ بررسی شد (${fa(r.elapsed)} ثانیه): ${r.outcome}`);
+      await loadState(true);
+      if (currentSiteKey === key) await openSite(key, true);
+    }
   } catch (e) {
     haptic("error");
     toast("❌ " + e.message);

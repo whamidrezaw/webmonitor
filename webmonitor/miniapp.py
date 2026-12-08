@@ -237,8 +237,11 @@ def validate_init_data(init_data: str, bot_token: str, max_age: int = 86400,
 class MiniApp:
     """Serves the Telegram Mini App UI and JSON API on the ChallengeManager aiohttp server."""
 
+    CHECK_SYNC_WAIT_S: float = 15.0
+
     def __init__(self, monitor):
         self.m = monitor
+        self._bg_checks: set[asyncio.Task] = set()
 
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/app", self.handle_app_page)
@@ -848,9 +851,32 @@ class MiniApp:
         if record is None or record.watch is None:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         started = time.monotonic()
-        outcome = await self.m.check_watch(record.watch)
+
+        async def _run_check():
+            try:
+                return await self.m.check_watch(record.watch)
+            except Exception:
+                log.exception("background manual check failed for %s", record.id)
+                return "خطا در بررسی پس‌زمینه"
+
+        task = asyncio.create_task(_run_check())
+        self._bg_checks.add(task)
+        task.add_done_callback(self._bg_checks.discard)
+        done, _ = await asyncio.wait({task}, timeout=self.CHECK_SYNC_WAIT_S)
         elapsed = round(time.monotonic() - started, 1)
-        return web.json_response({"ok": True, "outcome": outcome, "elapsed": elapsed})
+        if task in done:
+            outcome = task.result()
+            return web.json_response({"ok": True, "outcome": outcome, "elapsed": elapsed, "background": False})
+        return web.json_response(
+            {
+                "ok": True,
+                "started": True,
+                "background": True,
+                "outcome": "بررسی در پس‌زمینه آغاز شد؛ نتیجه به‌زودی ثبت می‌شود",
+                "elapsed": elapsed,
+            },
+            status=202,
+        )
 
     async def handle_site_diagnose(self, request: web.Request) -> web.Response:
         uid, actor, err = self._require_active_actor(request)

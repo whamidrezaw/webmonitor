@@ -569,6 +569,8 @@ class Store:
                               (*fields.values(), watch_id))
 
     def update_watch(self, watch_id: str, **fields) -> None:
+        if fields.get("consecutive_errors") == 0 and "last_error" not in fields:
+            fields["last_error"] = ""
         with self._lock, self.conn:
             self._upsert_watch(watch_id, fields)
 
@@ -590,8 +592,8 @@ class Store:
             previous = self.watch_state(watch_id)
             now = time.time()
             with self.conn:
-                self._upsert_watch(watch_id, {"consecutive_errors": 0, "first_error_at": None, "alerted": 0,
-                                              "last_ok": now, "last_check": now})
+                self._upsert_watch(watch_id, {"consecutive_errors": 0, "last_error": "", "first_error_at": None,
+                                              "alerted": 0, "last_ok": now, "last_check": now})
             return previous
 
     # ------------------------------------------------------------------ watch definitions (managed by the bot)
@@ -1291,11 +1293,41 @@ class Store:
             os.chmod(target, 0o600)  # the copy holds the admin list and every watch definition
         except OSError:
             pass
-        if keep > 0:  # the new copy plus the newest keep-1 older ones stay
-            older = sorted(p for p in directory.glob("monitor-*.db") if p != target)
-            for old in older[:max(0, len(older) - (keep - 1))]:
-                old.unlink(missing_ok=True)
+        if keep > 0:  # the new copy plus the newest keep-1 older ones stay; manual pre-v* backups stay untouched
+            self.prune_backups(directory, keep_auto=keep, exclude=target)
         return target
+
+    @staticmethod
+    def prune_backups(directory: Path, *, keep_auto: int = 7, keep_manual: int = 0, exclude: Path | None = None) -> int:
+        """Prune old automatic backups (`monitor-*.db` and `monitor-*.db.zip`) to at most `keep_auto` each.
+
+        Manual release backups (`pre-v*`) are preserved untouched unless `keep_manual > 0` is explicitly passed.
+        """
+        if not directory.is_dir():
+            return 0
+        removed = 0
+        if keep_auto > 0:
+            for pattern in ("monitor-*.db", "monitor-*.db.zip"):
+                files = sorted(directory.glob(pattern))
+                if len(files) > keep_auto:
+                    for old in files[:-keep_auto]:
+                        if exclude is not None and old == exclude:
+                            continue
+                        try:
+                            old.unlink(missing_ok=True)
+                            removed += 1
+                        except OSError:
+                            pass
+        if keep_manual > 0:
+            manuals = sorted(directory.glob("pre-v*.db"))
+            if len(manuals) > keep_manual:
+                for old in manuals[:-keep_manual]:
+                    try:
+                        old.unlink(missing_ok=True)
+                        removed += 1
+                    except OSError:
+                        pass
+        return removed
 
     # ------------------------------------------------------------------ maintenance
 

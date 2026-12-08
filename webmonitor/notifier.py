@@ -41,6 +41,30 @@ _A_RE = re.compile(r'<a href="([^"]*)">(.*?)</a>', re.S)
 _S_RE = re.compile(r"<s>(.*?)</s>", re.S)
 _INS_RE = re.compile(r"<b><u>(.*?)</u></b>", re.S)
 _TAG_RE = re.compile(r"<[^>]+>")
+_TG_HTML_TAG_RE = re.compile(r"<(/?)(b|i|u|s|code|pre|a|blockquote)(?:\s+[^>]*)?>", re.I)
+
+
+def ensure_balanced_telegram_html(text: str) -> str:
+    """Guarantee every Telegram HTML tag in a standard message chunk is balanced.
+
+    Closes any unclosed tags in LIFO order; falls back to escaped plain text if tags are mismatched.
+    """
+    raw = str(text or "")
+    if "<" not in raw:
+        return raw
+    stack: list[str] = []
+    for m in _TG_HTML_TAG_RE.finditer(raw):
+        closing = bool(m.group(1))
+        tag = m.group(2).lower()
+        if not closing:
+            stack.append(tag)
+        else:
+            if not stack or stack[-1] != tag:
+                return html.escape(html_to_text(raw), quote=False)
+            stack.pop()
+    if not stack:
+        return raw
+    return raw + "".join(f"</{t}>" for t in reversed(stack))
 
 
 def html_to_text(text: str) -> str:
@@ -98,7 +122,7 @@ def _truncate_utf16(text: str, limit: int) -> str:
 def _fit(piece: str, limit: int) -> str:
     """Last-resort guard for a block that is too long to fit in one message."""
     if utf16_len(piece) <= limit:
-        return piece
+        return ensure_balanced_telegram_html(piece)
     return html.escape(_truncate_utf16(html_to_text(piece), max(1, limit - 100)), quote=False)
 
 
@@ -134,7 +158,7 @@ def build_parts(payload: dict, limit: int = TEXT_LIMIT, max_messages: int = MAX_
             messages[-1] += "\n\n" + note
         else:
             messages.append(note)
-    parts: list[tuple[str, object]] = [("text", m) for m in messages]
+    parts: list[tuple[str, object]] = [("text", ensure_balanced_telegram_html(m)) for m in messages]
     if has_doc and (truncated or payload.get("attach")):
         document = render_document(payload["doc_title"], payload["header"],
                                    payload.get("full_blocks") or payload.get("blocks") or [])
@@ -196,8 +220,35 @@ class TelegramNotifier:
     def __init__(self, cfg):
         self.cfg = cfg
         self.retry_delay = 1.0  # multiplier for back-off sleeps (tests make it tiny)
+        self.channel_min_interval = 3.2  # Telegram limit: 20 msgs/min per group/channel
+        self.private_min_interval = 1.0  # Telegram limit: 1 msg/sec per private chat
+        self._last_sent_at: dict[str, float] = {}
+        self._chat_locks: dict[str, asyncio.Lock] = {}
         self._session: aiohttp.ClientSession | None = None
         self._http_proxy: str | None = None
+
+    async def _pace_chat(self, chat_id: str) -> None:
+        """Per-destination rate pacing so a busy channel never blocks another chat or hits Telegram 429."""
+        cid = str(chat_id or "").strip()
+        if not cid:
+            return
+        min_gap = (self.channel_min_interval if cid.startswith("-") else self.private_min_interval) * float(self.retry_delay)
+        if min_gap <= 0:
+            return
+        if len(self._chat_locks) > 500:
+            stale = [k for k, lk in self._chat_locks.items() if not lk.locked()]
+            for k in stale[:250]:
+                self._chat_locks.pop(k, None)
+                self._last_sent_at.pop(k, None)
+        lock = self._chat_locks.setdefault(cid, asyncio.Lock())
+        async with lock:
+            now = time.monotonic()
+            last = self._last_sent_at.get(cid)
+            if last is not None:
+                wait = (last + min_gap) - now
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            self._last_sent_at[cid] = time.monotonic()
 
     async def start(self) -> None:
         if self._session is not None:
@@ -271,7 +322,9 @@ class TelegramNotifier:
         raise last_error or NotifyError("Telegram request failed")
 
     async def send_text(self, chat_id: str, text: str, silent: bool = False, reply_markup: dict | None = None) -> dict:
-        safe_text = text if utf16_len(text) <= 4096 else _fit(text, TEXT_LIMIT)
+        await self._pace_chat(chat_id)
+        balanced = ensure_balanced_telegram_html(text)
+        safe_text = balanced if utf16_len(balanced) <= 4096 else _fit(balanced, TEXT_LIMIT)
         payload = {"chat_id": chat_id, "text": safe_text, "parse_mode": "HTML",
                    "link_preview_options": {"is_disabled": True}, "disable_notification": silent}
         if reply_markup is not None:
@@ -368,6 +421,7 @@ class TelegramNotifier:
 
     async def send_document(self, chat_id: str, filename: str, content: bytes, caption: str,
                             silent: bool = False, content_type: str = "text/html") -> None:
+        await self._pace_chat(chat_id)
         payload: dict = {"chat_id": str(chat_id), "disable_notification": silent}
         if utf16_len(caption) <= 1024:
             payload["caption"] = caption
@@ -390,6 +444,7 @@ class TelegramNotifier:
     async def send_photo(self, chat_id: str, filename: str, content: bytes, caption: str,
                          reply_markup: dict | None = None) -> None:
         """A screenshot; pages too tall for a photo are sent as an image file instead."""
+        await self._pace_chat(chat_id)
         payload: dict = {"chat_id": str(chat_id)}
         if utf16_len(caption) <= 1024:
             payload["caption"] = caption

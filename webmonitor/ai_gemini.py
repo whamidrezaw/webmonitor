@@ -27,6 +27,7 @@ ALLOWED_LANGUAGES = ("fa", "en", "de", "auto")
 ALLOWED_STYLES = ("structured", "concise", "executive")
 MAX_CUSTOM_PROMPT_CHARS = 1500
 MAX_EVENT_INPUT_CHARS = 24_000
+MAX_AUTO_CURATE_INPUT_CHARS = 14_000
 MAX_SITE_INPUT_CHARS = 32_000
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
@@ -443,6 +444,8 @@ async def call_gemini(
     timeout_s: float = 45.0,
     max_output_tokens: int = 2048,
     truncated: bool = False,
+    retry_transient: bool = True,
+    transient_retry_delay_s: float = 2.0,
 ) -> AiResult:
     """Call Google AI Studio Gemini REST API using `x-goog-api-key` header (never `?key=` in URL)."""
     api_key = str(cfg.api_key or "").strip()
@@ -474,57 +477,62 @@ async def call_gemini(
     try:
         if owns_session:
             session = aiohttp.ClientSession(timeout=timeout)
-        async with session.post(url, headers=headers, json=body, timeout=timeout) as resp:
-            status = resp.status
-            raw_body = await resp.text()
-            elapsed = round(time.monotonic() - started, 2)
-            if status == 200:
-                try:
-                    data = await resp.json(content_type=None)
-                except Exception:
+        max_attempts = 2 if retry_transient else 1
+        for attempt in range(max_attempts):
+            async with session.post(url, headers=headers, json=body, timeout=timeout) as resp:
+                status = resp.status
+                raw_body = await resp.text()
+                elapsed = round(time.monotonic() - started, 2)
+                if status == 200:
+                    try:
+                        data = await resp.json(content_type=None)
+                    except Exception:
+                        return AiResult(
+                            ok=False, model=model, elapsed_s=elapsed,
+                            error="پاسخ نامعتبر از سرویس Gemini دریافت شد.", error_code="empty",
+                        )
+                    md = _extract_gemini_text(data)
+                    if not md:
+                        return AiResult(
+                            ok=False, model=model, elapsed_s=elapsed,
+                            error="مدل Gemini متنی تولید نکرد (ممکن است محتوا فیلتر شده باشد).", error_code="empty",
+                        )
                     return AiResult(
-                        ok=False, model=model, elapsed_s=elapsed,
-                        error="پاسخ نامعتبر از سرویس Gemini دریافت شد.", error_code="empty",
+                        ok=True,
+                        markdown=md,
+                        telegram_html=markdown_to_telegram_html(md),
+                        model=model,
+                        elapsed_s=elapsed,
+                        truncated=truncated,
                     )
-                md = _extract_gemini_text(data)
-                if not md:
+                if status in (502, 503, 504) and attempt + 1 < max_attempts:
+                    await asyncio.sleep(max(0.0, float(transient_retry_delay_s)))
+                    continue
+                if status in (401, 403):
                     return AiResult(
-                        ok=False, model=model, elapsed_s=elapsed,
-                        error="مدل Gemini متنی تولید نکرد (ممکن است محتوا فیلتر شده باشد).", error_code="empty",
+                        ok=False, model=model, elapsed_s=elapsed, error_code="auth",
+                        error="کلید Gemini API نامعتبر است یا دسترسی لازم را ندارد (خطای ۴۰۱/۴۰۳).",
+                    )
+                if status == 429:
+                    return AiResult(
+                        ok=False, model=model, elapsed_s=elapsed, error_code="quota",
+                        error="سهمیه یا محدودیت نرخ درخواست (Rate Limit) کلید Gemini شما پر شده است (خطای ۴۲۹).",
+                    )
+                if status == 404:
+                    return AiResult(
+                        ok=False, model=model, elapsed_s=elapsed, error_code="not_found",
+                        error=f"مدل «{model}» در Gemini API یافت نشد (خطای ۴۰۴). لطفاً لیست مدل‌های قابل دسترس کلید خود را دریافت و یک مدل فعال انتخاب کنید.",
+                    )
+                if status == 400:
+                    safe_detail = _sanitize_error(raw_body, api_key)[:180]
+                    return AiResult(
+                        ok=False, model=model, elapsed_s=elapsed, error_code="bad_request",
+                        error=f"درخواست توسط Gemini رد شد (۴۰۰): {safe_detail}",
                     )
                 return AiResult(
-                    ok=True,
-                    markdown=md,
-                    telegram_html=markdown_to_telegram_html(md),
-                    model=model,
-                    elapsed_s=elapsed,
-                    truncated=truncated,
+                    ok=False, model=model, elapsed_s=elapsed, error_code="network",
+                    error=f"خطای سرور Gemini (کد {status}). لطفاً کمی بعد دوباره تلاش کنید.",
                 )
-            if status in (401, 403):
-                return AiResult(
-                    ok=False, model=model, elapsed_s=elapsed, error_code="auth",
-                    error="کلید Gemini API نامعتبر است یا دسترسی لازم را ندارد (خطای ۴۰۱/۴۰۳).",
-                )
-            if status == 429:
-                return AiResult(
-                    ok=False, model=model, elapsed_s=elapsed, error_code="quota",
-                    error="سهمیه یا محدودیت نرخ درخواست (Rate Limit) کلید Gemini شما پر شده است (خطای ۴۲۹).",
-                )
-            if status == 404:
-                return AiResult(
-                    ok=False, model=model, elapsed_s=elapsed, error_code="not_found",
-                    error=f"مدل «{model}» در Gemini API یافت نشد (خطای ۴۰۴). لطفاً لیست مدل‌های قابل دسترس کلید خود را دریافت و یک مدل فعال انتخاب کنید.",
-                )
-            if status == 400:
-                safe_detail = _sanitize_error(raw_body, api_key)[:180]
-                return AiResult(
-                    ok=False, model=model, elapsed_s=elapsed, error_code="bad_request",
-                    error=f"درخواست توسط Gemini رد شد (۴۰۰): {safe_detail}",
-                )
-            return AiResult(
-                ok=False, model=model, elapsed_s=elapsed, error_code="network",
-                error=f"خطای سرور Gemini (کد {status}). لطفاً کمی بعد دوباره تلاش کنید.",
-            )
     except asyncio.TimeoutError:
         return AiResult(
             ok=False, model=model, elapsed_s=round(time.monotonic() - started, 2), error_code="timeout",
@@ -744,6 +752,7 @@ async def analyze_event(
     watch_label: str = "",
     watch_url: str = "",
     timeout_s: float = 45.0,
+    max_input_chars: int = MAX_EVENT_INPUT_CHARS,
 ) -> AiResult:
     """Analyze & organize a single change event with Gemini using strict input truncation."""
     import json
@@ -769,7 +778,7 @@ async def analyze_event(
     if blocks:
         parts.append("جزئیات تغییرات:\n" + "\n---\n".join(blocks))
     raw_content = "\n\n".join(parts)
-    wrapped, truncated = wrap_untrusted_data(raw_content, max_chars=MAX_EVENT_INPUT_CHARS)
+    wrapped, truncated = wrap_untrusted_data(raw_content, max_chars=max_input_chars)
     system_text = build_system_instruction(cfg, mode="event")
     return await call_gemini(
         session,

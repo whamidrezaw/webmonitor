@@ -243,6 +243,39 @@ def same_site(host_a: str | None, host_b: str | None) -> bool:
     return strip(host_a) == strip(host_b)
 
 
+_NESTED_URL_TRAP_PARAMS = frozenset({
+    "url", "returnurl", "return_url", "redirect", "redirect_uri",
+    "next", "backurl", "back_url", "refurl", "ref_url", "goto", "continue",
+})
+_NON_CONTENT_TRAP_PARAMS = frozenset({"replytocom", "share"})
+
+
+def is_crawler_trap_url(url: str) -> bool:
+    """Detect common infinite/duplicate query-parameter crawler traps without blocking pagination (?page=2, ?id=123)."""
+    try:
+        parts = urlsplit(str(url or "").strip())
+    except ValueError:
+        return True
+    if not parts.query:
+        return False
+    path_lower = (parts.path or "").lower()
+    pairs = parse_qsl(parts.query, keep_blank_values=True)
+    for key, val in pairs:
+        k = key.strip().lower()
+        v = val.strip().lower()
+        if k in _NON_CONTENT_TRAP_PARAMS:
+            return True
+        if k == "print" and v in ("1", "true", "yes"):
+            return True
+        if k in _NESTED_URL_TRAP_PARAMS and (
+            v.startswith("/") or v.startswith("http://") or v.startswith("https://")
+        ):
+            return True
+        if "kontakt-formular" in path_lower and k == "url":
+            return True
+    return False
+
+
 # --------------------------------------------------------------------------- HTML
 
 def parse_html(text: str, url: str) -> lxml.html.HtmlElement:
