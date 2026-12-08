@@ -612,7 +612,7 @@ class AdminBot:
         code = argument.strip() if argument and argument.strip().lower() != "panel" else ""
         if code:
             try:
-                inv = self.m.store.redeem_invite_code(code)
+                self.m.store.redeem_invite_for_user(code, uid, username=username, name=name)
             except ValueError as exc:
                 await self.tg.send_text(
                     chat_id,
@@ -620,8 +620,6 @@ class AdminBot:
                     reply_markup=kb([("🎟 وارد کردن کد دعوت", "inv:ask")]),
                 )
                 return
-            plan = str(inv.get("plan") or "free")
-            self.m.store.upsert_user(uid, username=username, name=name, role="user", plan=plan, status="active")
             await self.welcome(chat_id, uid)
             return
 
@@ -724,15 +722,13 @@ class AdminBot:
 
     async def _redeem_pending_invite(self, chat_id: str, uid: str, code: str) -> None:
         try:
-            inv = self.m.store.redeem_invite_code(code)
+            self.m.store.redeem_invite_for_user(code, uid)
         except ValueError as exc:
             await self.tg.send_text(
                 chat_id, f"❌ {esc(str(exc))}",
                 reply_markup=kb([("🎟 تلاش مجدد با کد دعوت", "inv:ask")]),
             )
             return
-        plan = str(inv.get("plan") or "free")
-        self.m.store.update_user(uid, status="active", plan=plan)
         await self.welcome(chat_id, uid)
 
     def _command(self, text: str) -> tuple[str, str] | None:
@@ -2511,7 +2507,8 @@ class AdminBot:
                             system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
                         await validate_tenant_proxy(actor, spec.get("proxy"))
-                    record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
+                    import_spec = self.m.registry.resolve_import_id(spec, owner_id=uid)
+                    record = self.m.registry.add(import_spec, created_by=uid, owner_id=uid)
                     await self.m.apply_watch(record.watch)
             except (ConfigError, QuotaError) as exc:
                 errors.append(str(exc))
@@ -2970,7 +2967,8 @@ class AdminBot:
                 if draft.edit_key is not None:
                     record = self.m.registry.update(draft.edit_key, spec, owner_id=uid)
                 else:
-                    record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
+                    import_spec = self.m.registry.resolve_import_id(spec, owner_id=uid)
+                    record = self.m.registry.add(import_spec, created_by=uid, owner_id=uid)
                 fields = {}
                 if record.watch.engine == "auto":  # start with whatever worked during the analysis
                     fields["engine"] = draft.analysis.engine if draft.analysis.engine in ("impersonate", "browser") else None

@@ -2326,7 +2326,8 @@ class MiniApp:
                         )
                         await validate_tenant_proxy(actor, clean_spec.get("proxy"))
                     owner_arg = None if self._use_legacy_scope(uid, actor) else uid
-                    record = self.m.registry.add(clean_spec, created_by=uid or "miniapp", owner_id=owner_arg)
+                    import_spec = self.m.registry.resolve_import_id(clean_spec, owner_id=owner_arg)
+                    record = self.m.registry.add(import_spec, created_by=uid or "miniapp", owner_id=owner_arg)
                     await self.m.apply_watch(record.watch)
                     self.m.trigger(record.id)
             except (ConfigError, QuotaError) as exc:
@@ -2468,11 +2469,9 @@ class MiniApp:
         if not code:
             return web.json_response({"ok": False, "error": "کد دعوت را وارد کنید"}, status=400)
         try:
-            inv = self.m.store.redeem_invite_code(code)
+            _, updated = self.m.store.redeem_invite_for_user(code, uid)
         except ValueError as exc:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
-        plan = str(inv.get("plan") or "free")
-        updated = self.m.store.update_user(uid, status="active", plan=plan)
         return web.json_response({
             "ok": True,
             "account": self._serialize_account(uid, TenantUser.from_row(updated), self.m.store.count_watches(uid)),

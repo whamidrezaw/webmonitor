@@ -1509,14 +1509,17 @@ class Monitor:
         payload["ai_curated_model"] = res.model
         return (resolved_owner, ai_cfg, res)
 
-    def _save_curated_analysis_for_latest_event(self, w, url: str, curated_info) -> None:
+    def _save_curated_analysis_for_latest_event(self, w, url: str, curated_info, *, event_id: int | None = None) -> None:
         if not curated_info:
             return
         resolved_owner, ai_cfg, res = curated_info
         from .ai_gemini import ai_config_fingerprint
         try:
-            recent = self.store.recent_events(watch_id=w.id, limit=1, owner_id=resolved_owner)
-            ev_id = str(recent[0]["id"]) if recent else w.id
+            if event_id is not None:
+                ev_id = str(event_id)
+            else:
+                recent = self.store.recent_events(watch_id=w.id, limit=1, owner_id=resolved_owner)
+                ev_id = str(recent[0]["id"]) if recent else w.id
             fp = ai_config_fingerprint(ai_cfg, f"ev:{ev_id}")
             self.store.save_ai_analysis(
                 resolved_owner, "event", ev_id,
@@ -1528,8 +1531,8 @@ class Monitor:
                 truncated=res.truncated,
                 meta={"watch_id": w.id, "watch_label": w.label, "url": url or w.page_url, "auto": True},
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("[%s] failed to cache curated AI analysis: %s", w.id, exc)
 
     async def _apply_snapshot(self, w, url: str, prev, snap: Snapshot, result) -> str:
         if url == w.url or url in self._root_aliases(w):
@@ -1605,8 +1608,8 @@ class Monitor:
                 payload["screenshot_audience"] = getattr(w, "screenshot_audience", "channel")
         payload["deliver_mode"] = deliver_mode
         curated_info = await self._maybe_auto_curate_change(w, url, summary, payload, status, owner_id, kind="change")
-        self.store.record_page(w.id, url, changed=True, event=("change", summary, payload, status), **fields)
-        self._save_curated_analysis_for_latest_event(w, url, curated_info)
+        ev_id = self.store.record_page(w.id, url, changed=True, event=("change", summary, payload, status), **fields)
+        self._save_curated_analysis_for_latest_event(w, url, curated_info, event_id=ev_id)
         self._stats[w.id]["changes"] += 1
         self._outbox.set()
         if status == "pending":

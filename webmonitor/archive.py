@@ -325,6 +325,7 @@ def build_site_archive(
     exported_at = fa_datetime(ts, tz)
 
     conn = sqlite3.connect(str(db_path), timeout=30)
+    conn.execute("PRAGMA query_only=ON")
     conn.row_factory = sqlite3.Row
     tmp_path: Path | None = None
     try:
