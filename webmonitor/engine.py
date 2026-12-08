@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import random
 import re
 import shutil
@@ -14,6 +15,7 @@ import zipfile
 from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlencode, urlsplit, urlunsplit
 
 import aiohttp
@@ -40,7 +42,7 @@ from .notifier import (
 )
 from .registry import WatchRegistry
 from .storage import Store
-from .tenants import TenantUser, _is_private_or_loopback_proxy_host
+from .tenants import TenantUser, is_public_proxy_host
 from .util import (
     esc, fa_datetime, fa_digits, fa_elapsed, fa_number, find_keywords, human_duration, load_timezone, sha256_text,
     truncate,
@@ -235,8 +237,10 @@ class Monitor:
         self._root_final: dict[str, str] = {}
         self._stats: dict[str, Counter] = defaultdict(Counter)
         self._alarms: dict[int, asyncio.Task] = {}
+        self._alarm_owners: dict[int, str] = {}
         self._alarm_by_watch: dict[str, int] = {}
         self._alarm_seq = 0
+        self._heavy_upload_sem = asyncio.Semaphore(2)
         self._crash_alerts: dict[str, float] = {}
         self._task_stats: dict[str, dict] = {}       # restarts per supervised task (see supervise)
         self._core_tasks: dict[str, asyncio.Task] = {}  # dispatch, housekeeping, heartbeat, bot
@@ -656,6 +660,7 @@ class Monitor:
                 if self._alarms:
                     await asyncio.gather(*list(self._alarms.values()), return_exceptions=True)
                 self._alarms.clear()
+                self._alarm_owners.clear()
                 self._alarm_by_watch.clear()
                 for wid in list(self._tasks):
                     await self._stop_watch_tasks(wid)
@@ -681,6 +686,7 @@ class Monitor:
                 for wid in target_wids:
                     alarm_id = self._alarm_by_watch.pop(wid, None)
                     if alarm_id is not None:
+                        self._alarm_owners.pop(alarm_id, None)
                         t = self._alarms.pop(alarm_id, None)
                         if t is not None:
                             t.cancel()
@@ -1025,6 +1031,11 @@ class Monitor:
         user = self._tenant_user(owner_id)
         return True if user is None else user.is_superadmin
 
+    async def _guard_watch_proxy(self, w) -> None:
+        if w is not None and w.proxy is not None and not self._is_superadmin_watch(w):
+            if not await is_public_proxy_host(w.proxy.server):
+                raise FetchError("unsafe", f"proxy resolves to a non-public or unresolvable address ({w.proxy.server})")
+
     # ------------------------------------------------------------------ fetching
 
     async def _engine_chain(self, w, url: str, parse, *, conditional, wait_for: str, allow_switch: bool,
@@ -1070,8 +1081,7 @@ class Monitor:
         hides its content, and stick with the first engine that works. When a site blocks this server's
         IP itself, retry through the fallback proxy (Cloudflare WARP) and keep using the route that works."""
         w = self._prepare_watch(w)
-        if not self._is_superadmin_watch(w) and w.proxy is not None and _is_private_or_loopback_proxy_host(w.proxy.server):
-            w = replace(w, proxy=None)
+        await self._guard_watch_proxy(w)
         fallback = await self.fallback_proxy() if self._may_reroute(w) else None
         current = self.route_of(w)
         routes = ["direct"]
@@ -1162,14 +1172,16 @@ class Monitor:
             return False
         self.store.set_setting(ck, str(time.time()))
 
-        # Open a live browser context for the admin.
+        # Open a live browser context for the admin (evict expired/excess challenges first so _challenge_sem is free).
+        owner_id, _ = self._watch_owner_info(w)
         try:
+            await self._guard_watch_proxy(w)
+            await self.challenge.make_room(owner_id=owner_id)
             cb = await self.browser.open_challenge(url, replace(w, persist_session=True))
         except Exception as exc:
             log.warning("[%s] could not open challenge browser: %s", w.id, exc)
             return False
 
-        owner_id, _ = self._watch_owner_info(w)
         session = self.challenge.create(watch_id=w.id, watch_label=w.label, url=w.page_url, owner_id=owner_id)
         session.frame_fn = cb.frame
         session.click_fn = cb.click
@@ -2008,18 +2020,26 @@ class Monitor:
             return
         if w.keywords and not hits:
             return  # with keywords set, only matching changes are urgent
-        admins = self.store.admin_ids()
-        if not admins:
-            log.warning("[%s] wake-up alarm skipped: no admin has opened the bot yet", w.id)
+        owner_id, _ = self._watch_owner_info(w)
+        if owner_id and self._tenant_user(owner_id) is not None:
+            recipients = [owner_id]
+        elif self.store.user_count() > 0:
+            recipients = self._superadmin_ids()
+        else:
+            recipients = self.store.admin_ids()
+        if not recipients:
+            log.warning("[%s] wake-up alarm skipped: no recipient available", w.id)
             return
         previous = self._alarm_by_watch.pop(w.id, None)
         if previous in self._alarms:
             self._alarms.pop(previous).cancel()
+        self._alarm_owners.pop(previous, None)
         self._alarm_seq += 1
         alarm_id = self._alarm_seq
         self._alarm_by_watch[w.id] = alarm_id
+        self._alarm_owners[alarm_id] = owner_id
         self._alarms[alarm_id] = asyncio.create_task(
-            self._alarm_loop(alarm_id, w, detail, url or w.page_url, admins), name=f"alarm:{w.id}")
+            self._alarm_loop(alarm_id, w, detail, url or w.page_url, recipients), name=f"alarm:{w.id}")
 
     async def _alarm_loop(self, alarm_id: int, w, detail: str, url: str, admins: list[str]) -> None:
         markup = {"inline_keyboard": [[{"text": "✅ دیدم — قطع هشدار", "callback_data": f"ak:{alarm_id}"}],
@@ -2039,19 +2059,28 @@ class Monitor:
                 await asyncio.sleep(ALARM_INTERVAL)
         finally:
             self._alarms.pop(alarm_id, None)
+            self._alarm_owners.pop(alarm_id, None)
             if self._alarm_by_watch.get(w.id) == alarm_id:
                 self._alarm_by_watch.pop(w.id, None)
 
-    def ack_alarm(self, alarm_id: int) -> bool:
-        task = self._alarms.pop(alarm_id, None)
+    def ack_alarm(self, alarm_id: int, *, owner_id: str | None = None, is_superadmin: bool = False) -> bool:
+        task = self._alarms.get(alarm_id)
         if task is None:
             return False
+        alarm_owner = self._alarm_owners.get(alarm_id, "")
+        if owner_id is not None and not is_superadmin:
+            if not alarm_owner or str(owner_id).strip() != alarm_owner:
+                return False
+        self._alarms.pop(alarm_id, None)
+        self._alarm_owners.pop(alarm_id, None)
         task.cancel()
         return True
 
     async def diagnose(self, url: str, base=None) -> list[tuple[str, str, bool, str]]:
         """Try every fetch engine on ``url`` from this machine — directly and through the fallback proxy —
         and report what works: rows of (route, engine, ok, detail). Nothing is stored."""
+        if base is not None:
+            await self._guard_watch_proxy(base)
         probe = (replace(base, id="_diagnose", engine="auto",
                          timeout_seconds=min(base.timeout_seconds, 20),
                          challenge_wait_seconds=min(base.challenge_wait_seconds, 8))
@@ -2093,6 +2122,7 @@ class Monitor:
 
     async def screenshot(self, w, url: str | None = None) -> bytes:
         """JPEG of what this watch looks at (or a specific URL), fetched the way the watch is."""
+        await self._guard_watch_proxy(w)
         target = await self._routed(w)
         page_url = url or w.page_url
         # Priority: subpage → whole page; region='page' → whole page; else use the watch selector.
@@ -2686,6 +2716,8 @@ class Monitor:
         return zip_path
 
     def _backup_targets(self) -> list[str]:
+        if self.store.user_count() > 0:
+            return self._superadmin_ids()
         admins = [str(x) for x in self.store.admin_ids() if str(x)]
         if not admins:
             admins = [str(x) for x in (self.config.telegram.admin_ids or []) if str(x)]
@@ -2705,6 +2737,30 @@ class Monitor:
         ).encode("utf-8")
         return f"watches-{stamp}.json", body, len(specs)
 
+    @staticmethod
+    def _sanitize_external_backup_copy(src_db: Path) -> Path:
+        """Copy an externally-supplied backup DB to a temp file and strip miniapp_secret with secure_delete."""
+        import sqlite3
+        import tempfile
+
+        fd, tmp_name = tempfile.mkstemp(prefix="wm-tg-backup-", suffix=".db", dir=str(src_db.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            shutil.copy2(src_db, tmp_path)
+            conn = sqlite3.connect(str(tmp_path))
+            try:
+                conn.execute("PRAGMA journal_mode=DELETE")
+                conn.execute("PRAGMA secure_delete=ON")
+                conn.execute("DELETE FROM settings WHERE key = 'miniapp_secret'")
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        return tmp_path
+
     async def send_telegram_backup(self, target_db=None, chat_ids: list[str] | None = None,
                                    *, silent: bool = True) -> bool:
         """Send a compressed SQLite backup (.db.zip) plus lightweight watches export.json to Telegram admins."""
@@ -2713,46 +2769,62 @@ class Monitor:
         recipients = chat_ids or self._backup_targets()
         if not recipients:
             return False
+        temp_sanitized: Path | None = None
         if target_db is None:
-            target_db = await asyncio.to_thread(self.store.backup, self.config.data_dir / "backups", BACKUP_KEEP)
-        if target_db is None:
-            return False
-        zip_path = await asyncio.to_thread(self._compress_backup_db, target_db, BACKUP_KEEP)
-        zip_size = zip_path.stat().st_size
-        export_name, export_bytes, watch_count = self._export_watches_bundle()
-        sent_any = False
-        for chat_id in recipients:
-            try:
-                if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
-                    zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
-                    size_mb = zip_size / (1024 * 1024)
+            target_db = await asyncio.to_thread(
+                self.store.backup, self.config.data_dir / "backups", BACKUP_KEEP, strip_master_secret=True
+            )
+            if target_db is None:
+                return False
+            db_to_zip = target_db
+        else:
+            temp_sanitized = await asyncio.to_thread(self._sanitize_external_backup_copy, Path(target_db))
+            db_to_zip = temp_sanitized
+        try:
+            zip_path = await asyncio.to_thread(self._compress_backup_db, db_to_zip, BACKUP_KEEP)
+        finally:
+            if temp_sanitized is not None:
+                temp_sanitized.unlink(missing_ok=True)
+        try:
+            zip_size = zip_path.stat().st_size
+            export_name, export_bytes, watch_count = self._export_watches_bundle()
+            sent_any = False
+            for chat_id in recipients:
+                try:
+                    if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
+                        async with self._heavy_upload_sem:
+                            zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
+                            size_mb = zip_size / (1024 * 1024)
+                            await self.notifier.send_document(
+                                chat_id,
+                                zip_path.name,
+                                zip_bytes,
+                                f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
+                                silent=silent,
+                                content_type="application/zip",
+                            )
+                    else:
+                        await self.notifier.send_text(
+                            chat_id,
+                            f"⚠️ حجم پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{zip_size / (1024 * 1024):.1f}')} مگابایت) "
+                            "بیشتر از سقف ارسال ربات تلگرام است؛ فایل سبک سایت‌ها ارسال می‌شود.",
+                            silent=silent,
+                        )
                     await self.notifier.send_document(
                         chat_id,
-                        zip_path.name,
-                        zip_bytes,
-                        f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
+                        export_name,
+                        export_bytes,
+                        f"💾 پشتیبان سبک {fa_digits(watch_count)} سایت (JSON). برای بازگردانی، همین فایل را برای ربات بفرستید.",
                         silent=silent,
-                        content_type="application/zip",
+                        content_type="application/json",
                     )
-                else:
-                    await self.notifier.send_text(
-                        chat_id,
-                        f"⚠️ حجم پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{zip_size / (1024 * 1024):.1f}')} مگابایت) "
-                        "بیشتر از سقف ارسال ربات تلگرام است؛ فایل سبک سایت‌ها ارسال می‌شود.",
-                        silent=silent,
-                    )
-                await self.notifier.send_document(
-                    chat_id,
-                    export_name,
-                    export_bytes,
-                    f"💾 پشتیبان سبک {fa_digits(watch_count)} سایت (JSON). برای بازگردانی، همین فایل را برای ربات بفرستید.",
-                    silent=silent,
-                    content_type="application/json",
-                )
-                sent_any = True
-            except Exception as exc:
-                log.warning("Telegram backup delivery to %s failed: %s", chat_id, exc)
-        return sent_any
+                    sent_any = True
+                except Exception as exc:
+                    log.warning("Telegram backup delivery to %s failed: %s", chat_id, exc)
+            return sent_any
+        finally:
+            if temp_sanitized is not None:
+                zip_path.unlink(missing_ok=True)
 
     async def _maybe_backup(self, now: float) -> None:
         """One copy of monitor.db per day: sites added from the Telegram panel exist only in that file."""

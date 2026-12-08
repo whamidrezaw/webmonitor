@@ -44,6 +44,8 @@ tar -cf "$OUT" \
   --exclude='*.log' \
   --exclude='.venv' \
   --exclude='monitor-config.json' \
+  --exclude='.env' \
+  --exclude='.env.*' \
   --transform 's,^,monitor/,' \
   webmonitor monitor_system.py requirements.txt README.md tests deploy monitor-config.example.json
 

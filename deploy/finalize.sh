@@ -11,7 +11,8 @@ echo "==> Packing the current running code + tests + deploy"
 tar -czf "$OUT" \
   -C "$APP_DIR" \
   --exclude='data' --exclude='venv' --exclude='.cache' --exclude='__pycache__' \
-  webmonitor monitor_system.py requirements.txt monitor-config.json README.md tests deploy
+  --exclude='monitor-config.json' --exclude='.env' --exclude='.env.*' \
+  webmonitor monitor_system.py requirements.txt README.md tests deploy
 
 echo "==> Backup: $OUT"
 echo "==> Size: $(du -h "$OUT" | cut -f1)"

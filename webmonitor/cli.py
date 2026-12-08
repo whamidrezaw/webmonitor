@@ -374,6 +374,8 @@ def cmd_package(config, args) -> int:
             for file in files:
                 if "__pycache__" in file.parts or file.suffix == ".pyc":
                     continue
+                if file.name == ".env" or file.name.startswith(".env."):
+                    continue
                 arcname = file.relative_to(root).as_posix()
                 if redact and arcname == "monitor-config.json":
                     archive.writestr(arcname, _redacted_config_bytes(file))

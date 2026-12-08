@@ -43,7 +43,7 @@ from .registry import default_crawl
 from .tenants import (
     ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
     USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
-    verify_and_bind_channel,
+    validate_tenant_proxy, verify_and_bind_channel,
 )
 from .util import (
     esc, esc_attr, fa_datetime, fa_digits, fa_elapsed, fa_number, format_short, format_ts, human_duration, truncate,
@@ -439,7 +439,8 @@ class AdminBot:
                 ok = True
                 break
         if not ok and net_err:
-            if uid in set(self.m.store.admin_ids()):
+            row = self.m.store.get_user(uid)
+            if row is not None and str(row["role"] or "") == "superadmin" and str(row["status"] or "") == "active":
                 return True
             return False
         if not ok:
@@ -1104,7 +1105,12 @@ class AdminBot:
                 self.m.store.set_setting(f"tip:noisy:{record.id}", "off")
             await ctx.ack("👌 باشد؛ برای این سایت دیگر پیشنهاد داده نمی‌شود.")
         elif action == "ak":
-            stopped = self.m.ack_alarm(key) if key is not None else False
+            actor = self._actor(uid)
+            is_sa = bool(actor is not None and actor.is_superadmin) if actor is not None else self._use_legacy_scope(uid)
+            stopped = self.m.ack_alarm(key, owner_id=uid, is_superadmin=is_sa) if key is not None else False
+            if not stopped and key is not None and key in getattr(self.m, "_alarms", {}):
+                await ctx.ack("⛔ این هشدار متعلق به شما نیست.", alert=True)
+                return
             await ctx.ack("✅ هشدار قطع شد" if stopped else "هشدار قبلاً تمام شده بود")
             await self._show(chat_id, "✅ <b>هشدار قطع شد.</b> موفق باشید!", None, mid)
         elif action == "an":
@@ -1169,6 +1175,7 @@ class AdminBot:
                     actor, spec, is_new=False,
                     system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                 )
+                await validate_tenant_proxy(actor, spec.get("proxy"))
             except QuotaError as exc:
                 await self.tg.send_text(chat_id, f"⚠️ {esc(str(exc))}")
                 return None
@@ -1620,19 +1627,20 @@ class AdminBot:
                     reply_markup=kbn([("📄 کارت سایت", f"c:{key}")]),
                 )
                 return
-            data = archive.path.read_bytes()
             caption = (
                 f"📦 <b>آرشیو کامل «{esc(truncate(record.label, 80))}»</b>\n"
                 f"📂 {fa_digits(archive.page_count)} صفحه و زیرصفحه · 🕒 {archive.exported_at}"
             )
             try:
-                await self.tg.send_document(
-                    chat_id,
-                    archive.filename,
-                    data,
-                    caption,
-                    content_type="application/zip",
-                )
+                async with self.m._heavy_upload_sem:
+                    data = await asyncio.to_thread(archive.path.read_bytes)
+                    await self.tg.send_document(
+                        chat_id,
+                        archive.filename,
+                        data,
+                        caption,
+                        content_type="application/zip",
+                    )
             except NotifyError as exc:
                 await self.tg.send_text(chat_id, f"⚠️ ارسال فایل آرشیو ناموفق بود: {esc(str(exc))}")
         finally:
@@ -1913,6 +1921,16 @@ class AdminBot:
             return
         fields = {"route": "fallback" if route == "fallback" else None}
         if engine in ENGINE_ORDER and record.watch.engine == "auto":
+            actor = self._actor(self._owner(chat_id))
+            if actor is not None:
+                try:
+                    enforce_watch_limits(
+                        actor, dict(record.spec, engine=engine), is_new=False,
+                        system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
+                    )
+                except QuotaError as exc:
+                    await self.tg.send_text(chat_id, f"⚠️ {esc(str(exc))}")
+                    return
             fields["engine"] = engine
         self.m.store.update_watch(record.id, **fields)
         self.m.trigger(record.id)
@@ -2492,6 +2510,7 @@ class AdminBot:
                             current_watch_count=self.m.store.count_watches(uid),
                             system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
+                        await validate_tenant_proxy(actor, spec.get("proxy"))
                     record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
                     await self.m.apply_watch(record.watch)
             except (ConfigError, QuotaError) as exc:
@@ -2539,11 +2558,19 @@ class AdminBot:
                 result.append(record)
         return result
 
-    async def _analyze(self, url: str, proxy=None) -> Analysis:
+    async def _analyze(self, url: str, proxy=None, *, allow_browser: bool = True) -> Analysis:
         try:
             return await asyncio.wait_for(
-                analyze(self.m.config, url, http=self.m.http, browser=self.m.browser, impersonate=self.m.impersonate,
-                        proxy=proxy), timeout=150)
+                analyze(
+                    self.m.config,
+                    url,
+                    http=self.m.http,
+                    browser=(self.m.browser if allow_browser else None),
+                    impersonate=self.m.impersonate,
+                    proxy=proxy,
+                ),
+                timeout=150,
+            )
         except asyncio.TimeoutError:
             return Analysis(url=url, error="بررسی صفحه بیش از حد طول کشید")
 
@@ -2576,9 +2603,11 @@ class AdminBot:
         mid = await self._show(chat_id, progress, cancel_kb, edit)
         record = self._record(edit_key) if edit_key is not None else None
         own_proxy = record.watch.proxy if record is not None and record.watch is not None else None
+        actor = self._actor(uid)
+        allow_browser = True if actor is None else actor.effective_limits().allow_browser
         op_task = self._enter_slow_op(uid)
         try:
-            analysis = await self._analyze(url, own_proxy)
+            analysis = await self._analyze(url, own_proxy, allow_browser=allow_browser)
             direct = analysis
             if not self._usable(analysis) and own_proxy is None and self.m.config.global_proxy is None:
                 fallback = await self.m.fallback_proxy()
@@ -2586,7 +2615,7 @@ class AdminBot:
                     reason = "مسدود است" if analysis.blocked or _error_kind(analysis.error) == "blocked" else "ناموفق بود"
                     await self._show(chat_id, f"🛡 <b>دسترسی مستقیم {reason}</b>\nتلاش از طریق پروکسی پشتیبان…\n"
                                               f"🔗 {esc(truncate(url, 90))}", cancel_kb, mid)
-                    proxied = await self._analyze(url, fallback)
+                    proxied = await self._analyze(url, fallback, allow_browser=allow_browser)
                     if self._usable(proxied):
                         analysis = proxied
                     else:

@@ -33,6 +33,8 @@ FRAME_INTERVAL = 1.2               # seconds between MJPEG frames
 MIN_CAPTURE_INTERVAL = 0.45        # reuse recent frame across concurrent viewers
 MAX_STREAMS_PER_SESSION = 2        # guard Chromium from multiple open stream tabs
 MAX_FRAME_BYTES = 4 * 1024 * 1024  # guard against runaway pages
+MAX_CONCURRENT_SESSIONS = 2        # aligned with BrowserFetcher._challenge_sem for 1536M RAM
+MAX_SESSIONS_PER_OWNER = 1         # prevent a single tenant from holding all challenge slots
 RATE_LIMIT_WINDOW = 60.0           # seconds for invalid-token window
 RATE_LIMIT_MAX_FAILURES = 20       # max invalid token lookups per IP per minute
 _CSP_HEADER = (
@@ -118,6 +120,7 @@ class ChallengeManager:
         self._public_base: str | None = None  # set by engine when known
         self._pending_watchers: dict[str, asyncio.Future] = {}
         self._expiring: set[str] = set()
+        self._bg_tasks: set[asyncio.Task] = set()
         self._route_installers: list[Callable[[web.Application], None]] = []
         self.health_provider: Callable[[], dict] | None = None  # set by the engine (see health.py)
 
@@ -224,6 +227,9 @@ class ChallengeManager:
         # Cancel any live sessions cleanly.
         for token in list(self._sessions):
             await self.cancel(token, notify=False)
+        if self._bg_tasks:
+            await asyncio.gather(*list(self._bg_tasks), return_exceptions=True)
+            self._bg_tasks.clear()
         self._pending_watchers.clear()
         self._failed_lookups.clear()
         if self._runner is not None:
@@ -236,11 +242,60 @@ class ChallengeManager:
     def new_token(self) -> str:
         return secrets.token_hex(16)  # 32 hex chars
 
+    def _evict_session(self, token: str) -> asyncio.Task | None:
+        session = self._sessions.pop(token, None)
+        if session is None:
+            return None
+        fut = self._pending_watchers.pop(token, None)
+        if fut is not None and not fut.done():
+            fut.set_result("cancelled")
+        if session.cancel_fn is not None:
+            try:
+                task = asyncio.get_running_loop().create_task(session.cancel_fn())
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
+                return task
+            except RuntimeError:
+                pass
+        return None
+
+    def _enforce_caps(self, *, owner_id: str = "") -> list[asyncio.Task]:
+        tasks: list[asyncio.Task] = []
+        for tok, sess in list(self._sessions.items()):
+            if sess.expired:
+                t = self._evict_session(tok)
+                if t is not None:
+                    tasks.append(t)
+        owner_s = str(owner_id or "").strip()
+        if owner_s:
+            while sum(1 for s in self._sessions.values() if s.owner_id == owner_s) >= MAX_SESSIONS_PER_OWNER:
+                oldest_tok = min(
+                    (tok for tok, s in self._sessions.items() if s.owner_id == owner_s),
+                    key=lambda t: self._sessions[t].created_at,
+                )
+                t = self._evict_session(oldest_tok)
+                if t is not None:
+                    tasks.append(t)
+        while len(self._sessions) >= MAX_CONCURRENT_SESSIONS:
+            oldest_tok = min(self._sessions, key=lambda t: self._sessions[t].created_at)
+            t = self._evict_session(oldest_tok)
+            if t is not None:
+                tasks.append(t)
+        return tasks
+
+    async def make_room(self, *, owner_id: str = "") -> None:
+        """Evict expired/excess challenge sessions and await their cleanup before opening a new browser context."""
+        tasks = self._enforce_caps(owner_id=owner_id)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     def create(self, *, watch_id: str, watch_label: str, url: str, owner_id: str = "") -> ChallengeSession:
+        owner_s = str(owner_id or "").strip()
+        self._enforce_caps(owner_id=owner_s)
         token = self.new_token()
         session = ChallengeSession(
             token=token, watch_id=watch_id, watch_label=watch_label, url=url,
-            owner_id=str(owner_id or "").strip(), ttl=self.ttl_seconds,
+            owner_id=owner_s, ttl=self.ttl_seconds,
         )
         self._sessions[token] = session
         return session

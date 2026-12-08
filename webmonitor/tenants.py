@@ -7,7 +7,7 @@ import secrets
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .netguard import is_public_ip
+from .netguard import is_public_host_strict, is_public_ip
 from .util import fa_digits
 
 ROLES = ("superadmin", "user")
@@ -180,6 +180,17 @@ def generate_invite_code(prefix: str = "WM") -> str:
     return f"{prefix}-{raw[:4]}-{raw[4:]}"
 
 
+def _extract_proxy_host(proxy_value) -> str:
+    if isinstance(proxy_value, dict):
+        raw = str(proxy_value.get("server") or "").strip()
+    else:
+        raw = str(proxy_value or "").strip()
+    if not raw:
+        return ""
+    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
+    return (parsed.hostname or "").strip().lower().rstrip(".")
+
+
 def _is_private_or_loopback_proxy_host(proxy_value) -> bool:
     """Return True if a proxy URL/dict points to localhost or a non-public IP."""
     if isinstance(proxy_value, dict):
@@ -188,8 +199,7 @@ def _is_private_or_loopback_proxy_host(proxy_value) -> bool:
         raw = str(proxy_value or "").strip()
     if not raw:
         return False
-    parsed = urlsplit(raw if "://" in raw else f"http://{raw}")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    host = _extract_proxy_host(proxy_value)
     if not host:
         return True
     if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
@@ -198,7 +208,28 @@ def _is_private_or_loopback_proxy_host(proxy_value) -> bool:
         ip = ipaddress.ip_address(host)
     except ValueError:
         return False
-    return not is_public_ip(ip)
+    return not is_public_ip(str(ip))
+
+
+async def is_public_proxy_host(proxy_value) -> bool:
+    """Async fail-closed check: False if proxy is loopback/private, resolves to non-public IP, or fails DNS."""
+    if _is_private_or_loopback_proxy_host(proxy_value):
+        return False
+    host = _extract_proxy_host(proxy_value)
+    if not host:
+        return True
+    return await is_public_host_strict(host)
+
+
+async def validate_tenant_proxy(user: TenantUser | None, proxy_value) -> None:
+    """Raise ``QuotaError`` if a non-superadmin tenant proxy is private or fails fail-closed DNS check."""
+    has_proxy = bool(proxy_value and (not isinstance(proxy_value, dict) or proxy_value.get("server")))
+    if not has_proxy:
+        return
+    if user is not None and user.is_superadmin:
+        return
+    if not await is_public_proxy_host(proxy_value):
+        raise QuotaError("استفاده از پروکسی محلی، شبکهٔ داخلی یا دامنهٔ نامعتبر/غیرقابل‌تشخیص (DNS) مجاز نیست.")
 
 
 def check_watch_quota(user: TenantUser, current_watch_count: int) -> None:

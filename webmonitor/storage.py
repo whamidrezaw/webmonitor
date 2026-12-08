@@ -1261,7 +1261,7 @@ class Store:
                                     (now,)).fetchone()
         return max(0.0, now - row[0]) if row and row[0] is not None else 0.0
 
-    def backup(self, directory: Path, keep: int = 7) -> Path | None:
+    def backup(self, directory: Path, keep: int = 7, *, strip_master_secret: bool = False) -> Path | None:
         """Write a consistent copy of the database into ``directory`` and drop all but the newest ``keep``.
 
         Sites added from the Telegram panel exist only in this database, so a copy is the only way back after
@@ -1281,8 +1281,14 @@ class Store:
             raise
         finally:
             source.close()
+        should_strip = bool(strip_master_secret or os.environ.get("WEBMONITOR_MINIAPP_SECRET", "").strip())
         copy = sqlite3.connect(str(target))
         try:
+            if should_strip:
+                copy.execute("PRAGMA journal_mode=DELETE")
+                copy.execute("PRAGMA secure_delete=ON")
+                copy.execute("DELETE FROM settings WHERE key = 'miniapp_secret'")
+                copy.commit()
             verdict = copy.execute("PRAGMA quick_check(1)").fetchone()
         finally:
             copy.close()

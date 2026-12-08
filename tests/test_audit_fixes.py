@@ -917,14 +917,22 @@ class MiniAppBotAndEngineAuditTests(unittest.IsolatedAsyncioTestCase):
         self.monitor.registry.update(embassy_rec.key, dict(embassy_rec.spec, proxy=None))
         await self.monitor.apply_watch(self.monitor.registry.get(key=embassy_rec.key).watch)
 
-        # 4) AdminBot is_admin does not lock out known admin in store.admin_ids() on transient NotifyError
+        # 4) AdminBot is_admin fails closed for non-static legacy admins on transient NotifyError,
+        #    while preserving configured static admin_ids
         bot = AdminBot(self.monitor)
         bot.tg = fake_tg
         bot.cfg.chat_ids = ["-100999"]
-        fake_tg.call = mock.AsyncMock(side_effect=NotifyError("temporary network timeout"))
-        self.assertTrue(await bot.is_admin("777"))
-        self.assertFalse(await bot.is_admin("999999"))
-        self.assertNotIn("999999", bot._admin_cache)  # transient error must not cache False
+        orig_admin_ids = list(bot.cfg.admin_ids)
+        bot.cfg.admin_ids = ["888"]
+        try:
+            fake_tg.call = mock.AsyncMock(side_effect=NotifyError("temporary network timeout"))
+            self.assertTrue(await bot.is_admin("888"))
+            self.assertFalse(await bot.is_admin("777"))
+            self.assertFalse(await bot.is_admin("999999"))
+            self.assertNotIn("999999", bot._admin_cache)  # transient error must not cache False
+        finally:
+            bot.cfg.admin_ids = orig_admin_ids
+            fake_tg.call = mock.AsyncMock(return_value={"status": "administrator"})
 
         # 5) Non-blocking slow operation cancellation via op:cancel while check_now is in-flight
         slow_gate = asyncio.Event()
