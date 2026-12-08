@@ -1817,7 +1817,13 @@ class AdminBot:
             if spec.get("crawl"):
                 spec.pop("crawl")
             else:
-                spec["crawl"] = default_crawl(spec["url"])
+                crawl_spec = default_crawl(spec["url"])
+                actor = self._actor(record.owner_id or chat_id)
+                if actor is not None:
+                    cap = effective_subpage_cap(actor, self.m.store.get_system_subpage_hard_cap())
+                    if cap > 0:
+                        crawl_spec["max_pages"] = min(int(crawl_spec.get("max_pages", 100) or 100), cap)
+                spec["crawl"] = crawl_spec
         elif flag == "links":
             spec["track_links"] = not w.track_links
         elif flag == "silent":
@@ -3280,7 +3286,13 @@ class AdminBot:
             self.m.store.toggle_user_channel(uid, cid, not bool(ch["enabled"]))
             await self.show_channels(chat_id, uid, edit=edit)
         elif sub == "rm" and cid is not None:
+            ch = next((c for c in self.m.store.list_user_channels(uid) if int(c["id"]) == cid), None)
             removed = self.m.store.remove_user_channel(uid, cid)
+            if removed and ch is not None:
+                chat_id_str = str(ch["chat_id"])
+                for rec in self.m.registry.records(owner_id=uid):
+                    if rec.target_chat_id == chat_id_str:
+                        self.m.registry.update(rec.key, rec.spec, owner_id=uid, target_chat_id="")
             await ctx.ack("🗑 اتصال قطع شد" if removed else "❌ کانال یافت نشد")
             await self.show_channels(chat_id, uid, edit=edit)
         else:

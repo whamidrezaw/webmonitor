@@ -46,6 +46,7 @@ from .engine import DIGESTABLE, ENGINE_LABELS
 from .extract import ExtractError, detect_block, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
 from .health import build_health
+from .logfmt import redact_secrets
 from .miniapp_ui import MINIAPP_HTML as _MINIAPP_HTML
 from .registry import default_crawl
 from .report import render_document
@@ -895,10 +896,12 @@ class MiniApp:
         if record is None:
             return web.json_response({"ok": False, "error": "سایت پیدا نشد"}, status=404)
         now = time.time()
+        is_legacy = self._use_legacy_scope(uid, actor)
+        owner_filter = None if is_legacy else uid
         counts_24h = self.m.store.event_counts_since(now - 86400)
         page_counts = self.m.store.page_counts()
         site = self._serialize_site(record, now, counts_24h, page_counts)
-        events = [self._serialize_event(r) for r in self.m.store.recent_events(record.id, 25)]
+        events = [self._serialize_event(r) for r in self.m.store.recent_events(record.id, 25, owner_id=owner_filter)]
         subpages = []
         for row in self.m.store.page_summaries(record.id, 80):
             url = row["url"]
@@ -911,7 +914,6 @@ class MiniApp:
             })
         active_challenge = None
         if getattr(self.m, "challenge", None):
-            is_legacy = self._use_legacy_scope(uid, actor)
             for sess in (self.m.challenge.list_active() if is_legacy else self.m.challenge.list_active(owner_id=uid)):
                 if sess.watch_id == record.id:
                     active_challenge = {
@@ -926,7 +928,7 @@ class MiniApp:
             "events": events,
             "subpages": subpages,
             "challenge": active_challenge,
-            "activity_7d": self.m.store.daily_activity(7, watch_id=record.id, now=now),
+            "activity_7d": self.m.store.daily_activity(7, watch_id=record.id, now=now, owner_id=owner_filter),
         })
 
     async def handle_site_check(self, request: web.Request) -> web.Response:
@@ -1045,7 +1047,8 @@ class MiniApp:
             try:
                 image_bytes = await self.m.screenshot(record.watch)
             except Exception as exc:
-                return web.json_response({"ok": False, "error": str(exc)}, status=500)
+                log.warning("screenshot failed for %s: %s", record.id, redact_secrets(str(exc)))
+                return web.json_response({"ok": False, "error": "خطا در گرفتن تصویر صفحه؛ لطفاً دوباره تلاش کنید."}, status=500)
             digest = self.m._save_shot(record.id, image_bytes)
         taken_at = fa_datetime(time.time(), self.m.tz)
         sent_to_chat = False
@@ -1058,7 +1061,8 @@ class MiniApp:
                     await self.m.notifier.send_photo(target_chat, f"{record.id}.jpg", image_bytes, caption)
                     sent_to_chat = True
                 except Exception as exc:
-                    return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+                    log.warning("send_photo failed for %s: %s", record.id, redact_secrets(str(exc)))
+                    return web.json_response({"ok": False, "error": "ارسال به چت تلگرام ناموفق بود."}, status=502)
         dl_token = make_download_token(miniapp_secret(self.m.store), uid or "local", f"shot:{key}:{digest}")
         b64 = base64.b64encode(image_bytes).decode("ascii")
         return web.json_response({
@@ -1565,7 +1569,7 @@ class MiniApp:
                 {"ok": False, "error": "آدرس‌های داخلی یا خصوصی سرور قابل پایش نیستند"},
                 status=400,
             )
-        default_style = self.m.store.get_setting("default_report_style", "inline")
+        default_style = self._owner_setting(uid, actor, "default_report_style", "inline")
         style = str(data.get("report_style") or default_style)
         if style not in REPORT_STYLES:
             style = "inline"
@@ -2046,7 +2050,8 @@ class MiniApp:
                 content_type="text/html",
             )
         except Exception as exc:
-            return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+            log.warning("send_document (html) failed for %s: %s", event_id, redact_secrets(str(exc)))
+            return web.json_response({"ok": False, "error": "ارسال به چت تلگرام ناموفق بود."}, status=502)
         return web.json_response({"ok": True, "id": event_id, "filename": filename, "sent_to_chat": True})
 
     def _build_export_bundle(self, *, redact: bool = True, owner_id: str | None = None) -> tuple[str, dict, int]:
@@ -2126,7 +2131,8 @@ class MiniApp:
                 content_type="application/json",
             )
         except Exception as exc:
-            return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+            log.warning("send_document (export) failed for %s: %s", uid, redact_secrets(str(exc)))
+            return web.json_response({"ok": False, "error": "ارسال به چت تلگرام ناموفق بود."}, status=502)
         return web.json_response({"ok": True, "count": count, "filename": filename, "sent_to_chat": True})
 
     async def handle_site_archive(self, request: web.Request) -> web.Response:
@@ -2253,7 +2259,8 @@ class MiniApp:
                         content_type="application/zip",
                     )
             except Exception as exc:
-                return web.json_response({"ok": False, "error": f"ارسال به چت تلگرام ناموفق بود: {exc}"}, status=502)
+                log.warning("send_document (archive) failed for %s: %s", record.id, redact_secrets(str(exc)))
+                return web.json_response({"ok": False, "error": "ارسال به چت تلگرام ناموفق بود."}, status=502)
             return web.json_response({
                 "ok": True,
                 "filename": archive.filename,
@@ -2370,7 +2377,8 @@ class MiniApp:
         try:
             frame = await self.m.challenge.capture_frame(sess)
         except Exception as exc:
-            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+            log.warning("challenge capture_frame failed: %s", redact_secrets(str(exc)))
+            return web.json_response({"ok": False, "error": "خطا در دریافت تصویر چالش."}, status=500)
         b64 = base64.b64encode(frame).decode("ascii")
         return web.json_response({
             "ok": True,
@@ -2524,8 +2532,9 @@ class MiniApp:
                 ch["chat_id"], "🧪 <b>پیام تست از مینی‌اپ مانیتور</b>\nاتصال این کانال برقرار و سالم است ✅"
             )
         except Exception as exc:
-            self.m.store.mark_channel_error(ch["chat_id"], str(exc))
-            return web.json_response({"ok": False, "error": f"ارسال ناموفق: {exc}"}, status=502)
+            self.m.store.mark_channel_error(ch["chat_id"], redact_secrets(str(exc)))
+            log.warning("channel test failed for %s: %s", ch["chat_id"], redact_secrets(str(exc)))
+            return web.json_response({"ok": False, "error": "ارسال پیام تست به کانال ناموفق بود."}, status=502)
         return web.json_response({"ok": True})
 
     async def handle_channel_toggle(self, request: web.Request) -> web.Response:
@@ -3143,7 +3152,8 @@ class MiniApp:
                 caption=f"✨ <b>{esc(truncate(row.get('title') or 'گزارش AI', 180))}</b>",
             )
         except Exception as exc:
-            return web.json_response({"ok": False, "error": f"ارسال فایل ناموفق بود: {exc}"}, status=502)
+            log.warning("send_document (ai) failed for %s: %s", aid, redact_secrets(str(exc)))
+            return web.json_response({"ok": False, "error": "ارسال فایل ناموفق بود."}, status=502)
         return web.json_response({"ok": True, "filename": filename})
 
     async def handle_ai_analysis_publish(self, request: web.Request) -> web.Response:
@@ -3195,8 +3205,10 @@ class MiniApp:
                         sent_chunks += 1
                         continue
                     except Exception as exc2:
-                        return web.json_response({"ok": False, "error": f"ارسال به کانال ناموفق بود: {exc2}"}, status=502)
-                return web.json_response({"ok": False, "error": f"ارسال به کانال ناموفق بود: {exc}"}, status=502)
+                        log.warning("send_text (ai publish plain) failed for %s: %s", dest_chat, redact_secrets(str(exc2)))
+                        return web.json_response({"ok": False, "error": "ارسال به کانال ناموفق بود."}, status=502)
+                log.warning("send_text (ai publish) failed for %s: %s", dest_chat, redact_secrets(str(exc)))
+                return web.json_response({"ok": False, "error": "ارسال به کانال ناموفق بود."}, status=502)
         return web.json_response({"ok": True, "chunks_sent": sent_chunks, "target": dest_chat})
 
 

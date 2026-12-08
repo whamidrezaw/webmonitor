@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import tzinfo
 from urllib.parse import urlsplit
 
-from .util import esc, esc_attr, fa_datetime, fa_digits, fa_number, find_keywords, human_duration, truncate
+from .util import clean_text, esc, esc_attr, fa_datetime, fa_digits, fa_number, find_keywords, human_duration, truncate
 
 MSG_LINE_LIMIT = 1800     # max chars of one changed line inside a Telegram message
 EXCERPT_LINES = 35        # lines shown for a newly discovered page
@@ -559,7 +559,7 @@ def _published(value: str, tz: tzinfo) -> str:
         try:
             dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
         except ValueError:
-            return value
+            return truncate(clean_text(value), 60)
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return fa_datetime(dt.timestamp(), tz)
