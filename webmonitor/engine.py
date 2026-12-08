@@ -40,7 +40,7 @@ from .notifier import (
 )
 from .registry import WatchRegistry
 from .storage import Store
-from .tenants import TenantUser, _is_private_or_loopback_proxy_host
+from .tenants import TenantUser, is_public_proxy_host
 from .util import (
     esc, fa_datetime, fa_digits, fa_elapsed, fa_number, find_keywords, human_duration, load_timezone, sha256_text,
     truncate,
@@ -1025,6 +1025,11 @@ class Monitor:
         user = self._tenant_user(owner_id)
         return True if user is None else user.is_superadmin
 
+    async def _guard_watch_proxy(self, w) -> None:
+        if w is not None and w.proxy is not None and not self._is_superadmin_watch(w):
+            if not await is_public_proxy_host(w.proxy.server):
+                raise FetchError("unsafe", f"proxy resolves to a non-public or unresolvable address ({w.proxy.server})")
+
     # ------------------------------------------------------------------ fetching
 
     async def _engine_chain(self, w, url: str, parse, *, conditional, wait_for: str, allow_switch: bool,
@@ -1070,8 +1075,7 @@ class Monitor:
         hides its content, and stick with the first engine that works. When a site blocks this server's
         IP itself, retry through the fallback proxy (Cloudflare WARP) and keep using the route that works."""
         w = self._prepare_watch(w)
-        if not self._is_superadmin_watch(w) and w.proxy is not None and _is_private_or_loopback_proxy_host(w.proxy.server):
-            w = replace(w, proxy=None)
+        await self._guard_watch_proxy(w)
         fallback = await self.fallback_proxy() if self._may_reroute(w) else None
         current = self.route_of(w)
         routes = ["direct"]
@@ -1164,6 +1168,7 @@ class Monitor:
 
         # Open a live browser context for the admin.
         try:
+            await self._guard_watch_proxy(w)
             cb = await self.browser.open_challenge(url, replace(w, persist_session=True))
         except Exception as exc:
             log.warning("[%s] could not open challenge browser: %s", w.id, exc)
@@ -2052,6 +2057,8 @@ class Monitor:
     async def diagnose(self, url: str, base=None) -> list[tuple[str, str, bool, str]]:
         """Try every fetch engine on ``url`` from this machine — directly and through the fallback proxy —
         and report what works: rows of (route, engine, ok, detail). Nothing is stored."""
+        if base is not None:
+            await self._guard_watch_proxy(base)
         probe = (replace(base, id="_diagnose", engine="auto",
                          timeout_seconds=min(base.timeout_seconds, 20),
                          challenge_wait_seconds=min(base.challenge_wait_seconds, 8))
@@ -2093,6 +2100,7 @@ class Monitor:
 
     async def screenshot(self, w, url: str | None = None) -> bytes:
         """JPEG of what this watch looks at (or a specific URL), fetched the way the watch is."""
+        await self._guard_watch_proxy(w)
         target = await self._routed(w)
         page_url = url or w.page_url
         # Priority: subpage → whole page; region='page' → whole page; else use the watch selector.

@@ -40,29 +40,64 @@ class BlockedAddress(OSError):
     """Raised by the resolver when a name resolves to a non-public address."""
 
 
+_NAT64_NETWORKS = (
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
+
+
 def is_public_ip(address: str) -> bool:
-    """True for a globally routable address; False for loopback, private, link-local, ... or garbage."""
+    """True for a globally routable address; False for loopback, private, link-local, NAT64, or garbage."""
     try:
         ip = ipaddress.ip_address(str(address).split("%", 1)[0])
     except ValueError:
+        return False
+    if any(ip in net for net in _NAT64_NETWORKS):
         return False
     mapped = getattr(ip, "ipv4_mapped", None)  # ::ffff:127.0.0.1 is loopback, whatever the IPv6 wrapper says
     return (mapped or ip).is_global
 
 
+async def resolve_public_ips(host: str) -> list[str]:
+    """Resolve ``host`` and return deduplicated public IPs; raise ``OSError`` on DNS failure or ``UnsafeTarget`` on non-public IP."""
+    clean = (host or "").strip()
+    if not clean:
+        raise UnsafeTarget("empty host")
+    infos = await asyncio.get_running_loop().getaddrinfo(clean, None)
+    ips: list[str] = []
+    for info in infos:
+        raw = str(info[4][0]).split("%", 1)[0]
+        try:
+            ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if not is_public_ip(raw):
+            raise UnsafeTarget(f"host resolves to a non-public address ({clean} -> {raw})")
+        if raw not in ips:
+            ips.append(raw)
+    if not ips:
+        raise OSError(f"host {clean!r} resolved to no IP addresses")
+    ips.sort(key=lambda a: 1 if ":" in a else 0)
+    return ips
+
+
+async def is_public_host_strict(host: str) -> bool:
+    """Fail-closed host check for registration/proxy validation: False on non-public IP OR DNS failure."""
+    try:
+        await resolve_public_ips(host)
+    except (OSError, UnsafeTarget):
+        return False
+    return True
+
+
 async def is_public_host(host: str) -> bool:
     """False for loopback / private / link-local addresses (protects the server's internal network)."""
     try:
-        infos = await asyncio.get_running_loop().getaddrinfo(host, None)
+        await resolve_public_ips(host)
     except OSError:
-        return True  # unresolvable: the fetch itself reports a clear error
-    for info in infos:
-        try:
-            ipaddress.ip_address(info[4][0].split("%", 1)[0])
-        except ValueError:
-            continue
-        if not is_public_ip(info[4][0]):
-            return False
+        return True  # unresolvable: the fetch itself reports a clear retryable error
+    except UnsafeTarget:
+        return False
     return True
 
 

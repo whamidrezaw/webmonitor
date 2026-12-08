@@ -48,6 +48,22 @@ class ConfigError(Exception):
     """Invalid configuration; the message is shown to the user as-is."""
 
 
+def _redact_proxy_value(value: Any) -> Any:
+    """Mask embedded proxy credentials before including a raw proxy value in ConfigError messages."""
+    if isinstance(value, str):
+        return re.sub(r"://[^/@\s]+@", "://***@", value.strip())
+    if isinstance(value, dict):
+        masked = dict(value)
+        if isinstance(masked.get("server"), str):
+            masked["server"] = re.sub(r"://[^/@\s]+@", "://***@", masked["server"].strip())
+        if masked.get("username"):
+            masked["username"] = "***"
+        if masked.get("password"):
+            masked["password"] = "***"  # noqa: S105
+        return masked
+    return value
+
+
 @dataclass
 class Proxy:
     server: str
@@ -92,7 +108,7 @@ class Proxy:
         except ValueError:
             pass
         raise ConfigError(
-            f"{where}: invalid proxy {value!r} — use \"http://user:pass@host:port\" "
+            f"{where}: invalid proxy {_redact_proxy_value(value)!r} — use \"http://user:pass@host:port\" "
             f"or {{\"server\": \"http://host:port\", \"username\": ..., \"password\": ...}}"
         )
 

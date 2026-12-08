@@ -50,7 +50,7 @@ from .report import render_document
 from .tenants import (
     ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
     USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
-    verify_and_bind_channel,
+    validate_tenant_proxy, verify_and_bind_channel,
 )
 from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
 
@@ -1210,6 +1210,7 @@ class MiniApp:
                     actor, spec, is_new=False,
                     system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                 )
+                await validate_tenant_proxy(actor, spec.get("proxy"))
             except QuotaError as exc:
                 return web.json_response({"ok": False, "error": str(exc)}, status=403)
         try:
@@ -1549,6 +1550,7 @@ class MiniApp:
                         current_watch_count=self.m.store.count_watches(uid),
                         system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                     )
+                    await validate_tenant_proxy(actor, spec.get("proxy"))
                 owner_arg = None if self._use_legacy_scope(uid, actor) else uid
                 record = self.m.registry.add(
                     spec, created_by=uid or "miniapp", owner_id=owner_arg, target_chat_id=target_chat_id
@@ -1693,6 +1695,7 @@ class MiniApp:
                         current_watch_count=self.m.store.count_watches(uid),
                         system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                     )
+                    await validate_tenant_proxy(actor, spec.get("proxy"))
                 owner_arg = None if self._use_legacy_scope(uid, actor) else uid
                 clone = self.m.registry.add(
                     spec, created_by=uid or "miniapp", owner_id=owner_arg, target_chat_id=record.target_chat_id
@@ -2207,6 +2210,7 @@ class MiniApp:
                             current_watch_count=self.m.store.count_watches(uid),
                             system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
+                        await validate_tenant_proxy(actor, clean_spec.get("proxy"))
                     owner_arg = None if self._use_legacy_scope(uid, actor) else uid
                     record = self.m.registry.add(clean_spec, created_by=uid or "miniapp", owner_id=owner_arg)
                     await self.m.apply_watch(record.watch)

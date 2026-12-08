@@ -43,7 +43,7 @@ from .registry import default_crawl
 from .tenants import (
     ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
     USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
-    verify_and_bind_channel,
+    validate_tenant_proxy, verify_and_bind_channel,
 )
 from .util import (
     esc, esc_attr, fa_datetime, fa_digits, fa_elapsed, fa_number, format_short, format_ts, human_duration, truncate,
@@ -1169,6 +1169,7 @@ class AdminBot:
                     actor, spec, is_new=False,
                     system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                 )
+                await validate_tenant_proxy(actor, spec.get("proxy"))
             except QuotaError as exc:
                 await self.tg.send_text(chat_id, f"⚠️ {esc(str(exc))}")
                 return None
@@ -2492,6 +2493,7 @@ class AdminBot:
                             current_watch_count=self.m.store.count_watches(uid),
                             system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
+                        await validate_tenant_proxy(actor, spec.get("proxy"))
                     record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
                     await self.m.apply_watch(record.watch)
             except (ConfigError, QuotaError) as exc:

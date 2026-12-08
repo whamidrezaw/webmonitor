@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import importlib.util
+import ipaddress
 import json
 import logging
 import os
@@ -30,7 +32,7 @@ import aiohttp
 from .extract import INTERSTITIALS, detect_block
 from .netguard import (
     MAX_REDIRECTS, REDIRECT_STATUSES, STRICT, BlockedAddress, GuardedResolver, UnsafeTarget,
-    ensure_public_browser_url, ensure_public_url, is_public_host, is_public_ip, redirect_url,
+    ensure_public_browser_url, ensure_public_url, is_public_host, is_public_ip, redirect_url, resolve_public_ips,
 )
 from .util import first_line
 
@@ -353,6 +355,27 @@ def _curl_error(exc: BaseException, timeout: float) -> FetchError:
     return FetchError("network", message)
 
 
+def _copy_cookies(src_cookies, dst_cookies) -> None:
+    """Copy cookies between curl_cffi sessions while preserving CookieJar domain/path/secure/expires."""
+    if src_cookies is None or dst_cookies is None:
+        return
+    src_jar = getattr(src_cookies, "jar", None)
+    dst_jar = getattr(dst_cookies, "jar", None)
+    if src_jar is not None and dst_jar is not None and hasattr(dst_jar, "set_cookie"):
+        for cookie in src_jar:
+            try:
+                dst_jar.set_cookie(copy.copy(cookie))
+            except Exception:
+                pass
+        return
+    if hasattr(src_cookies, "items"):
+        for cname, cval in src_cookies.items():
+            try:
+                dst_cookies[str(cname)] = str(cval)
+            except Exception:
+                pass
+
+
 class ImpersonateFetcher:
     """HTTP with a real Chrome TLS/HTTP2 fingerprint (curl_cffi).
 
@@ -497,14 +520,47 @@ class ImpersonateFetcher:
         strict = await is_public_host(urlsplit(url).hostname or "")  # see HttpFetcher.fetch / netguard
         current = url
         resp = None
+        pinned_sessions: list = []
         try:
             for _hop in range(MAX_REDIRECTS + 1):
                 remaining = watch.timeout_seconds - (time.monotonic() - started)
                 if remaining <= 0:
                     raise FetchError("timeout", f"timed out after {watch.timeout_seconds:g}s")
-                resp = await session.request(method, current, headers=headers, timeout=remaining,
-                                             allow_redirects=False, verify=bool(watch.verify_ssl),
-                                             stream=True)
+                req_session = session
+                if strict and proxy is None:
+                    hop_parts = urlsplit(current)
+                    hop_host = (hop_parts.hostname or "").strip()
+                    hop_port = hop_parts.port or (443 if hop_parts.scheme == "https" else 80)
+                    try:
+                        resolved_ips = await resolve_public_ips(hop_host)
+                    except UnsafeTarget as exc:
+                        raise FetchError("unsafe", str(exc)) from None
+                    except OSError as exc:
+                        raise FetchError("network", f"could not resolve {hop_host}: {exc}") from None
+                    try:
+                        ipaddress.ip_address(hop_host)
+                        is_ip_literal = True
+                    except ValueError:
+                        is_ip_literal = False
+                    if not is_ip_literal:
+                        from curl_cffi import CurlOpt
+                        from curl_cffi.requests import AsyncSession
+                        formatted_ips = ",".join(f"[{ip}]" if ":" in ip else ip for ip in resolved_ips)
+                        pinned = AsyncSession(
+                            impersonate=self.target,
+                            proxy=None,
+                            max_clients=1,
+                            trust_env=False,
+                            curl_options={CurlOpt.RESOLVE: [f"{hop_host}:{hop_port}:{formatted_ips}"]},
+                        )
+                        _copy_cookies(getattr(session, "cookies", None), getattr(pinned, "cookies", None))
+                        pinned_sessions.append(pinned)
+                        req_session = pinned
+                resp = await req_session.request(method, current, headers=headers, timeout=remaining,
+                                                 allow_redirects=False, verify=bool(watch.verify_ssl),
+                                                 stream=True)
+                if req_session is not session:
+                    _copy_cookies(getattr(req_session, "cookies", None), getattr(session, "cookies", None))
                 if strict and proxy is None:
                     peer = getattr(resp, "primary_ip", "") or ""
                     if peer and not is_public_ip(peer):
@@ -560,6 +616,12 @@ class ImpersonateFetcher:
                     await resp.aclose()
                 except Exception:
                     pass
+            for pinned in pinned_sessions:
+                _copy_cookies(getattr(pinned, "cookies", None), getattr(session, "cookies", None))
+                try:
+                    await pinned.close()
+                except Exception:
+                    pass
         text = decode_body(body, content_type) if body and is_textual(content_type, body) else ""
         if status >= 400:
             raise _http_error(status, text)
@@ -587,9 +649,10 @@ class ChallengeBrowser:
         self.url = url
         self._closed = False
 
-    async def goto_and_settle(self) -> None:
+    async def goto_and_settle(self):
+        main = None
         try:
-            await self._page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
+            main = await self._page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
         except Exception:
             pass  # the page may be a challenge interstitial that blocks navigation
         # Let JS / CAPTCHA render before attempting auto-click and capturing first frame.
@@ -599,6 +662,7 @@ class ChallengeBrowser:
             await self._page.wait_for_timeout(1000)
         except Exception:
             pass
+        return main
 
     async def click_turnstile(self) -> bool:
         if self._closed:
@@ -939,18 +1003,33 @@ class BrowserFetcher:
             try:
                 if strict:
                     try:
-                        await ensure_public_browser_url(route.request.url)
+                        parts = urlsplit(route.request.url)
+                        scheme = (parts.scheme or "").lower()
+                        if scheme in ("about", "data", "blob"):
+                            pass
+                        elif scheme not in ("http", "https", "ws", "wss") or not parts.hostname:
+                            raise UnsafeTarget(f"browser request to an unsupported address ({route.request.url[:80]})")
+                        else:
+                            await resolve_public_ips(parts.hostname)
                     except UnsafeTarget as exc:
                         if not unsafe_box and route.request.is_navigation_request() and route.request.frame == page.main_frame:
                             unsafe_box.append(str(exc))
                         await route.abort("accessdenied")
                         return
+                    except OSError as exc:
+                        log.debug("browser route DNS guard failed for %s: %s", route.request.url, exc)
+                        await route.abort("failed")
+                        return
                 if block_resources and route.request.resource_type in BLOCKED_RESOURCES:
                     await route.abort()
                 else:
                     await route.continue_()
-            except Exception:  # page already closed, request already handled, ...
-                pass
+            except Exception as exc:
+                log.debug("browser route guard error for %s: %s", getattr(route.request, "url", "?"), exc)
+                try:
+                    await route.abort("failed")
+                except Exception:
+                    pass
 
         await context.route("**/*", _route_handler)
 
@@ -958,12 +1037,16 @@ class BrowserFetcher:
         if not strict:
             return
         await ensure_public_browser_url(page.url)
+        scheme = (urlsplit(page.url or "").scheme or "").lower()
+        if scheme in ("about", "data", "blob"):
+            return
         proxy = watch.proxy or self.config.global_proxy
         if proxy is None and main is not None and hasattr(main, "server_addr"):
             try:
                 addr = await main.server_addr()
-            except Exception:
-                addr = None
+            except Exception as exc:
+                log.debug("browser server_addr() unavailable for %s: %s", page.url, exc)
+                return
             ip = addr.get("ipAddress") if isinstance(addr, dict) else ""
             if ip and not is_public_ip(ip):
                 raise UnsafeTarget(f"the connection ended on a non-public address ({ip})")
@@ -1226,11 +1309,10 @@ class BrowserFetcher:
             await self._install_route_guard(context, page, strict=strict, block_resources=False,
                                             unsafe_box=unsafe_box)
             cb = ChallengeBrowser(self, context, page, watch, url)
-            await cb.goto_and_settle()
+            main = await cb.goto_and_settle()
             if unsafe_box:
                 raise FetchError("unsafe", unsafe_box[0])
-            if strict:
-                await ensure_public_browser_url(page.url)
+            await self._verify_main_response(main, page, watch, strict=strict)
             succeeded = True
             return cb
         except UnsafeTarget as exc:
