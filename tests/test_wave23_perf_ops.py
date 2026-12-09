@@ -189,3 +189,5 @@ class Wave23PerfOpsTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("client_max_body_size 16m;", script)
         self.assertIn("proxy_read_timeout 180s;", script)
         self.assertIn("proxy_send_timeout 180s;", script)
+        self.assertIn("location ^~ /app/static/", script)
+        self.assertIn("location ^~ /challenge/static/", script)
