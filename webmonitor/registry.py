@@ -180,6 +180,16 @@ class WatchRegistry:
             if self.store.get_spec(watch_id=candidate) is None:
                 return candidate
 
+    def resolve_import_id(self, spec: dict, *, owner_id: str | None = None) -> dict:
+        """Return a copy of `spec` whose `id` does not collide with another tenant's watch."""
+        out = dict(spec)
+        req_id = out.get("id")
+        if isinstance(req_id, str) and req_id and self.store.get_spec(watch_id=req_id) is not None:
+            if owner_id is None or self.get(watch_id=req_id, owner_id=owner_id) is not None:
+                raise ConfigError(f"a watch with id {req_id!r} already exists")
+            out["id"] = self.new_id(out.get("url", ""))
+        return out
+
     def add(self, spec: dict, created_by: str | None = None,
             *, owner_id: str | None = None, target_chat_id: str = "") -> WatchRecord:
         spec = dict(spec)

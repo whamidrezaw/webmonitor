@@ -1693,12 +1693,13 @@ async function downloadLiveShot(btnOrUrl, legacyFilename) {
         return;
       }
     }
-    const a = document.createElement("a");
-    a.href = absUrl;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    const headers = {};
+    if (tg && tg.initData) headers["X-Telegram-Init-Data"] = tg.initData;
+    if (urlToken) headers["X-Admin-Token"] = urlToken;
+    const res = await fetch(absUrl, {headers});
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    triggerBlobDownload(filename, blob, blob.type || "image/jpeg");
     haptic("success");
     toast("⬇️ دانلود فایل آغاز شد");
   } catch (e) {

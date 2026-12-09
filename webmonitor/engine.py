@@ -241,6 +241,8 @@ class Monitor:
         self._alarm_by_watch: dict[str, int] = {}
         self._alarm_seq = 0
         self._heavy_upload_sem = asyncio.Semaphore(2)
+        self._dispatch_lock = asyncio.Lock()
+        self._dispatch_sem = asyncio.Semaphore(4)
         self._crash_alerts: dict[str, float] = {}
         self._task_stats: dict[str, dict] = {}       # restarts per supervised task (see supervise)
         self._core_tasks: dict[str, asyncio.Task] = {}  # dispatch, housekeeping, heartbeat, bot
@@ -433,11 +435,11 @@ class Monitor:
         for task_name in (f"watch:{watch_id}", f"crawl:{watch_id}"):
             self._task_stats.pop(task_name, None)
             self._crash_alerts.pop(task_name, None)
+        if hasattr(self.impersonate, "close_watch"):
+            await self.impersonate.close_watch(watch_id)
         if forget_state:
             self.store.reset_watch(watch_id)
             clear_watch_cookies(self.config.data_dir, watch_id)
-        if hasattr(self.impersonate, "close_watch"):
-            await self.impersonate.close_watch(watch_id)
 
     # ------------------------------------------------------------------ scheduling
 
@@ -1509,14 +1511,17 @@ class Monitor:
         payload["ai_curated_model"] = res.model
         return (resolved_owner, ai_cfg, res)
 
-    def _save_curated_analysis_for_latest_event(self, w, url: str, curated_info) -> None:
+    def _save_curated_analysis_for_latest_event(self, w, url: str, curated_info, *, event_id: int | None = None) -> None:
         if not curated_info:
             return
         resolved_owner, ai_cfg, res = curated_info
         from .ai_gemini import ai_config_fingerprint
         try:
-            recent = self.store.recent_events(watch_id=w.id, limit=1, owner_id=resolved_owner)
-            ev_id = str(recent[0]["id"]) if recent else w.id
+            if event_id is not None:
+                ev_id = str(event_id)
+            else:
+                recent = self.store.recent_events(watch_id=w.id, limit=1, owner_id=resolved_owner)
+                ev_id = str(recent[0]["id"]) if recent else w.id
             fp = ai_config_fingerprint(ai_cfg, f"ev:{ev_id}")
             self.store.save_ai_analysis(
                 resolved_owner, "event", ev_id,
@@ -1528,8 +1533,8 @@ class Monitor:
                 truncated=res.truncated,
                 meta={"watch_id": w.id, "watch_label": w.label, "url": url or w.page_url, "auto": True},
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("[%s] failed to cache curated AI analysis: %s", w.id, exc)
 
     async def _apply_snapshot(self, w, url: str, prev, snap: Snapshot, result) -> str:
         if url == w.url or url in self._root_aliases(w):
@@ -1605,8 +1610,8 @@ class Monitor:
                 payload["screenshot_audience"] = getattr(w, "screenshot_audience", "channel")
         payload["deliver_mode"] = deliver_mode
         curated_info = await self._maybe_auto_curate_change(w, url, summary, payload, status, owner_id, kind="change")
-        self.store.record_page(w.id, url, changed=True, event=("change", summary, payload, status), **fields)
-        self._save_curated_analysis_for_latest_event(w, url, curated_info)
+        ev_id = self.store.record_page(w.id, url, changed=True, event=("change", summary, payload, status), **fields)
+        self._save_curated_analysis_for_latest_event(w, url, curated_info, event_id=ev_id)
         self._stats[w.id]["changes"] += 1
         self._outbox.set()
         if status == "pending":
@@ -2304,30 +2309,41 @@ class Monitor:
                 pass
 
     async def dispatch_pending(self) -> int:
-        """Deliver due events in order (per watch); cooldown watches get one digest per window."""
-        now = time.time()
-        groups: dict[str, list] = {}
-        for row in self.store.pending_events(now):
-            groups.setdefault(row["watch_id"], []).append(row)
-        delivered = 0
-        for watch_id, events in groups.items():
-            w = self._by_id.get(watch_id)
-            cooldown = w.cooldown_minutes * 60 if w else 0
-            if cooldown <= 0:
-                for event in events:
-                    if not await self._deliver([event], w):
-                        break
-                    delivered += 1
-                continue
-            for event in [e for e in events if e["kind"] not in DIGESTABLE]:
-                if not await self._deliver([event], w):
-                    break
-                delivered += 1
-            batch = [e for e in events if e["kind"] in DIGESTABLE]
-            last = self.store.watch_state(watch_id).get("last_notified") or 0
-            if batch and now - last >= cooldown and await self._deliver(batch, w):
-                delivered += len(batch)
-        return delivered
+        """Deliver due events in order (per watch); different watches run concurrently up to 4 workers."""
+        async with self._dispatch_lock:
+            now = time.time()
+            groups: dict[str, list] = {}
+            for row in self.store.pending_events(now):
+                groups.setdefault(row["watch_id"], []).append(row)
+            if not groups:
+                return 0
+
+            async def _deliver_group(watch_id: str, events: list) -> int:
+                async with self._dispatch_sem:
+                    count = 0
+                    try:
+                        w = self._by_id.get(watch_id)
+                        cooldown = w.cooldown_minutes * 60 if w else 0
+                        if cooldown <= 0:
+                            for event in events:
+                                if not await self._deliver([event], w):
+                                    break
+                                count += 1
+                            return count
+                        for event in [e for e in events if e["kind"] not in DIGESTABLE]:
+                            if not await self._deliver([event], w):
+                                break
+                            count += 1
+                        batch = [e for e in events if e["kind"] in DIGESTABLE]
+                        last = self.store.watch_state(watch_id).get("last_notified") or 0
+                        if batch and now - last >= cooldown and await self._deliver(batch, w):
+                            count += len(batch)
+                    except Exception:
+                        log.exception("[%s] unexpected error delivering pending events", watch_id)
+                    return count
+
+            results = await asyncio.gather(*(_deliver_group(wid, evs) for wid, evs in groups.items()))
+            return sum(results)
 
     def _targets(self, kind: str, w=None, *, owner_id: str | None = None) -> list[str]:
         """Route notifications per tenant owner/channel, keeping system alerts strictly to superadmins."""

@@ -473,9 +473,10 @@ class Store:
     def record_page(self, watch_id: str, url: str, *, kind: str = "page", digest: str | None = None,
                     snapshot: str | None = None, title: str | None = None, engine: str | None = None,
                     fingerprint: str | None = None, etag: str | None = None, last_modified: str | None = None,
-                    size: int | None = None, changed: bool = False, event: Event | None = None) -> None:
-        """Upsert a page snapshot and (atomically) queue its change event."""
+                    size: int | None = None, changed: bool = False, event: Event | None = None) -> int | None:
+        """Upsert a page snapshot and (atomically) queue its change event. Returns inserted event id if any."""
         now = time.time()
+        ev_id: int | None = None
         with self._lock, self.conn:
             self.conn.execute(
                 """
@@ -494,7 +495,8 @@ class Store:
                  now, now, now if changed else None, 1 if changed else 0),
             )
             if event is not None:
-                self._insert_event(watch_id, url, event)
+                ev_id = self._insert_event(watch_id, url, event)
+        return ev_id
 
     def touch_page(self, watch_id: str, url: str, etag: str | None = None, last_modified: str | None = None) -> None:
         with self._lock, self.conn:
@@ -1182,6 +1184,74 @@ class Store:
             updated = self.conn.execute("SELECT * FROM invite_codes WHERE code = ?", (clean,)).fetchone()
         return dict(updated)
 
+    def redeem_invite_for_user(
+        self,
+        code: str,
+        user_id: str,
+        *,
+        username: str = "",
+        name: str = "",
+        now: float | None = None,
+    ) -> tuple[dict, sqlite3.Row]:
+        """Atomically redeem an invite code and activate/create a pending/new user in one transaction."""
+        uid = str(user_id or "").strip()
+        if not uid:
+            raise ValueError("شناسه کاربر معتبر نیست.")
+        clean = str(code or "").strip().upper()
+        cur_ts = time.time() if now is None else float(now)
+        uname = str(username or "")
+        disp_name = str(name or "")
+        with self._lock, self.conn:
+            user_row = self.conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+            if user_row is not None:
+                cur_status = str(user_row["status"] or "")
+                if cur_status == "suspended":
+                    raise ValueError("حساب شما معلق شده است.")
+                if cur_status == "active":
+                    raise ValueError("حساب شما از قبل فعال است و نیازی به کد دعوت ندارد.")
+
+            row = self.conn.execute("SELECT * FROM invite_codes WHERE code = ?", (clean,)).fetchone()
+            if row is None:
+                raise ValueError("کد دعوت معتبر نیست.")
+            if row["expires_at"] is not None and cur_ts > float(row["expires_at"]):
+                raise ValueError("کد دعوت منقضی شده است.")
+            if int(row["used_count"]) >= int(row["max_uses"]):
+                raise ValueError("ظرفیت استفاده از این کد دعوت تکمیل شده است.")
+
+            from .tenants import PLANS
+            allowed_plans = {p for p in PLANS if p != "superadmin"}
+            plan = str(row["plan"] or "free")
+            if plan not in allowed_plans:
+                raise ValueError("پلن کد دعوت معتبر نیست.")
+
+            self.conn.execute(
+                "UPDATE invite_codes SET used_count = used_count + 1 WHERE code = ?", (clean,)
+            )
+            if user_row is None:
+                self.conn.execute(
+                    """
+                    INSERT INTO users (user_id, username, name, role, plan, status, created, last_seen)
+                    VALUES (?, ?, ?, 'user', ?, 'active', ?, ?)
+                    """,
+                    (uid, uname, disp_name, plan, cur_ts, cur_ts),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE users
+                    SET status = 'active',
+                        plan = ?,
+                        username = CASE WHEN ? != '' THEN ? ELSE username END,
+                        name = CASE WHEN ? != '' THEN ? ELSE name END,
+                        last_seen = ?
+                    WHERE user_id = ?
+                    """,
+                    (plan, uname, uname, disp_name, disp_name, cur_ts, uid),
+                )
+            updated_inv = self.conn.execute("SELECT * FROM invite_codes WHERE code = ?", (clean,)).fetchone()
+            updated_user = self.conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+        return dict(updated_inv), updated_user
+
     def migrate_to_multitenant(
         self,
         primary_owner_id: str,
@@ -1486,7 +1556,6 @@ class Store:
                     counts["channels_removed"] = max(0, cur_ch.rowcount or 0)
                     cur_us = self.conn.execute("DELETE FROM user_settings WHERE owner_id = ?", (scoped,))
                     counts["settings"] = max(0, cur_us.rowcount or 0)
-                    self.conn.execute("DELETE FROM ai_analyses WHERE owner_id = ?", (scoped,))
                     if disconnect_channels:
                         self.conn.execute(
                             "INSERT INTO user_settings (owner_id, key, value) VALUES (?, 'channels_disconnected', 'on') "

@@ -612,7 +612,7 @@ class AdminBot:
         code = argument.strip() if argument and argument.strip().lower() != "panel" else ""
         if code:
             try:
-                inv = self.m.store.redeem_invite_code(code)
+                self.m.store.redeem_invite_for_user(code, uid, username=username, name=name)
             except ValueError as exc:
                 await self.tg.send_text(
                     chat_id,
@@ -620,8 +620,6 @@ class AdminBot:
                     reply_markup=kb([("🎟 وارد کردن کد دعوت", "inv:ask")]),
                 )
                 return
-            plan = str(inv.get("plan") or "free")
-            self.m.store.upsert_user(uid, username=username, name=name, role="user", plan=plan, status="active")
             await self.welcome(chat_id, uid)
             return
 
@@ -724,15 +722,13 @@ class AdminBot:
 
     async def _redeem_pending_invite(self, chat_id: str, uid: str, code: str) -> None:
         try:
-            inv = self.m.store.redeem_invite_code(code)
+            self.m.store.redeem_invite_for_user(code, uid)
         except ValueError as exc:
             await self.tg.send_text(
                 chat_id, f"❌ {esc(str(exc))}",
                 reply_markup=kb([("🎟 تلاش مجدد با کد دعوت", "inv:ask")]),
             )
             return
-        plan = str(inv.get("plan") or "free")
-        self.m.store.update_user(uid, status="active", plan=plan)
         await self.welcome(chat_id, uid)
 
     def _command(self, text: str) -> tuple[str, str] | None:
@@ -1821,7 +1817,13 @@ class AdminBot:
             if spec.get("crawl"):
                 spec.pop("crawl")
             else:
-                spec["crawl"] = default_crawl(spec["url"])
+                crawl_spec = default_crawl(spec["url"])
+                actor = self._actor(record.owner_id or chat_id)
+                if actor is not None:
+                    cap = effective_subpage_cap(actor, self.m.store.get_system_subpage_hard_cap())
+                    if cap > 0:
+                        crawl_spec["max_pages"] = min(int(crawl_spec.get("max_pages", 100) or 100), cap)
+                spec["crawl"] = crawl_spec
         elif flag == "links":
             spec["track_links"] = not w.track_links
         elif flag == "silent":
@@ -2511,7 +2513,8 @@ class AdminBot:
                             system_subpage_hard_cap=self.m.store.get_system_subpage_hard_cap(),
                         )
                         await validate_tenant_proxy(actor, spec.get("proxy"))
-                    record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
+                    import_spec = self.m.registry.resolve_import_id(spec, owner_id=uid)
+                    record = self.m.registry.add(import_spec, created_by=uid, owner_id=uid)
                     await self.m.apply_watch(record.watch)
             except (ConfigError, QuotaError) as exc:
                 errors.append(str(exc))
@@ -2970,7 +2973,8 @@ class AdminBot:
                 if draft.edit_key is not None:
                     record = self.m.registry.update(draft.edit_key, spec, owner_id=uid)
                 else:
-                    record = self.m.registry.add(spec, created_by=uid, owner_id=uid)
+                    import_spec = self.m.registry.resolve_import_id(spec, owner_id=uid)
+                    record = self.m.registry.add(import_spec, created_by=uid, owner_id=uid)
                 fields = {}
                 if record.watch.engine == "auto":  # start with whatever worked during the analysis
                     fields["engine"] = draft.analysis.engine if draft.analysis.engine in ("impersonate", "browser") else None
@@ -3282,7 +3286,13 @@ class AdminBot:
             self.m.store.toggle_user_channel(uid, cid, not bool(ch["enabled"]))
             await self.show_channels(chat_id, uid, edit=edit)
         elif sub == "rm" and cid is not None:
+            ch = next((c for c in self.m.store.list_user_channels(uid) if int(c["id"]) == cid), None)
             removed = self.m.store.remove_user_channel(uid, cid)
+            if removed and ch is not None:
+                chat_id_str = str(ch["chat_id"])
+                for rec in self.m.registry.records(owner_id=uid):
+                    if rec.target_chat_id == chat_id_str:
+                        self.m.registry.update(rec.key, rec.spec, owner_id=uid, target_chat_id="")
             await ctx.ack("🗑 اتصال قطع شد" if removed else "❌ کانال یافت نشد")
             await self.show_channels(chat_id, uid, edit=edit)
         else:
