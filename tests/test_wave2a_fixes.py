@@ -3,19 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
-import aiohttp
 
 from webmonitor import analyzer
 from webmonitor.config import ConfigError, CrawlConfig, Proxy, Watch, parse_config
 from webmonitor.engine import DIGESTABLE, Monitor
-from webmonitor.extract import Snapshot, extract_headlines, page_snapshot, parse_html
+from webmonitor.extract import extract_headlines, page_snapshot, parse_html
 from webmonitor.fetchers import BrowserFetcher, FetchError, FetchResult, HttpFetcher, _atomic_write_bytes
 from webmonitor.netguard import GuardedResolver
 from webmonitor.storage import Store
@@ -191,7 +190,6 @@ class TestBug008AndData001002StorageAndCleanup(unittest.IsolatedAsyncioTestCase)
                 # DATA-001: partial backup file removed on VACUUM INTO failure
                 bdir = Path(td) / "backups"
                 bdir.mkdir(parents=True, exist_ok=True)
-                real_connect = sqlite3.connect
 
                 class FailingConn:
                     def execute(self, sql, params=()):
@@ -221,7 +219,7 @@ class TestBug010PingGuardedResolver(unittest.IsolatedAsyncioTestCase):
 
         class FakeResp:
             status = 200
-            headers: dict = {}
+            headers: ClassVar[dict] = {}
             url = "https://example.com/ping"
 
             async def __aenter__(self):

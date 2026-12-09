@@ -131,7 +131,7 @@ class Wave22FunctionalParityTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bug011_bot_toggle_crawl_clamps_max_pages_and_blocks_zero_cap(self):
         bot = AdminBot(self.monitor)
-        bot.tg = SimpleNamespace(send_text=AsyncMock(), edit_text=AsyncMock())
+        bot.tg = SimpleNamespace(send_text=AsyncMock(return_value={}), edit_text=AsyncMock(return_value={}))
         ctx = SimpleNamespace(ack=AsyncMock())
 
         # Case 1: cap == 0 (unlimited, e.g. superadmin) keeps default max_pages=100 without blocking
@@ -175,7 +175,7 @@ class Wave22FunctionalParityTests(unittest.IsolatedAsyncioTestCase):
         )
 
         bot = AdminBot(self.monitor)
-        bot.tg = SimpleNamespace(send_text=AsyncMock(), edit_text=AsyncMock())
+        bot.tg = SimpleNamespace(send_text=AsyncMock(return_value={}), edit_text=AsyncMock(return_value={}))
         ctx = SimpleNamespace(ack=AsyncMock())
         await bot.handle_channel_action(ctx, "2001", "2001", ["rm", str(cid_a)])
 

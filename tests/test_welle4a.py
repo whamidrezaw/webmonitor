@@ -635,8 +635,8 @@ class ChallengeDialogTests(BrowserCase):
 
 
 class ThemeTests(BrowserCase):
-    SELECTORS = [".badge.ok", ".badge.error", ".badge.warn", ".badge.paused", ".badge.info", ".card-title", ".card-times span",
-                 ".card-note.err", "header .btn.primary", ".fchip[aria-pressed=true]", ".fchip[aria-pressed=false]", ".health .txt small"]
+    SELECTORS = (".badge.ok", ".badge.error", ".badge.warn", ".badge.paused", ".badge.info", ".card-title", ".card-times span",
+                 ".card-note.err", "header .btn.primary", ".fchip[aria-pressed=true]", ".fchip[aria-pressed=false]", ".health .txt small")
 
     async def contrast(self, pg) -> dict:
         found = {}

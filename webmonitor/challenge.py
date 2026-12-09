@@ -221,7 +221,7 @@ class ChallengeManager:
             self._purge_task.cancel()
             try:
                 await self._purge_task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: S110
                 pass
             self._purge_task = None
         # Cancel any live sessions cleanly.
@@ -484,7 +484,7 @@ class ChallengeManager:
                 cur.active_streams -= 1
             try:
                 await response.write_eof()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
         return response
 

@@ -41,7 +41,7 @@ from .netguard import is_public_host  # noqa: F401 - also imported from here by 
 from .notifier import NotifyError, TelegramApiError, build_parts
 from .registry import default_crawl
 from .tenants import (
-    ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
+    ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, QuotaError, TenantUser,
     USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     validate_tenant_proxy, verify_and_bind_channel,
 )
@@ -1409,14 +1409,14 @@ class AdminBot:
                 when = fa_elapsed(time.time() - int(ts)) + " پیش"
                 route_label = {"direct": "مستقیم", "warp": "WARP", "custom-proxy": "پروکسی"}.get(route, route)
                 lines.append(f"🌐 IP فعلی: <code>{esc(ip)}</code> ({route_label}، {when})")
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("failed to parse cached exit IP %r: %s", cached, exc)
         try:
             eff = self.m._effective_timeout(w)
             if eff > w.timeout_seconds:
                 lines.append(f"🐢 timeout خودکار: {fa_digits(int(eff))}s (سایت کند است)")
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("failed to compute effective timeout for %s: %s", w.id, exc)
         if w.proxy:
             lines.append(f"🌐 پروکسی اختصاصی: <code>{esc(w.proxy.server)}</code>")
         elif self._routed(w):
@@ -2175,8 +2175,8 @@ class AdminBot:
                                              [("✅ حل شد (ذخیره کوکی)", f"ck:{token}:ok"), ("❌ لغو", f"cc:{token}")]),
                         )
                         return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("challenge cf capture failed for %s: %s", token, exc)
             await self._show(
                 chat_id,
                 "✅ کلیک خودکار امتحان شد. اگر صفحه باز شده است دکمهٔ «✅ حل شد» را بزنید.",
@@ -2203,8 +2203,8 @@ class AdminBot:
                                              [("✅ حل شد (ذخیره کوکی)", f"ck:{token}:ok"), ("❌ لغو", f"cc:{token}")]),
                         )
                         return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("challenge rf capture failed for %s: %s", token, exc)
             await self.tg.send_text(chat_id, "⚠️ امکان گرفتن عکس لحظه‌ای در حال حاضر وجود ندارد.")
         elif op in ("ok", "okf"):
             if op == "ok":
@@ -3008,8 +3008,8 @@ class AdminBot:
             return
         try:
             await self.tg.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("deleteMessage failed for %s/%s: %s", chat_id, message_id, exc)
 
     async def _handle_input(self, chat_id: str, uid: str, session: Session, text: str,
                             *, message_id: int | None = None) -> None:
@@ -3428,8 +3428,8 @@ class AdminBot:
                     f"🎉 <b>حساب شما روی پلن {plan.capitalize()} تأیید و فعال شد!</b>\n"
                     "برای شروع کار، دستور /panel را ارسال کنید.",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("failed to notify approved user %s: %s", target_uid, exc)
             await self.show_superadmin_user_detail(chat_id, target_uid, edit=edit)
         elif sub == "su" and len(args) > 1:
             target_uid = args[1]
@@ -3450,7 +3450,7 @@ class AdminBot:
             await ctx.ack()
             await self._show(
                 chat_id,
-                f"🛡 <b>سقف ایمنی زیرصفحهٔ کل سیستم</b>\n" + RULE + "\n"
+                "🛡 <b>سقف ایمنی زیرصفحهٔ کل سیستم</b>\n" + RULE + "\n"
                 f"مقدار فعلی: <b>{cur_txt}</b>\n\n"
                 f"عدد جدید را بین <code>0</code> (نامحدود مطلق) تا <code>{MAX_SYSTEM_SUBPAGE_HARD_CAP}</code> بفرستید:",
                 kb([("❌ انصراف", "sa:m")]),

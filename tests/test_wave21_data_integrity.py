@@ -133,8 +133,8 @@ class Wave21DataIntegrityTests(unittest.IsolatedAsyncioTestCase):
         # Tenant B also imports via Bot confirm_import with colliding id="shared-embassy"
         bot = AdminBot(self.monitor)
         bot.tg = SimpleNamespace(
-            send_text=AsyncMock(),
-            edit_text=AsyncMock(),
+            send_text=AsyncMock(return_value={}),
+            edit_text=AsyncMock(return_value={}),
         )
         bot._session("2002").pending_import = [
             {"id": "shared-embassy", "url": "https://example.net/b2", "label": "Site B2"},

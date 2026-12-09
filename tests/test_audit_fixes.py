@@ -25,12 +25,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from webmonitor import cli, netguard, report  # noqa: E402
-from webmonitor.analyzer import Analysis  # noqa: E402
 from webmonitor.bot import AdminBot, _Callback  # noqa: E402
 from webmonitor.challenge import ChallengeManager, RATE_LIMIT_MAX_FAILURES  # noqa: E402
 from webmonitor.config import ConfigError, parse_config  # noqa: E402
 from webmonitor.engine import Monitor  # noqa: E402
-from webmonitor.extract import Snapshot  # noqa: E402
+from webmonitor.notifier import NotifyError  # noqa: E402
 from webmonitor.fetchers import (  # noqa: E402
     FetchError,
     FetchResult,

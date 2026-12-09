@@ -371,14 +371,14 @@ def _copy_cookies(src_cookies, dst_cookies) -> None:
         for cookie in src_jar:
             try:
                 dst_jar.set_cookie(copy.copy(cookie))
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
         return
     if hasattr(src_cookies, "items"):
         for cname, cval in src_cookies.items():
             try:
                 dst_cookies[str(cname)] = str(cval)
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
 
 
@@ -433,7 +433,7 @@ class ImpersonateFetcher:
                     cookies = getattr(session, "cookies", None)
                     if cookies is not None and hasattr(cookies, "clear"):
                         cookies.clear()
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
             else:
                 self._load_cookies(session, watch)
@@ -512,7 +512,7 @@ class ImpersonateFetcher:
             if session is not None:
                 try:
                     await session.close()
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
 
     async def close(self) -> None:
@@ -522,7 +522,7 @@ class ImpersonateFetcher:
         for session in self._sessions.values():
             try:
                 await session.close()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
         self._sessions.clear()
         self._cookie_mtimes.clear()
@@ -593,7 +593,7 @@ class ImpersonateFetcher:
                     next_url = redirect_url(str(resp.url), location)
                     try:
                         await resp.aclose()
-                    except Exception:
+                    except Exception:  # noqa: S110
                         pass
                     resp = None
                     current = next_url
@@ -637,13 +637,13 @@ class ImpersonateFetcher:
             if resp is not None:
                 try:
                     await resp.aclose()
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
             for pinned in pinned_sessions:
                 _copy_cookies(getattr(pinned, "cookies", None), getattr(session, "cookies", None))
                 try:
                     await pinned.close()
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
         text = decode_body(body, content_type) if body and is_textual(content_type, body) else ""
         if status >= 400:
@@ -676,14 +676,14 @@ class ChallengeBrowser:
         main = None
         try:
             main = await self._page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-        except Exception:
+        except Exception:  # noqa: S110
             pass  # the page may be a challenge interstitial that blocks navigation
         # Let JS / CAPTCHA render before attempting auto-click and capturing first frame.
         try:
             await self._page.wait_for_timeout(1200)
             await self._fetcher._try_solve_interstitial(self._page)
             await self._page.wait_for_timeout(1000)
-        except Exception:
+        except Exception:  # noqa: S110
             pass
         return main
 
@@ -748,7 +748,7 @@ class ChallengeBrowser:
         try:
             if self._context is not None:
                 await self._context.close()
-        except Exception:
+        except Exception:  # noqa: S110
             pass
         finally:
             if getattr(self._fetcher, "_active", 0) > 0:
@@ -1051,7 +1051,7 @@ class BrowserFetcher:
                 log.debug("browser route guard error for %s: %s", getattr(route.request, "url", "?"), exc)
                 try:
                     await route.abort("failed")
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
 
         await context.route("**/*", _route_handler)
@@ -1192,8 +1192,8 @@ class BrowserFetcher:
                 try:
                     if response.request.resource_type == "document" and response.frame == page.main_frame:
                         last["response"] = response
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("on_response inspection failed: %s", exc)
 
             page.on("response", on_response)
             try:
@@ -1226,7 +1226,7 @@ class BrowserFetcher:
             if context is not None:
                 try:
                     await context.close()
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
 
     async def screenshot(self, url: str, watch, *, selector: str = "", max_height: int = 3600) -> bytes:
@@ -1267,7 +1267,7 @@ class BrowserFetcher:
                 await self._verify_main_response(main, page, watch, strict=strict)
                 try:
                     await page.wait_for_load_state("load", timeout=8000)
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
                 clip = None
                 if selector:
@@ -1291,7 +1291,7 @@ class BrowserFetcher:
                 if context is not None:
                     try:
                         await context.close()
-                    except Exception:
+                    except Exception:  # noqa: S110
                         pass
 
     async def open_challenge(self, url: str, watch) -> ChallengeBrowser:
@@ -1348,7 +1348,7 @@ class BrowserFetcher:
                     try:
                         if context is not None:
                             await context.close()
-                    except Exception:
+                    except Exception:  # noqa: S110
                         pass
                     finally:
                         if counted:
@@ -1370,15 +1370,15 @@ class BrowserFetcher:
             parsed = json.loads(state.decode("utf-8"))
             if isinstance(parsed, dict) and isinstance(parsed.get("cookies"), list):
                 _sync_impersonate_cookies(self.config.data_dir, watch.id, parsed["cookies"])
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("sync impersonate cookies failed for %s: %s", watch.id, exc)
 
     async def _try_solve_interstitial(self, page, *, force_Fallback_click: bool = False) -> bool:
         """Attempt to automatically click Cloudflare Turnstile / interstitial checkboxes."""
         clicked = False
         try:
             await page.mouse.move(220, 260, steps=4)
-        except Exception:
+        except Exception:  # noqa: S110
             pass
         # 1. Check child frames for Cloudflare / Turnstile widgets
         for frame in getattr(page, "frames", ()):
@@ -1394,7 +1394,7 @@ class BrowserFetcher:
                                                        box["y"] + box["height"] / 2)
                                 clicked = True
                                 break
-                    except Exception:
+                    except Exception:  # noqa: S112
                         continue
                 if not clicked and hasattr(frame, "frame_element"):
                     try:
@@ -1406,7 +1406,7 @@ class BrowserFetcher:
                                                        box["y"] + box["height"] / 2)
                                 clicked = True
                                 break
-                    except Exception:
+                    except Exception:  # noqa: S110
                         pass
         # 2. Check main document for Turnstile / Cloudflare containers
         if not clicked:
@@ -1429,7 +1429,7 @@ class BrowserFetcher:
                                                    box["y"] + box["height"] / 2)
                             clicked = True
                             break
-                except Exception:
+                except Exception:  # noqa: S112
                     continue
         if not clicked and force_Fallback_click:
             # Typical Cloudflare Turnstile checkbox position on 1280x900 viewport
@@ -1437,7 +1437,7 @@ class BrowserFetcher:
                 try:
                     await page.mouse.click(cx, cy)
                     clicked = True
-                except Exception:
+                except Exception:  # noqa: S110
                     pass
         return clicked
 
@@ -1462,11 +1462,11 @@ class BrowserFetcher:
             try:
                 await page.wait_for_selector(wait_for, state="attached",
                                              timeout=min(15000, watch.timeout_seconds * 1000))
-            except Exception:
+            except Exception:  # noqa: S110
                 pass  # reported later as "selector matched nothing"
         try:
             await page.wait_for_load_state("networkidle", timeout=3000)
-        except Exception:
+        except Exception:  # noqa: S110
             pass  # pages with endless background requests never become idle
         if watch.wait_ms:
             await page.wait_for_timeout(watch.wait_ms)
@@ -1486,7 +1486,7 @@ class BrowserFetcher:
         if self._browser is not None:
             try:
                 await self._browser.close()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
             self._browser = None
 
@@ -1500,7 +1500,7 @@ class BrowserFetcher:
         if self._pw is not None:
             try:
                 await self._pw.stop()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
             self._pw = None
 

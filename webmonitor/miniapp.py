@@ -25,21 +25,19 @@ import re
 import secrets
 import time
 from collections import Counter, OrderedDict, deque
-from dataclasses import replace
 from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import web
 
 from . import netguard
 from .ai_gemini import (
-    ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, DEFAULT_GEMINI_MODEL,
-    MAX_CUSTOM_PROMPT_CHARS, ai_config_fingerprint, analyze_event, analyze_site_snapshot,
-    chunk_telegram_html, list_available_models, mask_api_key, render_ai_html_document,
-    test_api_key, validate_model_name,
+    ALLOWED_MODEL_PRESETS, DEFAULT_GEMINI_MODEL, ai_config_fingerprint, analyze_event,
+    analyze_site_snapshot, chunk_telegram_html, list_available_models, mask_api_key,
+    render_ai_html_document, test_api_key, validate_model_name,
 )
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
-from .bot import ENGINE_NAMES, _error_kind, normalize_input_url
+from .bot import ENGINE_NAMES, normalize_input_url
 from .challenge import _check_csrf
 from .config import REPORT_STYLES, ConfigError, Proxy, Watch, redact_watch_spec
 from .engine import DIGESTABLE, ENGINE_LABELS
@@ -52,7 +50,7 @@ from .registry import default_crawl
 from .report import render_document
 from .tenants import (
     ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
-    USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
+    USER_SCOPED_SETTINGS, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     validate_tenant_proxy, verify_and_bind_channel,
 )
 from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
@@ -1872,11 +1870,9 @@ class MiniApp:
             return err
         watch_id = None
         try:
-            data = await request.json()
-            if isinstance(data, dict) and data.get("watch_id"):
-                watch_id = str(data["watch_id"]).strip()
-        except Exception:
-            pass
+            await request.json()
+        except Exception as exc:
+            log.debug("clear-pending invalid JSON body: %s", exc)
         cleared = self.m.store.clear_pending_events(watch_id)
         return web.json_response({"ok": True, "cleared": cleared})
 
@@ -1887,11 +1883,9 @@ class MiniApp:
             return err
         clear_cookies = False
         try:
-            data = await request.json()
-            if isinstance(data, dict):
-                clear_cookies = bool(data.get("clear_cookies", False))
-        except Exception:
-            pass
+            await request.json()
+        except Exception as exc:
+            log.debug("cleanup invalid JSON body: %s", exc)
         owner_arg = None if self._use_legacy_scope(uid, actor) else uid
         result = await self.m.clear_all_cache_and_history(owner_id=owner_arg, clear_cookies=clear_cookies)
         return web.json_response({"ok": True, **result})
@@ -2788,8 +2782,8 @@ class MiniApp:
                     f"🎉 <b>حساب شما روی پلن {plan_label} تأیید و فعال شد!</b>\n"
                     "اکنون می‌توانید وارد مینی‌اپ یا ربات (/panel) شوید.",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("failed to notify approved user %s via miniapp: %s", target_uid, exc)
         tu = TenantUser.from_row(updated)
         lim = tu.effective_limits()
         sys_cap = self.m.store.get_system_subpage_hard_cap()

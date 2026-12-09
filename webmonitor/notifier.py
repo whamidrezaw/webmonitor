@@ -162,7 +162,7 @@ def build_parts(payload: dict, limit: int = TEXT_LIMIT, max_messages: int = MAX_
     if has_doc and (truncated or payload.get("attach")):
         document = render_document(payload["doc_title"], payload["header"],
                                    payload.get("full_blocks") or payload.get("blocks") or [])
-        name = f"report-{time.strftime('%Y%m%d-%H%M%S')}-{hashlib.sha1(document.encode()).hexdigest()[:6]}.html"
+        name = f"report-{time.strftime('%Y%m%d-%H%M%S')}-{hashlib.sha1(document.encode(), usedforsecurity=False).hexdigest()[:6]}.html"
         parts.append(("doc", {"filename": name, "content": document, "caption": CAPTION}))
     return parts
 

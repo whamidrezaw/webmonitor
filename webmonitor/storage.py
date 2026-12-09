@@ -310,7 +310,7 @@ class Store:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
             return self.conn.execute(
-                f"SELECT * FROM events{where} ORDER BY id DESC LIMIT ?", (*params, lim)
+                f"SELECT * FROM events{where} ORDER BY id DESC LIMIT ?", (*params, lim)  # noqa: S608
             ).fetchall()
 
     def last_event(self, watch_id: str, kinds) -> sqlite3.Row | None:
@@ -320,7 +320,7 @@ class Store:
         marks = ",".join("?" * len(kinds))
         with self._lock:
             return self.conn.execute(
-                f"SELECT * FROM events WHERE watch_id = ? AND kind IN ({marks}) ORDER BY id DESC LIMIT 1",
+                f"SELECT * FROM events WHERE watch_id = ? AND kind IN ({marks}) ORDER BY id DESC LIMIT 1",  # noqa: S608
                 (watch_id, *kinds),
             ).fetchone()
 
@@ -332,7 +332,7 @@ class Store:
         marks = ",".join("?" * len(kinds))
         with self._lock:
             rows = self.conn.execute(
-                f"SELECT e.* FROM events e "
+                f"SELECT e.* FROM events e "  # noqa: S608
                 f"INNER JOIN (SELECT watch_id, MAX(id) AS max_id FROM events WHERE kind IN ({marks}) GROUP BY watch_id) m "
                 f"ON e.id = m.max_id",
                 kinds,
@@ -354,7 +354,7 @@ class Store:
         marks = ",".join("?" * len(kinds))
         with self._lock:
             return self.conn.execute(
-                f"SELECT COUNT(*) FROM events WHERE watch_id = ? AND kind IN ({marks}) AND created >= ?",
+                f"SELECT COUNT(*) FROM events WHERE watch_id = ? AND kind IN ({marks}) AND created >= ?",  # noqa: S608
                 (watch_id, *kinds, since)).fetchone()[0]
 
     def event_counts_since(self, since: float) -> dict[str, Counter]:
@@ -384,7 +384,7 @@ class Store:
             params.append(str(owner_id))
         where = " AND ".join(clauses)
         with self._lock:
-            rows = self.conn.execute(f"SELECT kind, created FROM events WHERE {where}", params).fetchall()
+            rows = self.conn.execute(f"SELECT kind, created FROM events WHERE {where}", params).fetchall()  # noqa: S608
         for row in rows:
             age_days = int(max(0.0, cur - float(row["created"])) // 86400)
             idx = (n_days - 1) - min(n_days - 1, age_days)
@@ -410,7 +410,7 @@ class Store:
         where = " AND ".join(clauses)
         with self._lock:
             rows = self.conn.execute(
-                f"SELECT id, watch_id, url, kind, created, summary, payload, status, owner_id FROM events "
+                f"SELECT id, watch_id, url, kind, created, summary, payload, status, owner_id FROM events "  # noqa: S608
                 f"WHERE {where} ORDER BY id DESC LIMIT ?",
                 (*params, max(1, int(max_scan))),
             ).fetchall()
@@ -567,7 +567,7 @@ class Store:
         self.conn.execute("INSERT OR IGNORE INTO watch_state (watch_id) VALUES (?)", (watch_id,))
         if fields:
             assignments = ", ".join(f"{column} = ?" for column in fields)
-            self.conn.execute(f"UPDATE watch_state SET {assignments} WHERE watch_id = ?",
+            self.conn.execute(f"UPDATE watch_state SET {assignments} WHERE watch_id = ?",  # noqa: S608
                               (*fields.values(), watch_id))
 
     def update_watch(self, watch_id: str, **fields) -> None:
@@ -610,7 +610,7 @@ class Store:
             params.append(str(owner_id))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._lock:
-            return self.conn.execute(f"SELECT * FROM watches{where} ORDER BY key", params).fetchall()
+            return self.conn.execute(f"SELECT * FROM watches{where} ORDER BY key", params).fetchall()  # noqa: S608
 
     def count_watches(self, owner_id: str) -> int:
         with self._lock:
@@ -786,7 +786,7 @@ class Store:
         uid = str(user_id).strip()
         with self._lock:
             with self.conn:
-                self.conn.execute(f"UPDATE users SET {assignments} WHERE user_id = ?", (*norm.values(), uid))
+                self.conn.execute(f"UPDATE users SET {assignments} WHERE user_id = ?", (*norm.values(), uid))  # noqa: S608
             return self.conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
 
     def get_system_subpage_hard_cap(self) -> int:
@@ -1410,7 +1410,7 @@ class Store:
     def reset_watch(self, watch_id: str, *, clear_events: bool = False) -> None:
         with self._lock, self.conn:
             for table in ("pages", "seen_items", "watch_state"):
-                self.conn.execute(f"DELETE FROM {table} WHERE watch_id = ?", (watch_id,))
+                self.conn.execute(f"DELETE FROM {table} WHERE watch_id = ?", (watch_id,))  # noqa: S608
             if clear_events:
                 self.conn.execute("DELETE FROM events WHERE watch_id = ?", (watch_id,))
             self.conn.executemany(
@@ -1434,12 +1434,12 @@ class Store:
             with self.conn:
                 if scoped is None:
                     for table in ("pages", "seen_items", "watch_state", "events"):
-                        cur = self.conn.execute(f"DELETE FROM {table}")
+                        cur = self.conn.execute(f"DELETE FROM {table}")  # noqa: S608
                         counts[table] = max(0, cur.rowcount or 0)
                     self.conn.execute("DELETE FROM ai_analyses")
                     like_clauses = " OR ".join("key LIKE ?" for _ in _WATCH_SETTING_PREFIXES)
                     params = [f"{prefix}%" for prefix in _WATCH_SETTING_PREFIXES]
-                    cur = self.conn.execute(f"DELETE FROM settings WHERE {like_clauses}", params)
+                    cur = self.conn.execute(f"DELETE FROM settings WHERE {like_clauses}", params)  # noqa: S608
                     counts["settings"] = max(0, cur.rowcount or 0)
                 else:
                     wids = [
@@ -1450,10 +1450,10 @@ class Store:
                     if wids:
                         marks = ",".join("?" * len(wids))
                         for table in ("pages", "seen_items", "watch_state"):
-                            cur = self.conn.execute(f"DELETE FROM {table} WHERE watch_id IN ({marks})", wids)
+                            cur = self.conn.execute(f"DELETE FROM {table} WHERE watch_id IN ({marks})", wids)  # noqa: S608
                             counts[table] = max(0, cur.rowcount or 0)
                         cur_ev = self.conn.execute(
-                            f"DELETE FROM events WHERE owner_id = ? OR watch_id IN ({marks})", (scoped, *wids)
+                            f"DELETE FROM events WHERE owner_id = ? OR watch_id IN ({marks})", (scoped, *wids)  # noqa: S608
                         )
                         counts["events"] = max(0, cur_ev.rowcount or 0)
                         setting_keys = [(f"{prefix}{wid}",) for wid in wids for prefix in _WATCH_SETTING_PREFIXES]
@@ -1505,7 +1505,7 @@ class Store:
                     cur_del = self.conn.execute("DELETE FROM watches WHERE origin != 'config'")
                     counts["bot_watches_deleted"] = max(0, cur_del.rowcount or 0)
                     for table in ("pages", "seen_items", "watch_state", "events"):
-                        cur = self.conn.execute(f"DELETE FROM {table}")
+                        cur = self.conn.execute(f"DELETE FROM {table}")  # noqa: S608
                         counts[table] = max(0, cur.rowcount or 0)
                     self.conn.execute("DELETE FROM ai_analyses")
                     cur_set = self.conn.execute("DELETE FROM settings WHERE key != 'miniapp_secret'")
@@ -1540,10 +1540,10 @@ class Store:
                     if wids:
                         marks = ",".join("?" * len(wids))
                         for table in ("pages", "seen_items", "watch_state"):
-                            cur = self.conn.execute(f"DELETE FROM {table} WHERE watch_id IN ({marks})", wids)
+                            cur = self.conn.execute(f"DELETE FROM {table} WHERE watch_id IN ({marks})", wids)  # noqa: S608
                             counts[table] = max(0, cur.rowcount or 0)
                         cur_ev = self.conn.execute(
-                            f"DELETE FROM events WHERE owner_id = ? OR watch_id IN ({marks})", (scoped, *wids)
+                            f"DELETE FROM events WHERE owner_id = ? OR watch_id IN ({marks})", (scoped, *wids)  # noqa: S608
                         )
                         counts["events"] = max(0, cur_ev.rowcount or 0)
                         setting_keys = [(f"{prefix}{wid}",) for wid in wids for prefix in _WATCH_SETTING_PREFIXES]

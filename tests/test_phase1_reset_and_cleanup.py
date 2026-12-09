@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import tempfile
 import unittest
@@ -15,7 +14,7 @@ from aiohttp.test_utils import AioHTTPTestCase
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from webmonitor.bot import AdminBot, _Callback  # noqa: E402
+from webmonitor.bot import AdminBot  # noqa: E402
 from webmonitor.config import parse_config  # noqa: E402
 from webmonitor.engine import Monitor  # noqa: E402
 from webmonitor.fetchers import has_watch_cookies, import_watch_cookies  # noqa: E402

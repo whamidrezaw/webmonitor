@@ -6,7 +6,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer

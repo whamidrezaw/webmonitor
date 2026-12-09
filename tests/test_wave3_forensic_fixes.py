@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from webmonitor import miniapp_ui
-from webmonitor.bot import AdminBot, _Callback
+from webmonitor.bot import AdminBot
 from webmonitor.config import CrawlConfig, Watch, parse_config
 from webmonitor.engine import Monitor
 from webmonitor.fetchers import FetchError, HttpFetcher
