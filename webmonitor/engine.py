@@ -2809,12 +2809,11 @@ class Monitor:
                 try:
                     if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
                         async with self._heavy_upload_sem:
-                            zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
                             size_mb = zip_size / (1024 * 1024)
                             await self.notifier.send_document(
                                 chat_id,
                                 zip_path.name,
-                                zip_bytes,
+                                zip_path,
                                 f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
                                 silent=silent,
                                 content_type="application/zip",

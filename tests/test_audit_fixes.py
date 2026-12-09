@@ -1069,10 +1069,11 @@ class MiniAppBotAndEngineAuditTests(unittest.IsolatedAsyncioTestCase):
 
         class _FakeBackupNotifier:
             async def send_document(self, chat_id, filename, content, caption, silent=False, content_type="text/html"):
+                raw = Path(content).read_bytes() if hasattr(content, "read_bytes") else content  # noqa: ASYNC240
                 docs_sent.append({
                     "chat_id": chat_id,
                     "filename": filename,
-                    "content": content,
+                    "content": raw,
                     "caption": caption,
                     "silent": silent,
                     "content_type": content_type,

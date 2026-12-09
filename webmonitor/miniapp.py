@@ -2023,7 +2023,7 @@ class MiniApp:
         if err is not None:
             return err
         owner_filter = None if (self._use_legacy_scope(uid, actor) or self._is_superadmin(uid)) else uid
-        built = self._build_event_report(request, owner_id=owner_filter)
+        built = await asyncio.to_thread(self._build_event_report, request, owner_id=owner_filter)
         if isinstance(built, web.Response):
             return built
         event_id, filename, html_doc, _ = built
@@ -2042,12 +2042,12 @@ class MiniApp:
             event_id = int(request.match_info["event_id"])
         except (KeyError, TypeError, ValueError):
             return web.json_response({"ok": False, "error": "شناسهٔ رویداد نامعتبر است"}, status=400)
-        row = self.m.store.get_event(event_id)
+        row = await asyncio.to_thread(self.m.store.get_event, event_id)
         ev_owner = str(row["owner_id"] or "").strip() if (row is not None and "owner_id" in row.keys()) else ""
         err = self._verify_download_request(request, f"event_report:{event_id}", owner_id=ev_owner or None)
         if err is not None:
             return err
-        built = self._build_event_report(request)
+        built = await asyncio.to_thread(self._build_event_report, request)
         if isinstance(built, web.Response):
             return built
         _, filename, html_doc, _ = built
@@ -2069,7 +2069,7 @@ class MiniApp:
         if err is not None:
             return err
         owner_filter = None if (self._use_legacy_scope(uid, actor) or self._is_superadmin(uid)) else uid
-        built = self._build_event_report(request, owner_id=owner_filter)
+        built = await asyncio.to_thread(self._build_event_report, request, owner_id=owner_filter)
         if isinstance(built, web.Response):
             return built
         event_id, filename, html_doc, doc_title = built
@@ -2287,11 +2287,10 @@ class MiniApp:
             caption = f"📦 آرشیو کامل «{esc(truncate(record.label, 80))}» ({fa_digits(archive.page_count)} صفحه)"
             try:
                 async with self.m._heavy_upload_sem:
-                    data = await asyncio.to_thread(archive.path.read_bytes)
                     await self.m.notifier.send_document(
                         target_chat,
                         archive.filename,
-                        data,
+                        archive.path,
                         caption,
                         content_type="application/zip",
                     )
@@ -3082,22 +3081,31 @@ class MiniApp:
         except Exception:
             data = {}
         force_refresh = bool(data.get("force_refresh"))
-        ws = self.m.store.watch_state(record.id)
-        total_pages = int(self.m.store.page_counts().get(record.id, 0) or 0)
-        state_sig = f"site:{record.id}:{ws.get('last_ok') or 0}:{ws.get('last_crawl') or 0}:{total_pages}"
-        fp = ai_config_fingerprint(cfg, state_sig)
-        if not force_refresh:
-            cached = self.m.store.get_latest_ai_analysis(uid, "site", record.id, fingerprint=fp)
-            if cached is not None:
-                return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
+        def _load_site_ai_state():
+            ws_local = self.m.store.watch_state(record.id)
+            tp_local = int(self.m.store.page_counts().get(record.id, 0) or 0)
+            sig = f"site:{record.id}:{ws_local.get('last_ok') or 0}:{ws_local.get('last_crawl') or 0}:{tp_local}"
+            fp_local = ai_config_fingerprint(cfg, sig)
+            cached_local = None if force_refresh else self.m.store.get_latest_ai_analysis(
+                uid, "site", record.id, fingerprint=fp_local
+            )
+            return tp_local, fp_local, cached_local
+
+        total_pages, fp, cached = await asyncio.to_thread(_load_site_ai_state)
+        if cached is not None:
+            return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
         owner_filter = None if self._use_legacy_scope(uid, actor) else uid
-        latest_events = self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_filter)
-        pages_iter = self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)
+        latest_events, pages_list = await asyncio.to_thread(
+            lambda: (
+                self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_filter),
+                list(self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)),
+            )
+        )
         http_sess = getattr(getattr(self.m, "http", None), "_session", None)
         res = await analyze_site_snapshot(
             http_sess, cfg,
             watch=record.watch,
-            pages_iter=pages_iter,
+            pages_iter=pages_list,
             latest_events=latest_events,
             total_pages=total_pages,
         )

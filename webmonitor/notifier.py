@@ -7,8 +7,10 @@ import hashlib
 import html
 import json
 import logging
+import os
 import re
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import aiohttp
@@ -281,27 +283,32 @@ class TelegramNotifier:
         url = f"{self.cfg.api_base}/bot{self.cfg.token}/{method}"
         last_error: NotifyError | None = None
         for attempt in range(3):
-            if files:
-                data = aiohttp.FormData()
-                for key, value in (payload or {}).items():
-                    data.add_field(key, value if isinstance(value, str) else json.dumps(value))
-                for field, (filename, content, content_type) in files.items():
-                    data.add_field(field, content, filename=filename, content_type=content_type)
-                kwargs = {"data": data}
-            else:
-                kwargs = {"json": payload or {}}
-            try:
-                async with self._session.post(url, proxy=self._http_proxy,
-                                              timeout=aiohttp.ClientTimeout(total=timeout), **kwargs) as resp:
-                    status = resp.status
-                    try:
-                        body = await resp.json(content_type=None)
-                    except (ValueError, aiohttp.ContentTypeError):
-                        body = {"ok": False, "description": (await resp.text())[:300]}
-            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
-                last_error = NotifyError(f"cannot reach Telegram: {self._scrub(first_line(exc) or type(exc).__name__)}")
-                await asyncio.sleep(2 * (attempt + 1) * self.retry_delay)
-                continue
+            with ExitStack() as stack:
+                if files:
+                    data = aiohttp.FormData()
+                    for key, value in (payload or {}).items():
+                        data.add_field(key, value if isinstance(value, str) else json.dumps(value))
+                    for field, (filename, content, content_type) in files.items():
+                        if isinstance(content, os.PathLike):
+                            fh = stack.enter_context(await asyncio.to_thread(Path(content).open, "rb"))
+                            data.add_field(field, fh, filename=filename, content_type=content_type)
+                        else:
+                            data.add_field(field, content, filename=filename, content_type=content_type)
+                    kwargs = {"data": data}
+                else:
+                    kwargs = {"json": payload or {}}
+                try:
+                    async with self._session.post(url, proxy=self._http_proxy,
+                                                  timeout=aiohttp.ClientTimeout(total=timeout), **kwargs) as resp:
+                        status = resp.status
+                        try:
+                            body = await resp.json(content_type=None)
+                        except (ValueError, aiohttp.ContentTypeError):
+                            body = {"ok": False, "description": (await resp.text())[:300]}
+                except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                    last_error = NotifyError(f"cannot reach Telegram: {self._scrub(first_line(exc) or type(exc).__name__)}")
+                    await asyncio.sleep(2 * (attempt + 1) * self.retry_delay)
+                    continue
             if not isinstance(body, dict):
                 body = {"ok": False, "description": str(body)[:300]}
             if body.get("ok"):
@@ -419,8 +426,8 @@ class TelegramNotifier:
             raise NotifyError("the file is too large")
         return data
 
-    async def send_document(self, chat_id: str, filename: str, content: bytes, caption: str,
-                            silent: bool = False, content_type: str = "text/html") -> None:
+    async def send_document(self, chat_id: str, filename: str, content: bytes | os.PathLike[str] | Path,
+                            caption: str, silent: bool = False, content_type: str = "text/html") -> None:
         await self._pace_chat(chat_id)
         payload: dict = {"chat_id": str(chat_id), "disable_notification": silent}
         if utf16_len(caption) <= 1024:
