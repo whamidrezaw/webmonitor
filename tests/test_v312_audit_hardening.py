@@ -294,9 +294,9 @@ class V312AuditHardeningTests(unittest.IsolatedAsyncioTestCase):
 
     # ISSUE-11: Version sync to 3.1.2 in __version__ and health()
     def test_issue11_version_synced_to_312(self):
-        self.assertEqual(webmonitor.__version__, "3.1.2")
+        self.assertEqual(webmonitor.__version__, "3.2.0")
         health_report = build_health(self.mon)
-        self.assertEqual(health_report["version"], "3.1.2")
+        self.assertEqual(health_report["version"], "3.2.0")
 
 
 if __name__ == "__main__":
