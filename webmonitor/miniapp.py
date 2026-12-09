@@ -837,19 +837,50 @@ class MiniApp:
                 "settings": {},
             })
 
-        is_legacy = self._use_legacy_scope(uid or "local", actor)
-        owner_filter = None if is_legacy else uid
-        records = self._list_scoped_records(uid or "local", actor)
-        counts_24h = store.event_counts_since(now - 86400)
-        page_counts = store.page_counts()
-        watch_states = store.all_watch_states()
-        last_events = store.last_events_by_watch(DIGESTABLE)
-        sites = [self._serialize_site(r, now, counts_24h, page_counts, watch_states, last_events) for r in records]
+        def _load_state_db() -> dict:
+            is_legacy = self._use_legacy_scope(uid or "local", actor)
+            owner_filter = None if is_legacy else uid
+            records = self._list_scoped_records(uid or "local", actor)
+            counts_24h = store.event_counts_since(now - 86400)
+            page_counts = store.page_counts()
+            watch_states = store.all_watch_states()
+            last_events = store.last_events_by_watch(DIGESTABLE)
+            is_sa = (uid == "local") or self._is_superadmin(uid or "")
+            channels = [] if is_legacy else store.list_user_channels(uid or "")
+            return {
+                "is_legacy": is_legacy,
+                "is_sa": is_sa,
+                "records": records,
+                "counts_24h": counts_24h,
+                "page_counts": page_counts,
+                "watch_states": watch_states,
+                "last_events": last_events,
+                "account": self._serialize_account(uid or "local", actor, len(records)),
+                "pending_outbox": store.pending_count() if is_sa else 0,
+                "channels": channels,
+                "activity_7d": store.daily_activity(7, now=now, owner_id=owner_filter),
+                "settings": {
+                    "report_style": self._owner_setting(uid or "local", actor, "default_report_style", "inline"),
+                    "auto_screenshot": self._owner_setting(uid or "local", actor, "auto_screenshot", "off") == "on",
+                    "quiet_hours": self._owner_setting(uid or "local", actor, "quiet_hours", "off") == "on",
+                    "daily_digest": self._owner_setting(uid or "local", actor, "daily_report", "on") != "off",
+                    "startup_notify": store.get_setting("startup_notify", "on") != "off",
+                    "channels_disconnected": self._owner_setting(uid or "local", actor, "channels_disconnected", "off") == "on",
+                    "fallback_proxy": store.get_setting("fallback_proxy", "auto") if is_sa else "off",
+                },
+            }
 
+        db_data = await asyncio.to_thread(_load_state_db)
+        sites = [
+            self._serialize_site(
+                r, now, db_data["counts_24h"], db_data["page_counts"], db_data["watch_states"], db_data["last_events"]
+            )
+            for r in db_data["records"]
+        ]
         challenges = []
         if getattr(self.m, "challenge", None):
             active_sessions = (
-                self.m.challenge.list_active() if is_legacy else self.m.challenge.list_active(owner_id=uid)
+                self.m.challenge.list_active() if db_data["is_legacy"] else self.m.challenge.list_active(owner_id=uid)
             )
             for sess in active_sessions:
                 challenges.append({
@@ -860,29 +891,19 @@ class MiniApp:
                     "remaining": max(0, int(sess.expires_at - now)),
                 })
 
-        is_sa = (uid == "local") or self._is_superadmin(uid or "")
-        channels = [] if is_legacy else store.list_user_channels(uid or "")
         return web.json_response({
             "ok": True,
             "account_status": "active",
-            "account": self._serialize_account(uid or "local", actor, len(records)),
+            "account": db_data["account"],
             "uptime_human": human_duration(now - self.m.started_at),
-            "pending_outbox": store.pending_count() if is_sa else 0,
+            "pending_outbox": db_data["pending_outbox"],
             "sites": sites,
             "challenges": challenges,
-            "channels": channels,
-            "health": self._health(now) if is_sa else None,
-            "activity_7d": store.daily_activity(7, now=now, owner_id=owner_filter),
+            "channels": db_data["channels"],
+            "health": self._health(now) if db_data["is_sa"] else None,
+            "activity_7d": db_data["activity_7d"],
             "profiles": USE_CASE_PROFILES,
-            "settings": {
-                "report_style": self._owner_setting(uid or "local", actor, "default_report_style", "inline"),
-                "auto_screenshot": self._owner_setting(uid or "local", actor, "auto_screenshot", "off") == "on",
-                "quiet_hours": self._owner_setting(uid or "local", actor, "quiet_hours", "off") == "on",
-                "daily_digest": self._owner_setting(uid or "local", actor, "daily_report", "on") != "off",
-                "startup_notify": store.get_setting("startup_notify", "on") != "off",
-                "channels_disconnected": self._owner_setting(uid or "local", actor, "channels_disconnected", "off") == "on",
-                "fallback_proxy": store.get_setting("fallback_proxy", "auto") if is_sa else "off",
-            },
+            "settings": db_data["settings"],
         })
 
     async def handle_site_detail(self, request: web.Request) -> web.Response:
@@ -896,25 +917,47 @@ class MiniApp:
         if record is None:
             return web.json_response({"ok": False, "error": "سایت پیدا نشد"}, status=404)
         now = time.time()
-        is_legacy = self._use_legacy_scope(uid, actor)
-        owner_filter = None if is_legacy else uid
-        counts_24h = self.m.store.event_counts_since(now - 86400)
-        page_counts = self.m.store.page_counts()
-        site = self._serialize_site(record, now, counts_24h, page_counts)
-        events = [self._serialize_event(r) for r in self.m.store.recent_events(record.id, 25, owner_id=owner_filter)]
-        subpages = []
-        for row in self.m.store.page_summaries(record.id, 80):
-            url = row["url"]
-            subpages.append({
-                "url": url,
-                "title": row["title"] or url,
-                "engine": row["engine"] or "",
-                "last_seen": human_duration(now - row["last_seen"]) + " پیش" if row["last_seen"] else "—",
-                "last_changed": human_duration(now - row["last_changed"]) + " پیش" if row["last_changed"] else "—",
-            })
+
+        def _load_detail_db() -> dict:
+            is_legacy = self._use_legacy_scope(uid, actor)
+            owner_filter = None if is_legacy else uid
+            counts_24h = self.m.store.event_counts_since(now - 86400)
+            page_counts = self.m.store.page_counts()
+            watch_states = {record.id: self.m.store.watch_state(record.id)}
+            last_ev = self.m.store.last_event(record.id, DIGESTABLE)
+            last_events = {record.id: last_ev} if last_ev is not None else {}
+            events = [self._serialize_event(r) for r in self.m.store.recent_events(record.id, 25, owner_id=owner_filter)]
+            subpages = []
+            for row in self.m.store.page_summaries(record.id, 80):
+                url = row["url"]
+                subpages.append({
+                    "url": url,
+                    "title": row["title"] or url,
+                    "engine": row["engine"] or "",
+                    "last_seen": human_duration(now - row["last_seen"]) + " پیش" if row["last_seen"] else "—",
+                    "last_changed": human_duration(now - row["last_changed"]) + " پیش" if row["last_changed"] else "—",
+                })
+            activity_7d = self.m.store.daily_activity(7, watch_id=record.id, now=now, owner_id=owner_filter)
+            return {
+                "is_legacy": is_legacy,
+                "counts_24h": counts_24h,
+                "page_counts": page_counts,
+                "watch_states": watch_states,
+                "last_events": last_events,
+                "events": events,
+                "subpages": subpages,
+                "activity_7d": activity_7d,
+            }
+
+        db_data = await asyncio.to_thread(_load_detail_db)
+        site = self._serialize_site(
+            record, now, db_data["counts_24h"], db_data["page_counts"], db_data["watch_states"], db_data["last_events"]
+        )
         active_challenge = None
         if getattr(self.m, "challenge", None):
-            for sess in (self.m.challenge.list_active() if is_legacy else self.m.challenge.list_active(owner_id=uid)):
+            for sess in (
+                self.m.challenge.list_active() if db_data["is_legacy"] else self.m.challenge.list_active(owner_id=uid)
+            ):
                 if sess.watch_id == record.id:
                     active_challenge = {
                         "token": sess.token,
@@ -925,10 +968,10 @@ class MiniApp:
         return web.json_response({
             "ok": True,
             "site": site,
-            "events": events,
-            "subpages": subpages,
+            "events": db_data["events"],
+            "subpages": db_data["subpages"],
             "challenge": active_challenge,
-            "activity_7d": self.m.store.daily_activity(7, watch_id=record.id, now=now, owner_id=owner_filter),
+            "activity_7d": db_data["activity_7d"],
         })
 
     async def handle_site_check(self, request: web.Request) -> web.Response:
@@ -2075,7 +2118,7 @@ class MiniApp:
             return err
         redact = request.query.get("redact", "1") != "0"
         owner_filter = None if self._use_legacy_scope(uid, actor) else uid
-        filename, bundle, count = self._build_export_bundle(redact=redact, owner_id=owner_filter)
+        filename, bundle, count = await asyncio.to_thread(self._build_export_bundle, redact=redact, owner_id=owner_filter)
         dl_token = make_download_token(miniapp_secret(self.m.store), uid or "local", "export_watches")
         return web.json_response({
             "ok": True,
@@ -2096,7 +2139,7 @@ class MiniApp:
             _, uid = self._authenticate(request)
         actor = TenantUser.from_row(self.m.store.get_user(uid)) if (uid and uid != "local" and self.m.store.get_user(uid)) else None
         owner_filter = None if self._use_legacy_scope(uid or "local", actor) else uid
-        filename, bundle, _ = self._build_export_bundle(redact=True, owner_id=owner_filter)
+        filename, bundle, _ = await asyncio.to_thread(self._build_export_bundle, redact=True, owner_id=owner_filter)
         body = json.dumps(bundle, ensure_ascii=False, indent=2)
         return web.Response(
             text=body,
@@ -2576,61 +2619,65 @@ class MiniApp:
         if err is not None:
             return err
         store = self.m.store
-        sys_cap = store.get_system_subpage_hard_cap()
-        users_raw = store.list_users()
-        users = []
-        for u in users_raw:
-            uid_s = str(u["user_id"])
-            tu = TenantUser.from_row(u)
-            lim = tu.effective_limits()
-            users.append({
-                "user_id": uid_s,
-                "username": tu.username,
-                "name": tu.name,
-                "role": tu.role,
-                "plan": tu.plan,
-                "status": tu.status,
-                "watch_count": store.count_watches(uid_s),
-                "channel_count": len(store.list_user_channels(uid_s)),
-                "created_human": fa_datetime(u["created"], self.m.tz) if u["created"] else "—",
-                "overrides": {
-                    "max_watches": tu.max_watches,
-                    "max_subpages": tu.max_subpages,
-                    "min_interval": tu.min_interval,
-                    "allow_browser": tu.allow_browser,
-                    "allow_proxy": tu.allow_proxy,
-                    "allow_ai": tu.allow_ai,
-                },
-                "effective": {
-                    "max_watches": lim.max_watches,
-                    "max_subpages": lim.max_subpages,
-                    "effective_subpage_cap": effective_subpage_cap(tu, sys_cap),
-                    "min_interval": lim.min_interval,
-                    "allow_browser": lim.allow_browser,
-                    "allow_proxy": lim.allow_proxy,
-                    "allow_ai": lim.allow_ai,
-                },
-            })
-        all_records = self.m.registry.records(all_owners=True)
-        invites = store.list_invite_codes()[:30]
         bot_username = getattr(getattr(self.m, "bot", None), "username", "") or ""
-        return web.json_response({
-            "ok": True,
-            "registration_mode": store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE),
-            "system_max_subpages_hard_cap": sys_cap,
-            "bot_username": bot_username,
-            "stats": {
-                "users_total": len(users),
-                "users_active": sum(1 for u in users if u["status"] == "active"),
-                "users_pending": sum(1 for u in users if u["status"] == "pending"),
-                "users_suspended": sum(1 for u in users if u["status"] == "suspended"),
-                "watches_total": len(all_records),
-                "watches_enabled": sum(1 for r in all_records if r.watch and r.watch.enabled),
-                "pending_outbox": store.pending_count(),
-            },
-            "users": users,
-            "invites": invites,
-        })
+
+        def _build_overview_payload() -> dict:
+            sys_cap = store.get_system_subpage_hard_cap()
+            users_raw = store.list_users()
+            users = []
+            for u in users_raw:
+                uid_s = str(u["user_id"])
+                tu = TenantUser.from_row(u)
+                lim = tu.effective_limits()
+                users.append({
+                    "user_id": uid_s,
+                    "username": tu.username,
+                    "name": tu.name,
+                    "role": tu.role,
+                    "plan": tu.plan,
+                    "status": tu.status,
+                    "watch_count": store.count_watches(uid_s),
+                    "channel_count": len(store.list_user_channels(uid_s)),
+                    "created_human": fa_datetime(u["created"], self.m.tz) if u["created"] else "—",
+                    "overrides": {
+                        "max_watches": tu.max_watches,
+                        "max_subpages": tu.max_subpages,
+                        "min_interval": tu.min_interval,
+                        "allow_browser": tu.allow_browser,
+                        "allow_proxy": tu.allow_proxy,
+                        "allow_ai": tu.allow_ai,
+                    },
+                    "effective": {
+                        "max_watches": lim.max_watches,
+                        "max_subpages": lim.max_subpages,
+                        "effective_subpage_cap": effective_subpage_cap(tu, sys_cap),
+                        "min_interval": lim.min_interval,
+                        "allow_browser": lim.allow_browser,
+                        "allow_proxy": lim.allow_proxy,
+                        "allow_ai": lim.allow_ai,
+                    },
+                })
+            all_records = self.m.registry.records(all_owners=True)
+            invites = store.list_invite_codes()[:30]
+            return {
+                "ok": True,
+                "registration_mode": store.get_setting("registration_mode", DEFAULT_SIGNUP_MODE),
+                "system_max_subpages_hard_cap": sys_cap,
+                "bot_username": bot_username,
+                "stats": {
+                    "users_total": len(users),
+                    "users_active": sum(1 for u in users if u["status"] == "active"),
+                    "users_pending": sum(1 for u in users if u["status"] == "pending"),
+                    "users_suspended": sum(1 for u in users if u["status"] == "suspended"),
+                    "watches_total": len(all_records),
+                    "watches_enabled": sum(1 for r in all_records if r.watch and r.watch.enabled),
+                    "pending_outbox": store.pending_count(),
+                },
+                "users": users,
+                "invites": invites,
+            }
+
+        return web.json_response(await asyncio.to_thread(_build_overview_payload))
 
     async def handle_admin_settings(self, request: web.Request) -> web.Response:
         _, err = self._require_superadmin(request)
