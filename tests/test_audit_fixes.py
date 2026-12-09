@@ -39,7 +39,7 @@ from webmonitor.fetchers import (  # noqa: E402
     watch_cookie_paths,
 )
 from webmonitor.miniapp import USE_CASE_PROFILES  # noqa: E402
-from webmonitor.miniapp_ui import MINIAPP_HTML  # noqa: E402
+from webmonitor.miniapp_ui import MINIAPP_HTML, MINIAPP_JS  # noqa: E402
 from webmonitor.storage import Store  # noqa: E402
 import threading
 
@@ -457,9 +457,9 @@ class MiniAppBotAndEngineAuditTests(unittest.IsolatedAsyncioTestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     async def test_miniapp_security_wizard_cookies_and_challenge_flow(self):
-        self.assertIn("&#39;", MINIAPP_HTML)
-        self.assertNotIn("watch_label)}')", MINIAPP_HTML)
-        self.assertNotIn("s.label)}')", MINIAPP_HTML)
+        self.assertIn("&#39;", MINIAPP_JS)
+        self.assertNotIn("watch_label)}')", MINIAPP_JS)
+        self.assertNotIn("s.label)}')", MINIAPP_JS)
 
         async with aiohttp.ClientSession() as client:
             # 1) /app serves strict CSP
@@ -863,13 +863,13 @@ class MiniAppBotAndEngineAuditTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('id="events-feed-panel"', MINIAPP_HTML)
         self.assertIn('id="bulk-bar"', MINIAPP_HTML)
         self.assertIn('id="add-profiles-box"', MINIAPP_HTML)
-        self.assertIn('id="gs-theme-pref"', MINIAPP_HTML)
-        self.assertIn('id="set-profile-preset"', MINIAPP_HTML)
-        self.assertIn('id="edit-name"', MINIAPP_HTML)
-        self.assertIn('id="edit-url"', MINIAPP_HTML)
+        self.assertIn('id="gs-theme-pref"', MINIAPP_JS)
+        self.assertIn('id="set-profile-preset"', MINIAPP_JS)
+        self.assertIn('id="edit-name"', MINIAPP_JS)
+        self.assertIn('id="edit-url"', MINIAPP_JS)
 
         # Invariant: EXACTLY 4 group-title headers in settings: ["پایش", "اعلان‌ها", "تشخیص تغییر", "منطقهٔ خطر"]
-        group_titles = re.findall(r'<div class="group-title">([^<]+)</div>', MINIAPP_HTML)
+        group_titles = re.findall(r'<div class="group-title">([^<]+)</div>', MINIAPP_JS)
         self.assertEqual(group_titles, ["پایش", "اعلان‌ها", "تشخیص تغییر", "منطقهٔ خطر"])
 
     async def test_wave7_proxy_error_failover_challenge_buttons_and_nonblocking_bot_cancel(self):
@@ -1262,7 +1262,6 @@ class MiniAppBotAndEngineAuditTests(unittest.IsolatedAsyncioTestCase):
             verify_admin_token,
             verify_download_token,
         )
-        from webmonitor.miniapp_ui import MINIAPP_HTML
 
         # 1) Token unit checks: scoped, reusable, never accepted as admin token, expires properly
         secret = miniapp_secret(self.monitor.store)
@@ -1341,7 +1340,7 @@ class MiniAppBotAndEngineAuditTests(unittest.IsolatedAsyncioTestCase):
             "stopChallengeTimers",
             "uptime_human: \"\"",
         ):
-            self.assertIn(expected, MINIAPP_HTML)
+            self.assertIn(expected, MINIAPP_JS)
 
     async def test_wave11_phase2a_config_utf16_notifier_bot_reset_confirm_and_cookie_delete(self):
         """Phase 2-A: config rejects NaN/Inf/ftp proxy/invalid header names; notifier counts UTF-16 and

@@ -19,7 +19,7 @@ from webmonitor.bot import AdminBot
 from webmonitor.config import parse_config
 from webmonitor.engine import Monitor
 from webmonitor.miniapp import make_admin_token, miniapp_secret
-from webmonitor.miniapp_ui import MINIAPP_HTML
+from webmonitor.miniapp_ui import MINIAPP_JS
 from webmonitor.report import _published
 
 
@@ -183,7 +183,7 @@ class Wave22FunctionalParityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.monitor.registry.get(key=rec_b.key, owner_id="2002").target_chat_id, "-100778")
 
     async def test_bug012_miniapp_ui_download_live_shot_uses_auth_fetch_and_blob(self):
-        m = re.search(r"async function downloadLiveShot\([\s\S]*?\n\}", MINIAPP_HTML)
+        m = re.search(r"async function downloadLiveShot\([\s\S]*?\n\}", MINIAPP_JS)
         self.assertIsNotNone(m)
         body = m.group(0)
         self.assertIn('headers["X-Admin-Token"] = urlToken', body)

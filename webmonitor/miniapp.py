@@ -45,7 +45,7 @@ from .extract import ExtractError, detect_block, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
 from .health import build_health
 from .logfmt import redact_secrets
-from .miniapp_ui import MINIAPP_HTML as _MINIAPP_HTML
+from .miniapp_ui import MINIAPP_CSS as _MINIAPP_CSS, MINIAPP_HTML as _MINIAPP_HTML, MINIAPP_JS as _MINIAPP_JS
 from .registry import default_crawl
 from .report import render_document
 from .tenants import (
@@ -62,8 +62,8 @@ DOWNLOAD_TOKEN_TTL = 1200  # 20 minutes: reusable for mobile download managers, 
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
 _MINIAPP_CSP = (
     "default-src 'self'; "
-    "script-src 'self' https://telegram.org 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' https://telegram.org; "
+    "style-src 'self'; "
     "img-src 'self' data: blob:; "
     "connect-src 'self'; "
     "font-src 'self' data:; "
@@ -319,6 +319,8 @@ class MiniApp:
 
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/app", self.handle_app_page)
+        app.router.add_get("/app/static/miniapp.css", self.handle_app_css)
+        app.router.add_get("/app/static/miniapp.js", self.handle_app_js)
         app.router.add_get("/api/app/state", self.handle_state)
         app.router.add_get("/api/app/bootstrap", self.handle_state)
         app.router.add_post("/api/app/account/redeem-invite", self.handle_redeem_invite)
@@ -799,6 +801,28 @@ class MiniApp:
         }
 
     # ------------------------------------------------------------------ HTTP handlers
+
+    async def handle_app_css(self, request: web.Request) -> web.Response:
+        return web.Response(
+            text=_MINIAPP_CSS,
+            content_type="text/css",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def handle_app_js(self, request: web.Request) -> web.Response:
+        return web.Response(
+            text=_MINIAPP_JS,
+            content_type="application/javascript",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def handle_app_page(self, request: web.Request) -> web.Response:
         return web.Response(

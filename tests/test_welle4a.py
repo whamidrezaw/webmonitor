@@ -685,20 +685,23 @@ class UiModuleTests(unittest.TestCase):
         import subprocess
         if not shutil.which("node"):
             self.skipTest("node is not installed")
-        scripts = re.findall(r"<script[^>]*>(.*?)</script>", miniapp_ui.MINIAPP_HTML, re.S)
+        inline_scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", miniapp_ui.MINIAPP_HTML, re.S)
+        self.assertEqual(inline_scripts, [])
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "page.js"
-            path.write_text(max(scripts, key=len), encoding="utf-8")
+            path.write_text(miniapp_ui.MINIAPP_JS, encoding="utf-8")
             result = subprocess.run(["node", "--check", str(path)], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_the_page_keeps_its_safety_properties(self):
         html = miniapp_ui.MINIAPP_HTML
-        self.assertIn('hashParams.get("t")', html)  # the admin token comes from the fragment, never the query
-        self.assertNotIn('params.get("t")', html)
+        js = miniapp_ui.MINIAPP_JS
+        css = miniapp_ui.MINIAPP_CSS
+        self.assertIn('hashParams.get("t")', js)  # the admin token comes from the fragment, never the query
+        self.assertNotIn('params.get("t")', js)
         self.assertEqual(html.count("<main"), 1)
-        self.assertIn("prefers-reduced-motion", html)
-        self.assertIn("[hidden] { display: none !important; }", html)
+        self.assertIn("prefers-reduced-motion", css)
+        self.assertIn("[hidden] { display: none !important; }", css)
         self.assertIn('role="status" aria-live="polite"', html)
 
 

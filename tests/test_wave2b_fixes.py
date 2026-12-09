@@ -233,7 +233,7 @@ class TestBug016BotCachePruning(unittest.IsolatedAsyncioTestCase):
 class TestBug017019020021UiAndCopy(unittest.TestCase):
     def test_quiet_hours_copy_and_miniapp_polling_and_tab_preservation(self):
         bot_src = (Path(__file__).resolve().parent.parent / "webmonitor" / "bot.py").read_text(encoding="utf-8")
-        ui_html = miniapp_ui.MINIAPP_HTML
+        ui_html = miniapp_ui.MINIAPP_JS
 
         # BUG-017 & BUG-019: 23:00 to 07:00 aligned with engine.py
         self.assertIn("۲۳:۰۰ تا ۰۷:۰۰", bot_src)
