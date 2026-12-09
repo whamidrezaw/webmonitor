@@ -259,9 +259,8 @@ def cmd_app_url(config, args) -> int:
             admins = store.admin_ids()
         admin_id = admins[0] if admins else "local"
         token = make_admin_token(miniapp_secret(store), admin_id)
-        host = "127.0.0.1" if config.challenge_host in ("", "0.0.0.0", "::") else config.challenge_host
-        port = config.challenge_port
-        url = f"http://{host}:{port}/app#t={token}"
+        host = "127.0.0.1" if config.challenge_host in ("", "0.0.0.0", "::") else config.challenge_host  # noqa: S104
+        url = f"http://{host}:{config.challenge_port}/app#t={token}"
         print(f"\nLocal MiniApp URL (Admin: {admin_id}):\n  {url}\n")
         print("Tip: Click or copy this URL into your browser to manage WebMonitor locally.")
         return 0
@@ -322,7 +321,7 @@ def _redacted_config_bytes(path: Path) -> bytes:
         if isinstance(raw.get("telegram"), dict):
             tg = dict(raw["telegram"])
             if tg.get("token"):
-                tg["token"] = "YOUR_TELEGRAM_BOT_TOKEN"
+                tg["token"] = "YOUR_TELEGRAM_BOT_TOKEN"  # noqa: S105
             if tg.get("chat_ids"):
                 tg["chat_ids"] = ["YOUR_CHAT_ID"]
             if "admin_ids" in tg:
@@ -427,7 +426,7 @@ async def cmd_health(config, args) -> int:
     """Ask the RUNNING monitor how it is doing. Exit code: 0 ok, 1 degraded, 2 down or not running."""
     import aiohttp
 
-    host = "127.0.0.1" if config.challenge_host in ("", "0.0.0.0", "::") else config.challenge_host
+    host = "127.0.0.1" if config.challenge_host in ("", "0.0.0.0", "::") else config.challenge_host  # noqa: S104
     url = f"http://{host}:{config.challenge_port}/health"
     try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:

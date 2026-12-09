@@ -109,8 +109,9 @@ class ChallengeManagerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
             await mgr.complete(s.token)
 
-        asyncio.create_task(finish_soon())
+        t = asyncio.create_task(finish_soon())
         kind, _ = await asyncio.wait_for(fut, timeout=2)
+        await t
         self.assertEqual(kind, "done")
 
     async def test_await_result_resolves_on_cancel(self):
@@ -122,8 +123,9 @@ class ChallengeManagerTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
             await mgr.cancel(s.token)
 
-        asyncio.create_task(cancel_soon())
+        t = asyncio.create_task(cancel_soon())
         kind, _ = await asyncio.wait_for(fut, timeout=2)
+        await t
         self.assertEqual(kind, "cancelled")
 
     async def test_complete_unknown_token_returns_false(self):
@@ -163,7 +165,7 @@ class MonitorHelpersPresenceTests(unittest.TestCase):
 class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
     def test_version_matches_release(self):
         import webmonitor
-        self.assertEqual(webmonitor.__version__, "3.1.2")
+        self.assertEqual(webmonitor.__version__, "3.2.0")
 
     def test_config_validates_challenge_port_and_ttl(self):
         from pathlib import Path
@@ -293,7 +295,7 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
 
         class DummyPage:
             mouse = DummyMouse()
-            frames = [DummyFrame()]
+            frames = (DummyFrame(),)
             async def query_selector(self, sel):
                 return None
 
@@ -385,7 +387,8 @@ class AuditRegressionTests(unittest.IsolatedAsyncioTestCase):
                 sess.frame_fn = fake_shot
 
                 class DummyCtx:
-                    acked = []
+                    def __init__(self):
+                        self.acked = []
                     async def ack(self, text="", alert=False):
                         self.acked.append(text)
 

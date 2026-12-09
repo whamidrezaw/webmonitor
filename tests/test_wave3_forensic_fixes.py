@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from webmonitor import miniapp_ui
-from webmonitor.bot import AdminBot, _Callback
+from webmonitor.bot import AdminBot
 from webmonitor.config import CrawlConfig, Watch, parse_config
 from webmonitor.engine import Monitor
 from webmonitor.fetchers import FetchError, HttpFetcher
@@ -137,7 +137,7 @@ class TestClick004And006BotCallbacksAndHelp(unittest.IsolatedAsyncioTestCase):
 
 class TestClick001002003005007MiniAppUiContracts(unittest.TestCase):
     def test_miniapp_ui_hardened_clicks_and_double_click_guards(self):
-        html = miniapp_ui.MINIAPP_HTML
+        html = miniapp_ui.MINIAPP_JS
 
         # CLICK-001: askConfirm checks inTelegram + isVersionAtLeast("6.2") + try/catch fallback
         m_confirm = re.search(r"function askConfirm\([\s\S]*?\n\}", html)
@@ -148,7 +148,7 @@ class TestClick001002003005007MiniAppUiContracts(unittest.TestCase):
         self.assertIn("window.confirm(message)", m_confirm.group(0))
 
         # CLICK-002: downloadLiveShot uses _currentLiveShot (no inline filename injection), https check, cancel & chat fallback
-        self.assertIn('onclick="downloadLiveShot(this)"', html)
+        self.assertIn('data-click="downloadLiveShot"', html)
         self.assertNotIn("downloadLiveShot('${escHtml(dlUrl)}'", html)
         m_shot = re.search(r"async function downloadLiveShot\([\s\S]*?\n\}", html)
         self.assertIsNotNone(m_shot)
@@ -170,8 +170,8 @@ class TestClick001002003005007MiniAppUiContracts(unittest.TestCase):
         self.assertIn("فایل JSON را مستقیماً برای چت ربات بفرستید", html)
 
         # CLICK-007: saveSiteName & saveSiteUrl disable button inside try/finally
-        self.assertIn('onclick="saveSiteName(this)"', html)
-        self.assertIn('onclick="saveSiteUrl(this)"', html)
+        self.assertIn('data-click="saveSiteName"', html)
+        self.assertIn('data-click="saveSiteUrl"', html)
         for fn in ("saveSiteName", "saveSiteUrl"):
             m_fn = re.search(rf"async function {fn}\([\s\S]*?\n\}}", html)
             self.assertIsNotNone(m_fn)

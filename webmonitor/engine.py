@@ -284,7 +284,7 @@ class Monitor:
         try:
             await self.challenge.start()
             self._challenge_ready = True
-            ch_host = "127.0.0.1" if self.config.challenge_host in ("", "0.0.0.0", "::") else self.config.challenge_host
+            ch_host = "127.0.0.1" if self.config.challenge_host in ("", "0.0.0.0", "::") else self.config.challenge_host  # noqa: S104
             log.info("Local MiniApp listening on http://%s:%d/app (run 'python monitor_system.py app-url' for a signed link)",
                      ch_host, self.config.challenge_port)
         except Exception as exc:
@@ -369,8 +369,8 @@ class Monitor:
             await asyncio.gather(*tasks, return_exceptions=True)
             try:
                 await asyncio.wait_for(self.dispatch_pending(), timeout=15)
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("shutdown dispatch_pending failed: %s", exc)
 
     def _spawn(self, name: str, factory) -> asyncio.Task:
         """A background task that is restarted (and reported) instead of dying silently."""
@@ -444,7 +444,7 @@ class Monitor:
     # ------------------------------------------------------------------ scheduling
 
     async def _watch_loop(self, w) -> None:
-        await asyncio.sleep(random.uniform(0.5, min(8.0, max(1.0, w.interval_seconds / 2))))
+        await asyncio.sleep(random.uniform(0.5, min(8.0, max(1.0, w.interval_seconds / 2))))  # noqa: S311
         trigger = self._triggers[w.id]
         while True:
             trigger.clear()
@@ -468,7 +468,7 @@ class Monitor:
     def next_delay(self, w) -> float:
         """Seconds until the next check: the interval plus jitter, doubled per consecutive failure
         (from the second one) up to BACKOFF_CAP — hammering a blocking site only extends the ban."""
-        delay = w.interval_seconds + random.uniform(0, w.jitter_seconds)
+        delay = w.interval_seconds + random.uniform(0, w.jitter_seconds)  # noqa: S311
         state = self.store.watch_state(w.id)
         errors = state.get("consecutive_errors") or 0
         last_error = (state.get("last_error") or "").lower()
@@ -677,8 +677,8 @@ class Monitor:
                     for tok in list(getattr(self.challenge, "_sessions", {})):
                         try:
                             await self.challenge.cancel(tok)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.debug("factory reset challenge cancel failed for %s: %s", tok, exc)
                 db_counts = self.store.factory_reset_panel(disconnect_channels=disconnect_channels)
                 shots_removed = self._clear_shots_dir()
                 cookie_files_removed = await self._clear_all_cookie_files()
@@ -705,8 +705,8 @@ class Monitor:
                     for sess in self.challenge.list_active(owner_id=scoped):
                         try:
                             await self.challenge.cancel(sess.token, owner_id=scoped)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            log.debug("tenant factory reset challenge cancel failed for %s: %s", sess.token, exc)
                 shots_removed = sum(self._clear_shots_dir(wid) for wid in target_wids)
                 cookie_files_removed = 0
                 for wid in target_wids:
@@ -1278,7 +1278,7 @@ class Monitor:
         has_public_miniapp = (
             bool(miniapp_base.startswith(("https://", "http://")))
             and bool(miniapp_host)
-            and miniapp_host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")
+            and miniapp_host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0")  # noqa: S104
             and not miniapp_host.startswith("127.")
         )
         tunnel_url = (
@@ -1307,7 +1307,7 @@ class Monitor:
         ]
         payload = report.info_event(header, ["\n".join(body)], silent=False)
         host = (self.config.challenge_host or "").strip().lower()
-        is_local_host = (host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or host.startswith("127.")) and not has_public_miniapp
+        is_local_host = (host in ("127.0.0.1", "localhost", "::1", "0.0.0.0") or host.startswith("127.")) and not has_public_miniapp  # noqa: S104
         buttons = [
             [{"text": "🖱 کلیک خودکار چک‌باکس کلودفلر", "callback_data": f"+ck:{session.token}:cf"}],
             [{"text": "📸 دریافت عکس لحظه‌ای صفحه", "callback_data": f"+ck:{session.token}:rf"}],
@@ -1335,8 +1335,8 @@ class Monitor:
                         chat_id, f"challenge-{w.id}.jpg", frame,
                         f"📸 تصویر فعلی مرورگر سرور برای «{esc(w.label)}»"
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("challenge screenshot send_photo failed for %s: %s", w.id, exc)
             for index, text in enumerate(parts):
                 try:
                     await self.notifier.send_text(
@@ -1761,7 +1761,7 @@ class Monitor:
 
     async def _crawl_loop(self, w) -> None:
         wake, pending = self._crawl_wake[w.id], self._crawl_pending[w.id]
-        if await self._sleep_or_stop(random.uniform(10, 20)):  # let the start page get its baseline first
+        if await self._sleep_or_stop(random.uniform(10, 20)):  # let the start page get its baseline first  # noqa: S311
             return
         consecutive_skips = 0
         while not self._stop.is_set():
@@ -1903,7 +1903,7 @@ class Monitor:
         async with dom_sem:
             lo, hi = self.crawl_jitter_range
             if hi > 0:
-                await asyncio.sleep(random.uniform(lo, hi))
+                await asyncio.sleep(random.uniform(lo, hi))  # noqa: S311
             engine = self._usable_engine(target)
             chain = [engine]
             if target.engine == "auto":
@@ -2809,12 +2809,11 @@ class Monitor:
                 try:
                     if zip_size <= TELEGRAM_BACKUP_MAX_BYTES:
                         async with self._heavy_upload_sem:
-                            zip_bytes = await asyncio.to_thread(zip_path.read_bytes)
                             size_mb = zip_size / (1024 * 1024)
                             await self.notifier.send_document(
                                 chat_id,
                                 zip_path.name,
-                                zip_bytes,
+                                zip_path,
                                 f"🗄 پشتیبان فشردهٔ دیتابیس ({fa_digits(f'{size_mb:.1f}')} مگابایت · {fa_digits(watch_count)} سایت)",
                                 silent=silent,
                                 content_type="application/zip",

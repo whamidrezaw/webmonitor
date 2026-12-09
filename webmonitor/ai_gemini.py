@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import html as html_lib
+import logging
 import os
 import re
 import struct
@@ -20,6 +21,8 @@ from typing import Any
 import aiohttp
 
 from .logfmt import redact_secrets
+
+log = logging.getLogger("webmonitor.ai_gemini")
 
 DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 ALLOWED_MODEL_PRESETS = ("gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash")
@@ -147,7 +150,7 @@ def encrypt_api_key(plain: str, secret: str, owner_id: str) -> str:
     nonce = os.urandom(16)
     pt = raw.encode("utf-8")
     ks = _keystream(enc_key, nonce, len(pt))
-    ct = bytes(a ^ b for a, b in zip(pt, ks))
+    ct = bytes(a ^ b for a, b in zip(pt, ks, strict=True))
     aad = b"enc1:" + str(owner_id or "").strip().encode("utf-8") + b"\x00"
     tag = hmac.new(mac_key, aad + nonce + ct, hashlib.sha256).digest()
     blob = base64.urlsafe_b64encode(nonce + ct + tag).decode("ascii")
@@ -174,7 +177,7 @@ def decrypt_api_key(blob: str, secret: str, owner_id: str) -> str:
     if not hmac.compare_digest(tag, expected_tag):
         return ""
     ks = _keystream(enc_key, nonce, len(ct))
-    pt = bytes(a ^ b for a, b in zip(ct, ks))
+    pt = bytes(a ^ b for a, b in zip(ct, ks, strict=True))
     try:
         return pt.decode("utf-8").strip()
     except UnicodeDecodeError:
@@ -739,8 +742,8 @@ def _format_snapshot_text(snapshot_raw: str) -> str:
                     return text
             elif isinstance(obj, list):
                 return "\n".join(str(x) for x in obj[:200])
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("failed to parse snapshot JSON for AI prompt: %s", exc)
     return raw
 
 

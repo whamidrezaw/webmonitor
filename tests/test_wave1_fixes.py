@@ -19,7 +19,7 @@ from webmonitor.challenge import ChallengeManager
 from webmonitor.config import TelegramConfig, parse_config
 from webmonitor.engine import Monitor
 from webmonitor.miniapp import MiniApp
-from webmonitor.miniapp_ui import MINIAPP_HTML
+from webmonitor.miniapp_ui import MINIAPP_JS
 from webmonitor.notifier import TelegramApiError, TelegramNotifier, utf16_len
 
 
@@ -281,19 +281,19 @@ class TestSec003AndBug014BotHardening(unittest.IsolatedAsyncioTestCase):
 
 class TestXss001MiniAppSanitization(unittest.TestCase):
     def test_sanitizers_and_safe_href_wired_in_miniapp_ui(self):
-        self.assertIn("function safeHref(u)", MINIAPP_HTML)
-        self.assertIn("function safeImageDataUrl(u)", MINIAPP_HTML)
-        self.assertIn("function sanitizeTelegramHtml(raw)", MINIAPP_HTML)
+        self.assertIn("function safeHref(u)", MINIAPP_JS)
+        self.assertIn("function safeImageDataUrl(u)", MINIAPP_JS)
+        self.assertIn("function sanitizeTelegramHtml(raw)", MINIAPP_JS)
         # Ensure all 4 raw HTML diff slots use sanitizeTelegramHtml
-        self.assertNotIn("<div>${ev.header_html}</div>", MINIAPP_HTML)
-        self.assertNotIn('<div class="diff-block">${ev.header_html}</div>', MINIAPP_HTML)
-        self.assertIn("sanitizeTelegramHtml(ev.header_html)", MINIAPP_HTML)
-        self.assertIn("sanitizeTelegramHtml(formatDiffHtml(b))", MINIAPP_HTML)
+        self.assertNotIn("<div>${ev.header_html}</div>", MINIAPP_JS)
+        self.assertNotIn('<div class="diff-block">${ev.header_html}</div>', MINIAPP_JS)
+        self.assertIn("sanitizeTelegramHtml(ev.header_html)", MINIAPP_JS)
+        self.assertIn("sanitizeTelegramHtml(formatDiffHtml(b))", MINIAPP_JS)
         # Ensure image_data_url uses safeImageDataUrl
-        self.assertIn('src="${safeImageDataUrl(res.image_data_url)}"', MINIAPP_HTML)
+        self.assertIn('src="${safeImageDataUrl(res.image_data_url)}"', MINIAPP_JS)
         # Ensure no raw escHtml in href attributes for dynamic URLs
-        self.assertEqual(len(re.findall(r'href="\$\{escHtml\((?:ev\.url|s\.page_url|p\.url)\)\}"', MINIAPP_HTML)), 0)
-        self.assertGreaterEqual(MINIAPP_HTML.count("safeHref("), 5)
+        self.assertEqual(len(re.findall(r'href="\$\{escHtml\((?:ev\.url|s\.page_url|p\.url)\)\}"', MINIAPP_JS)), 0)
+        self.assertGreaterEqual(MINIAPP_JS.count("safeHref("), 5)
 
 
 if __name__ == "__main__":

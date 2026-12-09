@@ -14,7 +14,7 @@ log = logging.getLogger("webmonitor")
 _WS_RE = re.compile(r"\s+")
 # Invisible formatting characters that only add noise to comparisons.
 # ZWNJ (U+200C) and ZWJ (U+200D) are meaningful in Persian and are kept.
-_INVISIBLE_RE = re.compile("[­​‎‏‪-‮⁦-⁩﻿]")
+_INVISIBLE_RE = re.compile("[\u00ad\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 
 

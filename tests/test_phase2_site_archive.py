@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -47,9 +48,10 @@ class _FakeTelegram:
     async def answer_callback(self, query_id: str, text: str = "", alert: bool = False):
         self.acks.append((query_id, text, alert))
 
-    async def send_document(self, chat_id: str, filename: str, data: bytes, caption: str = "",
-                            content_type: str = "application/octet-stream", **_kw):
-        self.docs.append((str(chat_id), filename, data, caption, content_type))
+    async def send_document(self, chat_id: str, filename: str, data: bytes | os.PathLike[str] | Path,
+                            caption: str = "", content_type: str = "application/octet-stream", **_kw):
+        raw = Path(data).read_bytes() if isinstance(data, os.PathLike) else data  # noqa: ASYNC240
+        self.docs.append((str(chat_id), filename, raw, caption, content_type))
         return {"message_id": 200 + len(self.docs)}
 
     async def close(self):

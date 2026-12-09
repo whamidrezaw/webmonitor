@@ -41,7 +41,7 @@ from .netguard import is_public_host  # noqa: F401 - also imported from here by 
 from .notifier import NotifyError, TelegramApiError, build_parts
 from .registry import default_crawl
 from .tenants import (
-    ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
+    ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, QuotaError, TenantUser,
     USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     validate_tenant_proxy, verify_and_bind_channel,
 )
@@ -1241,20 +1241,33 @@ class AdminBot:
         owner = self._owner(chat_id, uid)
         records = self.m.registry.records(owner_id=owner)
         store, now = self.m.store, time.time()
+        rec_meta = [(r.id, r.watch is None, bool(r.watch and r.watch.enabled)) for r in records]
+
+        def _load_menu_stats():
+            counts_by_id = {
+                wid: bool(store.watch_state(wid).get("consecutive_errors"))
+                for wid, broken, enabled in rec_meta
+                if not broken and enabled
+            }
+            ev_counts = store.event_counts_since(now - 86400)
+            chans = store.list_user_channels(owner)
+            return counts_by_id, ev_counts, chans
+
+        err_map, ev_counts, channels = await asyncio.to_thread(_load_menu_stats)
         health = Counter()
-        for r in records:
-            if r.watch is None:
+        for wid, broken, enabled in rec_meta:
+            if broken:
                 health["broken"] += 1
-            elif not r.watch.enabled:
+            elif not enabled:
                 health["paused"] += 1
-            elif store.watch_state(r.id).get("consecutive_errors"):
+            elif err_map.get(wid):
                 health["failing"] += 1
             else:
                 health["ok"] += 1
-        rec_ids = {r.id for r in records}
+        rec_ids = {wid for wid, _, _ in rec_meta}
         changes = sum(
             counts[kind]
-            for wid, counts in store.event_counts_since(now - 86400).items()
+            for wid, counts in ev_counts.items()
             if wid in rec_ids
             for kind in DIGESTABLE
         )
@@ -1268,7 +1281,6 @@ class AdminBot:
                   f"👁 <b>{fa_digits(len(records))}</b> سایت زیر نظر — " + " · ".join(status),
                   f"🔔 تغییرات و خبرهای ۲۴ ساعت اخیر: <b>{fa_digits(changes)}</b>"]
         actor = self._actor(owner)
-        channels = store.list_user_channels(owner)
         if actor is not None:
             lim = actor.effective_limits()
             plan_name = "SuperAdmin" if actor.is_superadmin else lim.plan.capitalize()
@@ -1409,14 +1421,14 @@ class AdminBot:
                 when = fa_elapsed(time.time() - int(ts)) + " پیش"
                 route_label = {"direct": "مستقیم", "warp": "WARP", "custom-proxy": "پروکسی"}.get(route, route)
                 lines.append(f"🌐 IP فعلی: <code>{esc(ip)}</code> ({route_label}، {when})")
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("failed to parse cached exit IP %r: %s", cached, exc)
         try:
             eff = self.m._effective_timeout(w)
             if eff > w.timeout_seconds:
                 lines.append(f"🐢 timeout خودکار: {fa_digits(int(eff))}s (سایت کند است)")
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("failed to compute effective timeout for %s: %s", w.id, exc)
         if w.proxy:
             lines.append(f"🌐 پروکسی اختصاصی: <code>{esc(w.proxy.server)}</code>")
         elif self._routed(w):
@@ -1629,11 +1641,10 @@ class AdminBot:
             )
             try:
                 async with self.m._heavy_upload_sem:
-                    data = await asyncio.to_thread(archive.path.read_bytes)
                     await self.tg.send_document(
                         chat_id,
                         archive.filename,
-                        data,
+                        archive.path,
                         caption,
                         content_type="application/zip",
                     )
@@ -1647,7 +1658,7 @@ class AdminBot:
         if record is None:
             await self.show_list(chat_id, edit=edit)
             return
-        rows = self.m.store.recent_events(record.id, 12)
+        rows = await asyncio.to_thread(self.m.store.recent_events, record.id, 12)
         lines = [f"📜 <b>تاریخچهٔ «{esc(record.label)}»</b>", RULE]
         if not rows:
             lines.append("هنوز رویدادی ثبت نشده است.")
@@ -2175,8 +2186,8 @@ class AdminBot:
                                              [("✅ حل شد (ذخیره کوکی)", f"ck:{token}:ok"), ("❌ لغو", f"cc:{token}")]),
                         )
                         return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("challenge cf capture failed for %s: %s", token, exc)
             await self._show(
                 chat_id,
                 "✅ کلیک خودکار امتحان شد. اگر صفحه باز شده است دکمهٔ «✅ حل شد» را بزنید.",
@@ -2203,8 +2214,8 @@ class AdminBot:
                                              [("✅ حل شد (ذخیره کوکی)", f"ck:{token}:ok"), ("❌ لغو", f"cc:{token}")]),
                         )
                         return
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.debug("challenge rf capture failed for %s: %s", token, exc)
             await self.tg.send_text(chat_id, "⚠️ امکان گرفتن عکس لحظه‌ای در حال حاضر وجود ندارد.")
         elif op in ("ok", "okf"):
             if op == "ok":
@@ -3008,8 +3019,8 @@ class AdminBot:
             return
         try:
             await self.tg.call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-        except Exception:
-            pass
+        except Exception as exc:
+            log.debug("deleteMessage failed for %s/%s: %s", chat_id, message_id, exc)
 
     async def _handle_input(self, chat_id: str, uid: str, session: Session, text: str,
                             *, message_id: int | None = None) -> None:
@@ -3428,8 +3439,8 @@ class AdminBot:
                     f"🎉 <b>حساب شما روی پلن {plan.capitalize()} تأیید و فعال شد!</b>\n"
                     "برای شروع کار، دستور /panel را ارسال کنید.",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("failed to notify approved user %s: %s", target_uid, exc)
             await self.show_superadmin_user_detail(chat_id, target_uid, edit=edit)
         elif sub == "su" and len(args) > 1:
             target_uid = args[1]
@@ -3450,7 +3461,7 @@ class AdminBot:
             await ctx.ack()
             await self._show(
                 chat_id,
-                f"🛡 <b>سقف ایمنی زیرصفحهٔ کل سیستم</b>\n" + RULE + "\n"
+                "🛡 <b>سقف ایمنی زیرصفحهٔ کل سیستم</b>\n" + RULE + "\n"
                 f"مقدار فعلی: <b>{cur_txt}</b>\n\n"
                 f"عدد جدید را بین <code>0</code> (نامحدود مطلق) تا <code>{MAX_SYSTEM_SUBPAGE_HARD_CAP}</code> بفرستید:",
                 kb([("❌ انصراف", "sa:m")]),
@@ -3899,10 +3910,14 @@ class AdminBot:
                 saved = self.m.store.get_latest_ai_analysis(owner, "site", record.id, fingerprint=fp)
                 if saved is None:
                     owner_f = None if self._use_legacy_scope(owner) else owner
-                    evs = self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_f)
-                    pages_iter = self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)
+                    evs, pages_list = await asyncio.to_thread(
+                        lambda: (
+                            self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_f),
+                            list(self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)),
+                        )
+                    )
                     res = await analyze_site_snapshot(
-                        http_sess, cfg, watch=record.watch, pages_iter=pages_iter,
+                        http_sess, cfg, watch=record.watch, pages_iter=pages_list,
                         latest_events=evs, total_pages=total_pages,
                     )
                     if not res.ok:

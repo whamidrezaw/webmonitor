@@ -13,16 +13,9 @@ Design notes (governed by DESIGN.md)
   and portable JSON watch backup export/import.
 """
 
-MINIAPP_HTML = r"""<!doctype html>
-<html lang="fa" dir="rtl" class="dark">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<meta name="theme-color" id="meta-theme-color" content="#0b0f17">
-<title>داشبورد هوشمند مانیتور</title>
-<script src="https://telegram.org/js/telegram-web-app.js"></script>
-<style>
-:root {
+import hashlib
+
+MINIAPP_CSS = r""":root {
   color-scheme: dark;
   --bg: var(--tg-theme-secondary-bg-color, #0b0f17);
   --card: var(--tg-theme-bg-color, #151c28);
@@ -288,239 +281,120 @@ img.live-shot { width: 100%; border-radius: 10px; border: 1px solid var(--border
 .profile-btn:hover, .profile-btn.active { border-color: var(--primary); background: color-mix(in srgb, var(--primary) 12%, var(--card)); }
 .profile-btn b { font-size: 12.5px; display: flex; align-items: center; gap: 4px; }
 .profile-btn small { font-size: 11px; color: var(--muted); line-height: 1.35; }
-</style>
-</head>
-<body>
-<a class="skip-link" href="#main">پرش به محتوای اصلی</a>
-<header class="top">
-  <button class="brand" onclick="showHome()" aria-label="بازگشت به صفحهٔ اصلی">
-    <span class="brand-icon" aria-hidden="true">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="9"></circle>
-        <circle cx="12" cy="12" r="4"></circle>
-        <path d="M12 3v3M21 12h-3M12 12l5.2-5.2"></path>
-      </svg>
-    </span>
-    <span class="brand-text">
-      <h1 id="nav-title">مانیتور سایت‌ها</h1>
-      <small id="nav-sub">در حال اتصال…</small>
-    </span>
-  </button>
-  <div class="top-actions" id="top-actions">
-    <button class="btn sm" id="btn-top-admin" onclick="openAdminModal()" aria-label="مدیریت پلتفرم" title="مدیریت پلتفرم" hidden>👑</button>
-    <button class="btn sm" id="btn-top-channels" onclick="openChannelsModal()" aria-label="کانال‌های من" title="کانال‌های من" hidden>📢</button>
-    <button class="btn icon-btn" id="btn-top-settings" onclick="openSettingsModal()" aria-label="تنظیمات کلی" title="تنظیمات کلی">⚙️</button>
-    <button class="btn primary" id="btn-top-add" onclick="openAddModal()" aria-label="افزودن سایت جدید">➕ سایت</button>
-  </div>
-</header>
+.u-s0 { margin-bottom:8px; }
+.u-s1 { display:flex;align-items:center;gap:8px; }
+.u-s2 { display:flex;gap:6px;flex-wrap:wrap; }
+.u-s3 { display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px; }
+.u-s4 { display:flex;flex-direction:column;gap:12px; }
+.u-s5 { flex:1; }
+.u-s6 { padding:0; }
+.u-s7 { display:flex;gap:8px;justify-content:flex-end; }
+.u-s8 { display:flex;justify-content:flex-end;margin-top:14px; }
+.u-s9 { max-width:640px; }
+.u-s10 { max-width:660px; }
+.u-s11 { margin:0;font-size:15px; }
+.u-s12 { max-width:680px; }
+.u-s13 { display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap; }
+.u-s14 { margin:0; }
+.u-s15 { display:flex;gap:6px;align-items:center; }
+.u-s16 { font-size:12px;color:var(--muted);margin:0 0 8px; }
+.u-s17 { position:relative;background:#000;border-radius:10px;overflow:hidden;border:1px solid var(--border); }
+.u-s18 { width:100%;display:block;cursor:crosshair; }
+.u-s19 { margin-top:8px; }
+.u-s20 { display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;justify-content:space-between; }
+.u-s21 { vertical-align:middle;display:inline-block; }
+.u-s22 { display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px; }
+.u-s23 { display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);gap:8px;flex-wrap:wrap; }
+.u-s24 { display:flex;gap:8px;align-items:center; }
+.u-s25 { margin-top:6px; }
+.u-s26 { margin:0;height:70px; }
+.u-s27 { font-size:18px;line-height:1.5; }
+.u-s28 { font-size:12px;word-break:break-all;display:inline-block; }
+.u-s29 { display:flex;gap:8px;flex-wrap:wrap;margin-top:10px; }
+.u-s30 { margin:10px 0 0; }
+.u-s31 { margin-top:10px; }
+.u-s32 { display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap; }
+.u-s33 { flex-wrap:wrap; }
+.u-s34 { max-width:210px; }
+.u-s35 { width:96px; }
+.u-s36 { display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap; }
+.u-s37 { font-size:15px; }
+.u-s38 { display:flex;gap:8px;margin-top:8px;flex-wrap:wrap; }
+.u-s39 { display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px; }
+.u-s40 { font-size:15px;margin:0; }
+.u-s41 { padding:8px 0;border-bottom:1px solid var(--border);font-size:12px; }
+.u-s42 { font-weight:700; }
+.u-s43 { display:inline-block;word-break:break-all; }
+.u-s44 { color:var(--muted); }
+.u-s45 { margin:0;background:var(--bg); }
+.u-s46 { display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px; }
+.u-s47 { font-size:12.5px;padding:4px 0;border-bottom:1px solid var(--border); }
+.u-s48 { font-size:12px;color:var(--muted); }
+.u-s49 { margin:6px 0 0; }
+.u-s50 { color:var(--text); }
+.u-s51 { font-size:11.5px;color:var(--muted);margin-bottom:4px; }
+.u-s52 { padding:14px; }
+.u-s53 { margin:0;padding:10px 12px; }
+.u-s54 { font-size:12px;color:var(--muted);margin-bottom:4px; }
+.u-s55 { font-size:13px; }
+.u-s56 { display:flex;gap:8px;flex-wrap:wrap; }
+.u-s57 { display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--muted);cursor:pointer; }
+.u-s58 { display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap; }
+.u-s59 { display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap; }
+.u-s60 { font-size:12px;display:flex;flex-direction:column;gap:3px;flex:1;min-width:190px; }
+.u-s61 { display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px; }
+.u-s62 { font-size:12px;display:flex;flex-direction:column;gap:3px; }
+.u-s63 { display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer; }
+.u-s64 { margin-bottom:8px;padding:10px 12px; }
+.u-s65 { display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap; }
+.u-s66 { display:flex;align-items:center;gap:6px;min-width:0; }
+.u-s67 { padding:2px 8px;min-height:28px;font-weight:700; }
+.u-s68 { font-size:11px;color:var(--muted); }
+.u-s69 { font-size:12px;line-height:1.6;color:var(--text); }
+.u-s70 { font-size:11px;color:var(--muted);direction:ltr;text-align:left;word-break:break-all;margin-top:2px; }
+.u-s71 { margin-top:6px;display:flex;gap:6px;flex-wrap:wrap; }
+.u-s72 { display:flex;justify-content:space-between;align-items:center;margin-bottom:6px; }
+.u-s73 { margin:0 0 10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap; }
+.u-s74 { display:flex;flex-direction:column;gap:2px; }
+.u-s75 { color:var(--muted);font-size:12px; }
+.u-s76 { margin-top:20px;text-align:center;padding:24px 16px; }
+.u-s77 { font-size:40px;margin-bottom:8px; }
+.u-s78 { margin:0 0 8px; }
+.u-s79 { color:var(--muted);font-size:13px;margin:0; }
+.u-s80 { margin-top:20px;padding:20px 16px; }
+.u-s81 { text-align:center;margin-bottom:14px; }
+.u-s82 { font-size:38px;margin-bottom:6px; }
+.u-s83 { margin:0 0 6px; }
+.u-s84 { border:none;padding:0; }
+.u-s85 { margin-top:12px;text-align:center; }
+.u-s86 { height:64px; }
+.u-s87 { padding:10px 0; }
+.u-s88 { display:flex;gap:6px;flex-wrap:wrap;margin-top:4px; }
+.u-s89 { padding:16px 8px; }
+.u-s90 { padding-top:0; }
+.u-s91 { height:90px; }
+.u-s92 { margin-top:8px;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px; }
+.u-s93 { cursor:pointer;font-size:12.5px;font-weight:600; }
+.u-s94 { margin-inline-start:6px; }
+.u-s95 { display:flex;flex-direction:column;gap:8px;margin-top:10px; }
+.u-s96 { display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px; }
+.u-s97 { display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px; }
+.u-s98 { display:flex;align-items:center;gap:5px;cursor:pointer; }
+.u-s99 { display:flex;gap:6px;flex-wrap:wrap;margin-top:6px; }
+.u-s100 { padding:12px; }
+.u-s101 { display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px; }
+.u-s102 { margin:0 0 12px;background:var(--bg); }
+.u-s103 { display:flex;gap:12px;flex-wrap:wrap;font-size:13px; }
+.u-s104 { width:76px; }
+.u-s105 { margin-top:12px; }
+.u-s106 { margin:8px 0; }
+.u-s107 { display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px; }
+.u-s108 { margin:0 0 10px;background:var(--bg);max-height:46vh;overflow-y:auto;line-height:1.8;font-size:13.5px;word-break:break-word; }
+.u-s109 { display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px; }
+.u-s110 { padding:8px 0 0; }
+"""
 
-<main class="container" id="main">
-  <!-- ACCOUNT GATE (PENDING / SUSPENDED) -->
-  <div id="view-account-gate" hidden></div>
-
-  <!-- HOME -->
-  <div id="view-home">
-    <div id="account-quota-strip" hidden></div>
-    <div id="challenge-banner"></div>
-    <button class="health" id="health-strip" aria-expanded="false" aria-controls="health-detail" onclick="toggleHealth()" hidden>
-      <span class="dot" aria-hidden="true"></span>
-      <span class="txt" id="health-text"></span>
-      <span class="chev" aria-hidden="true">▾</span>
-    </button>
-    <div class="health-detail" id="health-detail" hidden></div>
-
-    <div class="view-switch" role="tablist" aria-label="انتخاب نمای اصلی داشبورد">
-      <button class="vtab active" role="tab" id="view-tab-sites" aria-selected="true" onclick="setHomeView('sites')">📋 لیست سایت‌ها</button>
-      <button class="vtab" role="tab" id="view-tab-events" aria-selected="false" onclick="setHomeView('events')">⚡ جریان رویدادها</button>
-      <button class="vtab" type="button" id="btn-bulk-mode" onclick="toggleBulkMode()">☑️ انتخاب گروهی</button>
-    </div>
-
-    <div class="chips" id="filter-chips" role="group" aria-label="فیلتر سایت‌ها"></div>
-    <div class="toolbar">
-      <input class="input" id="site-q" type="search" aria-label="جستجوی نام یا آدرس سایت" placeholder="🔍 نام سایت یا آدرس… (کلید /)" oninput="onSearchInput()">
-      <button class="btn" type="button" onclick="openCmdModal()" title="فرمان سریع و پرش به سایت (Ctrl+K)" aria-label="فرمان سریع و پرش به سایت">⌘</button>
-      <button class="btn" type="button" onclick="runHistorySearch()" title="جستجو در تاریخچهٔ تغییرات" aria-label="جستجو در تاریخچهٔ تغییرات">🕘</button>
-      <button class="btn" type="button" onclick="checkAllSites()" title="بررسی فوری همهٔ سایت‌ها" aria-label="بررسی فوری همهٔ سایت‌ها">🔄</button>
-    </div>
-    <div id="search-results" aria-live="polite"></div>
-    <div id="sites-list" role="list"></div>
-    <div id="events-feed-panel" hidden>
-      <div class="chips" id="events-filter-chips" style="margin-bottom:8px">
-        <button class="fchip active-chip" id="ef-all" aria-pressed="true" onclick="loadEventsFeed('all')">همه رویدادها</button>
-        <button class="fchip" id="ef-changes" aria-pressed="false" onclick="loadEventsFeed('changes')">🔔 فقط تغییرات</button>
-        <button class="fchip" id="ef-errors" aria-pressed="false" onclick="loadEventsFeed('errors')">⚠️ فقط خطاها</button>
-      </div>
-      <div id="events-feed-list"></div>
-    </div>
-    <div id="bulk-bar" class="bulk-bar" hidden>
-      <div style="display:flex;align-items:center;gap:8px">
-        <b id="bulk-count">۰ سایت انتخاب شد</b>
-        <button class="btn sm" type="button" onclick="selectAllSites(true)">انتخاب همه</button>
-        <button class="btn sm" type="button" onclick="selectAllSites(false)">لغو انتخاب</button>
-      </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button class="btn sm primary" type="button" onclick="runBulkAction('check')">🔄 بررسی</button>
-        <button class="btn sm" type="button" onclick="runBulkAction('pause')">⏸ توقف</button>
-        <button class="btn sm" type="button" onclick="runBulkAction('resume')">▶️ ادامه</button>
-        <button class="btn sm" type="button" onclick="runBulkAction('silent_on')">🔕 بی‌صدا</button>
-        <button class="btn sm" type="button" onclick="runBulkAction('silent_off')">🔔 صدادار</button>
-        <button class="btn sm danger" type="button" onclick="runBulkAction('delete')">🗑 حذف</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- ONE SITE -->
-  <div id="view-site" hidden>
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-      <button class="btn sm" onclick="showHome()">➡️ همهٔ سایت‌ها</button>
-      <div id="site-top-badges"></div>
-    </div>
-    <div class="panel-box" id="site-header-card"></div>
-    <div class="tabs" role="tablist" aria-label="بخش‌های سایت" id="site-tabs">
-      <button class="tab" role="tab" id="tab-btn-overview" aria-controls="site-tab-overview" aria-selected="true" onclick="switchSiteTab('overview')">📊<br>وضعیت</button>
-      <button class="tab" role="tab" id="tab-btn-diffs" aria-controls="site-tab-diffs" aria-selected="false" tabindex="-1" onclick="switchSiteTab('diffs')">🕘<br>تاریخچه</button>
-      <button class="tab" role="tab" id="tab-btn-settings" aria-controls="site-tab-settings" aria-selected="false" tabindex="-1" onclick="switchSiteTab('settings')">⚙️<br>تنظیمات</button>
-      <button class="tab" role="tab" id="tab-btn-subpages" aria-controls="site-tab-subpages" aria-selected="false" tabindex="-1" onclick="switchSiteTab('subpages')">📂<br>صفحات و کوکی</button>
-    </div>
-    <div id="site-tab-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></div>
-    <div id="site-tab-diffs" role="tabpanel" aria-labelledby="tab-btn-diffs" hidden></div>
-    <div id="site-tab-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden></div>
-    <div id="site-tab-subpages" role="tabpanel" aria-labelledby="tab-btn-subpages" hidden></div>
-  </div>
-</main>
-
-<!-- ADD SITE -->
-<div class="modal-backdrop" id="modal-add" role="dialog" aria-modal="true" aria-labelledby="add-title" aria-hidden="true">
-  <div class="modal">
-    <h2 id="add-title">➕ افزودن سایت جدید</h2>
-    <div style="display:flex;flex-direction:column;gap:12px">
-      <div id="add-profiles-box"></div>
-      <div><label class="lbl" for="add-url">🔗 آدرس صفحه یا @کانال تلگرام</label>
-        <div class="row-inline">
-          <input class="input" id="add-url" dir="ltr" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://teheran.diplo.de/ir-fa" oninput="onAddUrlEdit()" style="flex:1">
-          <button class="btn sm" type="button" id="btn-analyze" onclick="runSmartAnalyze()">🔎 بررسی هوشمند</button>
-        </div>
-      </div>
-      <div id="add-analysis-box" hidden></div>
-      <div><label class="lbl" for="add-name">📝 نام دلخواه</label>
-        <input class="input" id="add-name" placeholder="مثلاً: سفارت آلمان — بخش ویزا"></div>
-      <div><label class="lbl" for="add-type">🧭 نوع پایش</label>
-        <select class="input" id="add-type">
-          <option value="page">📄 کل صفحه یا بخش انتخابی (کلمه‌به‌کلمه)</option>
-          <option value="headlines">📰 تیترهای خبری جدید</option>
-          <option value="items">📌 فهرست آیتم‌ها / کانال تلگرام</option>
-          <option value="feed">📡 خبرخوان RSS/Atom</option>
-          <option value="json">🎓 ظرفیت آزمون / دادهٔ API</option>
-        </select></div>
-      <div><label class="lbl" for="add-interval">⏱ فاصلهٔ بررسی</label>
-        <select class="input" id="add-interval">
-          <option value="60">هر ۱ دقیقه</option><option value="120">هر ۲ دقیقه</option><option value="180">هر ۳ دقیقه</option>
-          <option value="300">هر ۵ دقیقه</option><option value="900" selected>هر ۱۵ دقیقه</option><option value="1800">هر ۳۰ دقیقه</option>
-          <option value="3600">هر ۱ ساعت</option><option value="7200">هر ۲ ساعت</option><option value="10800">هر ۳ ساعت</option>
-          <option value="21600">هر ۶ ساعت</option><option value="43200">هر ۱۲ ساعت</option><option value="86400">هر ۲۴ ساعت</option>
-        </select></div>
-      <div><label class="lbl" for="add-keywords">🔑 کلمات کلیدی مهم (با ویرگول جدا کنید)</label>
-        <input class="input" id="add-keywords" placeholder="نوبت, ویزا, Termin, appointment"></div>
-      <div class="setting-row" style="padding:0">
-        <div class="setting-info"><b id="add-crawl-lbl">🕷 خزش خودکار زیرصفحه‌ها</b><small>پایش لینک‌ها و زیرصفحه‌های داخلی این بخش</small></div>
-        <button class="switch on" id="add-crawl" role="switch" aria-checked="true" aria-labelledby="add-crawl-lbl" onclick="toggleSwitch(this)"></button>
-      </div>
-      <div style="display:flex;gap:8px;justify-content:flex-end">
-        <button class="btn" type="button" onclick="closeModals()">انصراف</button>
-        <button class="btn primary" id="btn-submit-add" type="button" onclick="submitAddSite()">✅ ذخیره و شروع پایش</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- GLOBAL SETTINGS -->
-<div class="modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="gs-title" aria-hidden="true">
-  <div class="modal">
-    <h2 id="gs-title">⚙️ تنظیمات کلی</h2>
-    <div id="global-settings-body"></div>
-    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
-  </div>
-</div>
-
-<!-- MY CHANNELS -->
-<div class="modal-backdrop" id="modal-channels" role="dialog" aria-modal="true" aria-labelledby="ch-modal-title" aria-hidden="true">
-  <div class="modal">
-    <h2 id="ch-modal-title">📢 کانال‌های اطلاع‌رسانی من</h2>
-    <div id="channels-modal-body"></div>
-    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
-  </div>
-</div>
-
-<!-- SUPERADMIN PLATFORM -->
-<div class="modal-backdrop" id="modal-admin" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title" aria-hidden="true">
-  <div class="modal" style="max-width:640px">
-    <h2 id="admin-modal-title">👑 مدیریت پلتفرم</h2>
-    <div id="admin-modal-body"></div>
-    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
-  </div>
-</div>
-
-<!-- ON-DEMAND AI RESULT -->
-<div class="modal-backdrop" id="modal-ai-result" role="dialog" aria-modal="true" aria-labelledby="ai-res-title" aria-hidden="true">
-  <div class="modal" style="max-width:660px">
-    <h2 id="ai-res-title">✨ تحلیل هوشمند AI</h2>
-    <div id="ai-res-body"></div>
-    <div style="display:flex;justify-content:flex-end;margin-top:14px"><button class="btn primary" onclick="closeModals()">بستن</button></div>
-  </div>
-</div>
-
-<!-- COMMAND PALETTE -->
-<div class="modal-backdrop" id="modal-cmd" role="dialog" aria-modal="true" aria-labelledby="cmd-title" aria-hidden="true">
-  <div class="modal">
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px">
-      <h2 id="cmd-title" style="margin:0;font-size:15px">⌘ فرمان سریع و پرش به سایت</h2>
-      <button class="btn sm" type="button" onclick="closeModals()">بستن</button>
-    </div>
-    <input class="input" id="cmd-q" type="search" autocomplete="off" aria-label="جستجوی فرمان یا سایت" placeholder="نام سایت، آدرس یا عملیات…" oninput="renderCmdList()" onkeydown="onCmdKeydown(event)">
-    <div class="cmd-list" id="cmd-list" role="listbox" aria-label="نتایج فرمان سریع"></div>
-  </div>
-</div>
-
-<!-- LIVE CAPTCHA -->
-<div class="modal-backdrop" id="modal-challenge" role="dialog" aria-modal="true" aria-labelledby="ch-title" aria-hidden="true">
-  <div class="modal" style="max-width:680px">
-    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px;flex-wrap:wrap">
-      <h2 id="ch-title" style="margin:0">🛡 حل زندهٔ کپچا</h2>
-      <div style="display:flex;gap:6px;align-items:center">
-        <span class="badge neutral" id="ch-coords" dir="ltr">1280×900</span>
-        <span class="badge neutral" id="ch-timer" role="timer">--:--</span>
-      </div>
-    </div>
-    <p style="font-size:12px;color:var(--muted);margin:0 0 8px">روی مربع تیک کپچا یا دکمهٔ داخل تصویر لمس کنید تا کلیک شما مستقیماً در مرورگر سرور اعمال شود:</p>
-    <div style="position:relative;background:#000;border-radius:10px;overflow:hidden;border:1px solid var(--border)">
-      <img id="ch-img" style="width:100%;display:block;cursor:crosshair" alt="صفحهٔ چالش" onmousemove="onChallengeImageMove(event)" onclick="onChallengeImageClick(event)">
-      <span id="ch-ripple" class="ch-ripple" aria-hidden="true"></span>
-    </div>
-    <div class="row-inline" style="margin-top:8px">
-      <input class="input" id="ch-text" placeholder="تایپ متن در صفحهٔ کپچا (اختیاری)…" style="flex:1">
-      <button class="btn sm" type="button" onclick="sendChallengeText()">⌨️ ارسال متن</button>
-      <button class="btn sm" type="button" onclick="sendChallengeKey('Tab')" aria-label="ارسال کلید Tab">⇥</button>
-      <button class="btn sm" type="button" onclick="sendChallengeKey('Enter')" aria-label="ارسال کلید Enter">⏎</button>
-    </div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px;justify-content:space-between">
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button class="btn sm" onclick="refreshChallengeFrame()">🔄 تصویر جدید</button>
-        <button class="btn sm" onclick="clickTurnstileCenter()">🎯 کلیک روی مربع کپچا</button>
-        <button class="btn sm" type="button" onclick="sendChallengeKey('PageDown')" aria-label="اسکرول به پایین">⬇ پایین</button>
-        <button class="btn sm" type="button" onclick="sendChallengeKey('PageUp')" aria-label="اسکرول به بالا">⬆ بالا</button>
-      </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap">
-        <button class="btn sm danger" onclick="finishChallenge('cancel')">❌ لغو</button>
-        <button class="btn sm success" onclick="finishChallenge('done')">✅ حل شد</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<div class="toast" id="toast" role="status" aria-live="polite"></div>
-
-<script>
-const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+MINIAPP_JS = r"""const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
 if (tg) {
   tg.ready();
   tg.expand();
@@ -565,7 +439,7 @@ function svgIcon(name, size = 16) {
     shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/>',
   };
   const body = icons[name] || '';
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;display:inline-block">${body}</svg>`;
+  return `<svg class="u-s21" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`;
 }
 
 const FALLBACK_PROFILES = [
@@ -628,6 +502,7 @@ const INTERVAL_PRESETS = [
 function escHtml(s) {
   return String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+function escAttr(s) { return escHtml(s); }
 function safeHref(u) {
   const s = String(u ?? "").trim();
   return /^https?:\/\//i.test(s) ? escHtml(s) : "#";
@@ -852,10 +727,10 @@ function toggleSwitch(btn) {
   btn.setAttribute("aria-checked", btn.classList.contains("on") ? "true" : "false");
 }
 // a labelled on/off row; `onclick` is the JavaScript to run when it is switched
-function switchRow(id, title, desc, on, onclick) {
+function switchRow(id, title, desc, on, action, arg = "", arg2 = "") {
   return `<div class="setting-row">
     <div class="setting-info"><b id="${id}-l">${title}</b><small>${desc}</small></div>
-    <button class="switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="${id}-l" onclick="${onclick}"></button>
+    <button class="switch ${on ? "on" : ""}" role="switch" aria-checked="${on ? "true" : "false"}" aria-labelledby="${id}-l" data-click="${escAttr(action)}" data-arg="${escAttr(arg)}" data-arg2="${escAttr(arg2)}"></button>
   </div>`;
 }
 function formatDiffHtml(html) {
@@ -943,7 +818,7 @@ async function loadState(silent = false) {
       : "ارتباط برقرار نشد";
     if (!appState) {
       document.getElementById("sites-list").innerHTML = `<div class="notice err"><div class="grow"><b>اتصال به مانیتور برقرار نشد</b><small>${escHtml(err.message)}</small></div>
-        <button class="btn sm" onclick="loadState()">🔄 تلاش دوباره</button></div>`;
+        <button class="btn sm" data-click="loadState">🔄 تلاش دوباره</button></div>`;
     }
   }
 }
@@ -983,15 +858,15 @@ function renderFilters(sites) {
   ];
   document.getElementById("filter-chips").innerHTML = items
     .filter(([key, , n]) => key === "all" || n > 0 || curFilter === key)
-    .map(([key, label, n]) => `<button class="fchip" aria-pressed="${curFilter === key}" onclick="setFilter('${key}')">${label}<span class="n">${fa(n)}</span></button>`)
+    .map(([key, label, n]) => `<button class="fchip" aria-pressed="${curFilter === key}" data-click="setFilter" data-arg="${escAttr(key)}">${label}<span class="n">${fa(n)}</span></button>`)
     .join("");
 }
 
 function healthItems(h) {
   const label = id => { const s = (appState.sites || []).find(x => x.id === id); return s ? s.label : id; };
-  const open = id => { const s = (appState.sites || []).find(x => x.id === id); return s ? `openSite(${s.key})` : ""; };
+  const siteKey = id => { const s = (appState.sites || []).find(x => x.id === id); return s ? s.key : null; };
   const items = [];
-  const link = (id, text) => open(id) ? `<button class="link-btn" onclick="${open(id)}">${escHtml(text)}</button>` : escHtml(text);
+  const link = (id, text) => { const k = siteKey(id); return k !== null ? `<button class="link-btn" data-click="openSite" data-arg="${escAttr(k)}">${escHtml(text)}</button>` : escHtml(text); };
   if (h.db && h.db.integrity && !["ok", "unchecked"].includes(h.db.integrity)) items.push(["error", "🛑 دیتابیس سالم نیست؛ از نسخهٔ پشتیبان استفاده کنید."]);
   for (const p of (h.watches && h.watches.problem_sites) || []) {
     if (p.problem === "failing") items.push(["warn", `⚠️ ${link(p.id, label(p.id))} — ${fa(p.errors)} خطای پیاپی${p.error ? ": " + escHtml(p.error) : ""}`]);
@@ -1063,20 +938,20 @@ function siteCard(s) {
   else if (s.last_change_summary && s.changes_24h) note = `<span class="card-note">${escHtml(s.last_change_summary)}</span>`;
 
   const checkHtml = bulkMode ? `
-    <button type="button" class="site-check ${isSelected ? 'checked' : ''}" role="checkbox" aria-checked="${isSelected}" aria-label="انتخاب «${escHtml(s.label)}»" onclick="toggleSiteSelect(${s.key}, event)">
+    <button type="button" class="site-check ${isSelected ? 'checked' : ''}" role="checkbox" aria-checked="${isSelected}" aria-label="انتخاب «${escHtml(s.label)}»" data-click="toggleSiteSelect" data-arg="${escAttr(s.key)}">
       ${isSelected ? svgIcon('check', 13) : ''}
     </button>` : '';
 
   return `<article class="site-card ${cls} ${isSelected ? 'selected' : ''}" data-key="${s.key}" role="listitem">
     ${checkHtml}
-    <button class="card-open" onclick="${bulkMode ? `toggleSiteSelect(${s.key}, event)` : `openSite(${s.key})`}" aria-label="باز کردن «${escHtml(s.label)}» — ${escHtml(s.status_label)}">
+    <button class="card-open" data-click="${bulkMode ? 'toggleSiteSelect' : 'openSite'}" data-arg="${escAttr(s.key)}" aria-label="باز کردن «${escHtml(s.label)}» — ${escHtml(s.status_label)}">
       <span class="card-title">${escHtml(s.label)}</span>
       <span class="card-badges">${badges.join("")}</span>
       <span class="card-host">${escHtml(hostOf(s.page_url))}</span>
       <span class="card-times">${times.map(t => `<span>${t}</span>`).join("")}</span>
       ${note}
     </button>
-    <span class="card-side"><button class="btn icon-btn" onclick="quickCheck(${s.key}, this)" aria-label="بررسی فوری «${escHtml(s.label)}»" title="بررسی فوری">${svgIcon('refresh', 18)}</button></span>
+    <span class="card-side"><button class="btn icon-btn" data-click="quickCheck" data-arg="${escAttr(s.key)}" aria-label="بررسی فوری «${escHtml(s.label)}»" title="بررسی فوری">${svgIcon('refresh', 18)}</button></span>
   </article>`;
 }
 
@@ -1090,11 +965,11 @@ function renderHome() {
   let banners = "";
   if (appState.pending_outbox && appState.pending_outbox > 0) {
     banners += `<div class="notice warn"><div class="grow"><b>📨 ${fa(appState.pending_outbox)} پیام در صف ارسال به تلگرام</b></div>
-      <button class="btn sm danger" onclick="clearPendingOutbox()">🧹 پاکسازی صف</button></div>`;
+      <button class="btn sm danger" data-click="clearPendingOutbox">🧹 پاکسازی صف</button></div>`;
   }
   banners += (appState.challenges || []).map(c => `<div class="notice warn"><div class="grow"><b>🛡 چالش کپچا برای «${escHtml(c.watch_label)}»</b>
       <small>یک لمس برای حل زنده داخل مینی‌اپ</small></div>
-      <button class="btn sm primary" onclick="openChallengeModal('${escHtml(c.token)}')">🔓 حل کپچا</button></div>`).join("");
+      <button class="btn sm primary" data-click="openChallengeModal" data-arg="${escAttr(c.token)}">🔓 حل کپچا</button></div>`).join("");
   document.getElementById("challenge-banner").innerHTML = banners;
 
   const bulkBar = document.getElementById("bulk-bar");
@@ -1126,7 +1001,7 @@ function renderHome() {
   if (!sites.length) {
     el.innerHTML = `<div class="empty"><span class="big" aria-hidden="true">🛰</span><b>هنوز سایتی اضافه نکرده‌اید</b><br>
       <small>آدرس یک صفحه (مثلاً صفحهٔ نوبت‌دهی) را اضافه کنید تا مانیتور هر تغییر آن را به تلگرام بفرستد.</small><br><br>
-      <button class="btn primary" onclick="openAddModal()">➕ افزودن نخستین سایت</button></div>`;
+      <button class="btn primary" data-click="openAddModal">➕ افزودن نخستین سایت</button></div>`;
     return;
   }
   el.innerHTML = list.length ? list.map(siteCard).join("")
@@ -1148,22 +1023,22 @@ async function runHistorySearch() {
     const res = await api(`/api/app/search?q=${encodeURIComponent(q)}`);
     if (!res.results.length) { box.innerHTML = `<div class="panel-box">نتیجه‌ای برای «${escHtml(q)}» یافت نشد.</div>`; return; }
     box.innerHTML = `<div class="panel-box">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;gap:8px">
+      <div class="u-s22">
         <b>🔍 ${fa(res.results.length)} نتیجه در تاریخچه</b>
-        <button class="btn sm" onclick="document.getElementById('search-results').innerHTML=''">بستن</button>
+        <button class="btn sm" data-click="clearSearchResults">بستن</button>
       </div>
       ${res.results.map(ev => `
         <div class="diff-block">
-          <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--muted);gap:8px;flex-wrap:wrap">
+          <div class="u-s23">
             <span>🕒 ${escHtml(ev.created_human)} · #${fa(ev.id)}</span>
-            <span style="display:flex;gap:8px;align-items:center">
+            <span class="u-s24">
               ${ev.url ? `<a href="${safeHref(ev.url)}" target="_blank" rel="noopener">🔗 صفحه</a>` : ""}
-              ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button>` : ""}
+              ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" data-click="downloadEventReport" data-arg="${escAttr(ev.id)}">📄 گزارش HTML</button>` : ""}
               <button class="btn sm" type="button" data-ai-event="${ev.id}">✨ تحلیل AI</button>
             </span>
           </div>
           <div>${sanitizeTelegramHtml(ev.header_html)}</div>
-          ${(ev.blocks_html || []).slice(0, 3).map(b => `<div style="margin-top:6px">${sanitizeTelegramHtml(formatDiffHtml(b))}</div>`).join("")}
+          ${(ev.blocks_html || []).slice(0, 3).map(b => `<div class="u-s25">${sanitizeTelegramHtml(formatDiffHtml(b))}</div>`).join("")}
         </div>`).join("")}
     </div>`;
   } catch (e) {
@@ -1257,7 +1132,7 @@ async function openSite(key, keepTab = false) {
   document.getElementById("view-site").hidden = false;
   if (tg && tg.BackButton) tg.BackButton.show();
   if (!keepTab) window.scrollTo(0, 0);
-  document.getElementById("site-header-card").innerHTML = `<div class="skeleton" style="margin:0;height:70px"></div>`;
+  document.getElementById("site-header-card").innerHTML = `<div class="skeleton u-s26"></div>`;
   try {
     currentSiteData = await api(`/api/app/site/${key}`);
     renderSiteProfile();
@@ -1312,29 +1187,29 @@ function renderSiteProfile() {
 
   let alerts = "";
   if (ch) alerts += `<div class="notice warn"><div class="grow"><b>🛡 این سایت منتظر حل کپچا / کلودفلر است</b><small>زمان باقی‌مانده: ${fa(ch.remaining)} ثانیه</small></div>
-      <button class="btn sm primary" onclick="openChallengeModal('${escHtml(ch.token)}')">🔓 حل زنده</button></div>`;
+      <button class="btn sm primary" data-click="openChallengeModal" data-arg="${escAttr(ch.token)}">🔓 حل زنده</button></div>`;
   if (s.suggestion) alerts += `<div class="notice info"><div class="grow"><b>💡 ساختار صفحه عوض شده است</b>
       <small>انتخابگر فعلی (<code dir="ltr">${escHtml(s.selector || "")}</code>) دیگر چیزی پیدا نمی‌کند؛ بخش <code dir="ltr">${escHtml(s.suggestion.selector)}</code>
       همان محتوای قبلی را دارد (${fa(Math.round(s.suggestion.cover * 100))}٪ هم‌پوشانی).</small></div>
-      <button class="btn sm primary" onclick="applySuggestion(${s.key}, this)">اعمال این انتخابگر</button></div>`;
+      <button class="btn sm primary" data-click="applySuggestion" data-arg="${escAttr(s.key)}">اعمال این انتخابگر</button></div>`;
   if (s.drift) alerts += `<div class="notice warn"><div class="grow"><b>🧱 ${s.drift.level === "redesign" ? "این صفحه احتمالاً بازطراحی شده" : s.drift.level === "collapse" ? "محتوای این صفحه ناگهان کوتاه شد" : "بخش بزرگی از این صفحه یکجا عوض شد"}</b>
       <small>${faDur(s.drift.age_s)} پیش؛ وضعیت جدید به‌عنوان مبنا ذخیره شده است.</small></div>
-      <button class="btn sm" onclick="switchSiteTab('diffs', true)">دیدن تغییر</button></div>`;
+      <button class="btn sm" data-click="switchSiteTab" data-arg="diffs" data-arg2="true">دیدن تغییر</button></div>`;
   if (s.status === "error" && s.last_error && !s.suggestion) alerts += `<div class="notice err"><div class="grow"><b>❌ آخرین خطا</b><small>${escHtml(s.last_error)}</small></div></div>`;
 
   document.getElementById("site-header-card").innerHTML = `
     ${alerts}
-    <h2 style="font-size:18px;line-height:1.5">${escHtml(s.label)}</h2>
-    <a href="${safeHref(s.page_url)}" target="_blank" rel="noopener" dir="ltr" style="font-size:12px;word-break:break-all;display:inline-block">🔗 ${escHtml(s.page_url)}</a>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
-      <button class="btn primary" onclick="quickCheck(${s.key}, this)">🔄 بررسی الان</button>
-      <button class="btn" onclick="captureSiteScreenshot(${s.key}, this)">📸 عکس زنده</button>
-      <button class="btn" onclick="diagnoseSite(${s.key}, this)">🧪 تست دسترسی</button>
-      <button class="btn" onclick="toggleSiteField('enabled', ${!s.enabled})">${s.enabled ? "⏸ توقف موقت" : "▶️ ادامهٔ پایش"}</button>
+    <h2 class="u-s27">${escHtml(s.label)}</h2>
+    <a class="u-s28" href="${safeHref(s.page_url)}" target="_blank" rel="noopener" dir="ltr">🔗 ${escHtml(s.page_url)}</a>
+    <div class="u-s29">
+      <button class="btn primary" data-click="quickCheck" data-arg="${escAttr(s.key)}">🔄 بررسی الان</button>
+      <button class="btn" data-click="captureSiteScreenshot" data-arg="${escAttr(s.key)}">📸 عکس زنده</button>
+      <button class="btn" data-click="diagnoseSite" data-arg="${escAttr(s.key)}">🧪 تست دسترسی</button>
+      <button class="btn" data-click="toggleSiteField" data-arg="enabled" data-arg2="${!s.enabled}">${s.enabled ? "⏸ توقف موقت" : "▶️ ادامهٔ پایش"}</button>
     </div>`;
 
-  const lastChange = s.last_change_summary ? `<div class="notice info" style="margin:10px 0 0"><div class="grow"><b>آخرین تغییر (${escHtml(s.last_change_ago)})</b><small>${escHtml(s.last_change_summary)}</small></div>
-      <button class="btn sm" onclick="switchSiteTab('diffs', true)">تاریخچه</button></div>` : "";
+  const lastChange = s.last_change_summary ? `<div class="notice info u-s30"><div class="grow"><b>آخرین تغییر (${escHtml(s.last_change_ago)})</b><small>${escHtml(s.last_change_summary)}</small></div>
+      <button class="btn sm" data-click="switchSiteTab" data-arg="diffs" data-arg2="true">تاریخچه</button></div>` : "";
   const routeBadge = s.proxy ? `پروکسی اختصاصی` : (s.route === "fallback" ? "پروکسی پشتیبان (WARP)" : "مستقیم");
   const sitePulse = renderActivitySvg(currentSiteData.activity_7d || [], "فعالیت ۷ روز اخیر این سایت");
   document.getElementById("site-tab-overview").innerHTML = `
@@ -1351,18 +1226,18 @@ function renderSiteProfile() {
       </div>
       ${sitePulse}
       ${lastChange}
-      <div id="diag-box" style="margin-top:10px" aria-live="polite"></div>
-      <div id="live-shot-box" style="margin-top:10px" aria-live="polite"></div>
+      <div class="u-s31" id="diag-box" aria-live="polite"></div>
+      <div class="u-s31" id="live-shot-box" aria-live="polite"></div>
     </div>`;
 
   const evs = currentSiteData.events || [];
   document.getElementById("site-tab-diffs").innerHTML = `
     <div class="panel-box">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
-        <h3 style="margin:0;font-size:15px">🕘 تاریخچه (${fa(evs.length)})</h3>
-        <div class="row-inline" style="flex-wrap:wrap">
-          <button class="btn sm ${diffSplitMode ? "primary" : ""}" onclick="toggleDiffSplit()">◫ نمای دوطرفه</button>
-          <input class="input" style="max-width:210px" type="search" aria-label="جستجو در تاریخچهٔ همین سایت" placeholder="جستجو در همین سایت…" oninput="filterSiteDiffs(this.value)">
+      <div class="u-s32">
+        <h3 class="u-s11">🕘 تاریخچه (${fa(evs.length)})</h3>
+        <div class="row-inline u-s33">
+          <button class="btn sm ${diffSplitMode ? "primary" : ""}" data-click="toggleDiffSplit">◫ نمای دوطرفه</button>
+          <input class="input u-s34" type="search" aria-label="جستجو در تاریخچهٔ همین سایت" placeholder="جستجو در همین سایت…" data-input="filterSiteDiffs">
         </div>
       </div>
       ${evs.length === 0 ? `<div class="empty">هنوز تغییری برای این سایت ثبت نشده است.</div>` : evs.map((ev, i) => `
@@ -1378,7 +1253,7 @@ function renderSiteProfile() {
             ${(ev.blocks_html || []).map(b => `<div class="diff-block">${sanitizeTelegramHtml(formatDiffHtml(b))}</div>`).join("")}
             <div class="ev-foot">
               ${ev.url ? `<a href="${safeHref(ev.url)}" target="_blank" rel="noopener">🔗 باز کردن صفحه</a>` : `<span></span>`}
-              ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش کامل HTML</button>` : ""}
+              ${(ev.blocks_html && ev.blocks_html.length) ? `<button class="btn sm" type="button" data-click="downloadEventReport" data-arg="${escAttr(ev.id)}">📄 گزارش کامل HTML</button>` : ""}
               <button class="btn sm" type="button" data-ai-event="${ev.id}">✨ تحلیل AI</button>
             </div>
           </div>
@@ -1391,42 +1266,42 @@ function renderSiteProfile() {
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-name">📝 نام نمایشی سایت</label></b><small>نام دلخواه برای شناسایی سریع در اعلان‌ها و داشبورد</small></div>
         <div class="row-inline">
-          <input class="input" id="edit-name" value="${escHtml(s.name || '')}" placeholder="نام دلخواه سایت" style="flex:1">
-          <button class="btn" onclick="saveSiteName(this)">ذخیره نام</button>
+          <input class="input u-s5" id="edit-name" value="${escHtml(s.name || '')}" placeholder="نام دلخواه سایت">
+          <button class="btn" data-click="saveSiteName">ذخیره نام</button>
         </div>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-url">🔗 آدرس صفحه (URL)</label></b><small>تغییر آدرس بدون از دست رفتن تنظیمات یا تاریخچه</small></div>
         <div class="row-inline">
-          <input class="input" id="edit-url" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.url || '')}" placeholder="https://example.com" style="flex:1">
-          <button class="btn" onclick="saveSiteUrl(this)">تغییر آدرس</button>
+          <input class="input u-s5" id="edit-url" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.url || '')}" placeholder="https://example.com">
+          <button class="btn" data-click="saveSiteUrl">تغییر آدرس</button>
         </div>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-profile-preset">🎯 اعمال الگوی آماده (پروفایل کاربری)</label></b><small>تنظیم فوری انتخابگرها، بازه و موتور متناسب با نوع سایت</small></div>
         <div class="row-inline">
-          <select class="input" id="set-profile-preset" style="flex:1">
+          <select class="input u-s5" id="set-profile-preset">
             <option value="">انتخاب الگوی متناسب با این سایت…</option>
             ${((appState && appState.profiles) || FALLBACK_PROFILES).map(p => `<option value="${p.id}">${PROFILE_EMOJIS[p.icon] || "🎯"} ${escHtml(p.label)} — ${escHtml(p.desc)}</option>`).join("")}
           </select>
-          <button class="btn" onclick="applySelectedPreset()">اعمال الگو</button>
+          <button class="btn" data-click="applySelectedPreset">اعمال الگو</button>
         </div>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-interval">⏱ فاصلهٔ بررسی</label></b><small>فعلی: هر ${escHtml(s.interval_human)} (صفحهٔ اصلی و زیرصفحه‌ها)</small></div>
-        <select class="input" id="set-interval" onchange="toggleSiteField('interval_seconds', parseInt(this.value,10))">${buildIntervalOptions(s.interval_seconds, s.interval_human)}</select>
+        <select class="input" id="set-interval" data-change="toggleSiteFieldInt" data-arg="interval_seconds">${buildIntervalOptions(s.interval_seconds, s.interval_human)}</select>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="custom-interval-val">✍️ زمان دلخواه</label></b><small>هر عددی بین ۱ دقیقه تا ۲۴ ساعت</small></div>
         <div class="row-inline">
-          <input class="input" id="custom-interval-val" type="number" inputmode="decimal" min="1" max="1440" placeholder="مثلاً 3" style="flex:1">
-          <select class="input" id="custom-interval-unit" aria-label="واحد زمان" style="width:96px"><option value="3600" selected>ساعت</option><option value="60">دقیقه</option></select>
-          <button class="btn primary" onclick="saveCustomInterval()">ثبت</button>
+          <input class="input u-s5" id="custom-interval-val" type="number" inputmode="decimal" min="1" max="1440" placeholder="مثلاً 3">
+          <select class="input u-s35" id="custom-interval-unit" aria-label="واحد زمان"><option value="3600" selected>ساعت</option><option value="60">دقیقه</option></select>
+          <button class="btn primary" data-click="saveCustomInterval">ثبت</button>
         </div>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-engine">⚙️ موتور دریافت صفحه</label></b><small>پیشنهاد: خودکار (در صورت مسدودی به شبیه‌ساز کروم و مرورگر می‌رود)</small></div>
-        <select class="input" id="set-engine" onchange="toggleSiteField('engine', this.value)">
+        <select class="input" id="set-engine" data-change="toggleSiteField" data-arg="engine">
           <option value="auto" ${s.engine === "auto" ? "selected" : ""}>خودکار (پیشنهادی)</option>
           <option value="http" ${s.engine === "http" ? "selected" : ""}>سریع (HTTP)</option>
           <option value="impersonate" ${s.engine === "impersonate" ? "selected" : ""}>شبیه‌ساز کروم (ضدکلودفلر)</option>
@@ -1436,11 +1311,11 @@ function renderSiteProfile() {
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-proxy">🌐 پروکسی اختصاصی این سایت</label></b><small>خالی بگذارید تا از مسیر خودکار یا پروکسی پشتیبان استفاده شود</small></div>
         <div class="row-inline">
-          <input class="input" id="edit-proxy" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.proxy || '')}" placeholder="socks5://127.0.0.1:40000" style="flex:1">
-          <button class="btn" onclick="saveSiteProxy()">ذخیره</button>
+          <input class="input u-s5" id="edit-proxy" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.proxy || '')}" placeholder="socks5://127.0.0.1:40000">
+          <button class="btn" data-click="saveSiteProxy">ذخیره</button>
         </div>
       </div>
-      ${switchRow("sw-crawl", `🕷 خزش زیرصفحه‌ها (${fa(s.subpages_count)} صفحه)`, "پایش لینک‌های داخلی این بخش؛ خاموش کردن پیام‌ها را کم می‌کند", s.crawl_enabled, `toggleSiteField('crawl_enabled', ${!s.crawl_enabled})`)}
+      ${switchRow("sw-crawl", `🕷 خزش زیرصفحه‌ها (${fa(s.subpages_count)} صفحه)`, "پایش لینک‌های داخلی این بخش؛ خاموش کردن پیام‌ها را کم می‌کند", s.crawl_enabled, "toggleSiteField", "crawl_enabled", !s.crawl_enabled)}
     </div>
 
     <div class="group-title">اعلان‌ها</div>
@@ -1448,17 +1323,17 @@ function renderSiteProfile() {
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-kw">🔑 کلمات کلیدی</label></b><small>با ویرگول جدا کنید؛ تغییرهای دارای این کلمه‌ها اولویت می‌گیرند</small></div>
         <div class="row-inline">
-          <input class="input" id="edit-kw" value="${escHtml(s.keywords.join(', '))}" placeholder="نوبت, ویزا, Termin" style="flex:1">
-          <button class="btn primary" onclick="saveKeywords()">ذخیره</button>
+          <input class="input u-s5" id="edit-kw" value="${escHtml(s.keywords.join(', '))}" placeholder="نوبت, ویزا, Termin">
+          <button class="btn primary" data-click="saveKeywords">ذخیره</button>
         </div>
       </div>
-      ${switchRow("sw-onlykw", "🎯 فقط تغییرهای دارای کلمهٔ کلیدی", "بقیهٔ تغییرها ثبت می‌شوند ولی پیام نمی‌فرستند", s.only_keywords, `toggleOnlyKeywords(${!s.only_keywords})`)}
-      ${switchRow("sw-alarm", "⏰ حالت بیدارباش", "تکرار هشدار تا وقتی «دیدم» را بزنید", s.alarm, `toggleSiteField('alarm', ${!s.alarm})`)}
-      ${switchRow("sw-silent", "🔕 ارسال بی‌صدا", "بدون صدای اعلان (مگر کلمهٔ کلیدی داشته باشد)", s.silent, `toggleSiteField('silent', ${!s.silent})`)}
-      ${switchRow("sw-shot", "📸 عکس صفحه همراه گزارش", "با هر تغییر، تصویر صفحه هم فرستاده شود", s.notify_mode === "both", `toggleSiteField('notify_mode', '${s.notify_mode === "both" ? "text" : "both"}')`)}
+      ${switchRow("sw-onlykw", "🎯 فقط تغییرهای دارای کلمهٔ کلیدی", "بقیهٔ تغییرها ثبت می‌شوند ولی پیام نمی‌فرستند", s.only_keywords, "toggleOnlyKeywords", !s.only_keywords)}
+      ${switchRow("sw-alarm", "⏰ حالت بیدارباش", "تکرار هشدار تا وقتی «دیدم» را بزنید", s.alarm, "toggleSiteField", "alarm", !s.alarm)}
+      ${switchRow("sw-silent", "🔕 ارسال بی‌صدا", "بدون صدای اعلان (مگر کلمهٔ کلیدی داشته باشد)", s.silent, "toggleSiteField", "silent", !s.silent)}
+      ${switchRow("sw-shot", "📸 عکس صفحه همراه گزارش", "با هر تغییر، تصویر صفحه هم فرستاده شود", s.notify_mode === "both", "toggleSiteField", "notify_mode", s.notify_mode === "both" ? "text" : "both")}
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-rstyle">📝 سبک نمایش تغییرات</label></b><small>نحوهٔ نمایش خطوط ویرایش‌شده در پیام‌ها و فایل HTML</small></div>
-        <select class="input" id="set-rstyle" onchange="toggleSiteField('report_style', this.value)">
+        <select class="input" id="set-rstyle" data-change="toggleSiteField" data-arg="report_style">
           <option value="inline" ${s.report_style === "inline" ? "selected" : ""}>درون‌خطی (فشرده و کلمه‌به‌کلمه)</option>
           <option value="before_after" ${s.report_style === "before_after" ? "selected" : ""}>قبل / بعد + مقایسهٔ کلمه‌به‌کلمه (کامل)</option>
           <option value="side_by_side" ${s.report_style === "side_by_side" ? "selected" : ""}>مقایسهٔ دوطرفه (قبل ⫷⫸ بعد)</option>
@@ -1466,13 +1341,13 @@ function renderSiteProfile() {
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-target-chat">📢 مقصد ارسال اعلان این سایت</label></b><small>می‌توانید اعلان این سایت را به یکی از کانال‌های متصل‌شدهٔ خود هدایت کنید</small></div>
-        <select class="input" id="set-target-chat" onchange="toggleSiteField('target_chat_id', this.value)">
+        <select class="input" id="set-target-chat" data-change="toggleSiteField" data-arg="target_chat_id">
           ${buildTargetChannelOptions(s.target_chat_id || "")}
         </select>
       </div>
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-ai-curate">🤖 انتشار خودکار هوشمند با AI</label></b><small>مرتب‌سازی خودکار اعلان تغییر این سایت با Gemini پیش از ارسال به کانال/چت</small></div>
-        <select class="input" id="set-ai-curate" onchange="toggleSiteField('ai_auto_curate', this.value)">
+        <select class="input" id="set-ai-curate" data-change="toggleSiteField" data-arg="ai_auto_curate">
           <option value="inherit" ${(s.ai_auto_curate || "inherit") === "inherit" ? "selected" : ""}>پیروی از تنظیمات کلی هوش مصنوعی</option>
           <option value="on" ${s.ai_auto_curate === "on" ? "selected" : ""}>روشن (همیشه برای این سایت)</option>
           <option value="off" ${s.ai_auto_curate === "off" ? "selected" : ""}>خاموش (فقط اعلان استاندارد)</option>
@@ -1482,8 +1357,8 @@ function renderSiteProfile() {
 
     <div class="group-title">تشخیص تغییر</div>
     <div class="panel-box">
-      ${switchRow("sw-links", "🔗 گزارش تغییر آدرس لینک‌ها", "اگر خاموش باشد فقط تغییر متن گزارش می‌شود", s.track_links, `toggleSiteField('track_links', ${!s.track_links})`)}
-      ${switchRow("sw-reorder", "🔍 حساسیت حداکثری (حتی جابه‌جایی خطوط)", "کوچک‌ترین تغییرها و جابه‌جایی پاراگراف‌ها هم گزارش شود", !s.ignore_reorder, `toggleSiteField('ignore_reorder', ${!s.ignore_reorder})`)}
+      ${switchRow("sw-links", "🔗 گزارش تغییر آدرس لینک‌ها", "اگر خاموش باشد فقط تغییر متن گزارش می‌شود", s.track_links, "toggleSiteField", "track_links", !s.track_links)}
+      ${switchRow("sw-reorder", "🔍 حساسیت حداکثری (حتی جابه‌جایی خطوط)", "کوچک‌ترین تغییرها و جابه‌جایی پاراگراف‌ها هم گزارش شود", !s.ignore_reorder, "toggleSiteField", "ignore_reorder", !s.ignore_reorder)}
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-sel">🎯 انتخابگر بخش صفحه (CSS Selector)</label></b><small>مثلاً <code>#main</code> یا <code>article</code> — خالی یعنی کل صفحه</small></div>
         <input class="input" id="edit-sel" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.selector || '')}" placeholder="#main">
@@ -1495,9 +1370,9 @@ function renderSiteProfile() {
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="edit-igpat">🔇 الگوهای نادیده‌گرفتن خط (Regex)</label></b><small>هر خط یک عبارت باقاعده (مثلاً تاریخ یا شمارندهٔ بازدید)</small></div>
         <textarea class="input" id="edit-igpat" dir="ltr" autocapitalize="off" spellcheck="false" rows="2" placeholder="^بازدید امروز:">${escHtml((s.ignore_patterns || []).join('\n'))}</textarea>
-        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap">
-          <button class="btn" type="button" onclick="previewDetectionFilters(this)">👁 پیش‌نمایش استخراج</button>
-          <button class="btn primary" onclick="saveDetectionFilters()">💾 ذخیره فیلترهای تشخیص</button>
+        <div class="u-s36">
+          <button class="btn" type="button" data-click="previewDetectionFilters">👁 پیش‌نمایش استخراج</button>
+          <button class="btn primary" data-click="saveDetectionFilters">💾 ذخیره فیلترهای تشخیص</button>
         </div>
         <div id="extract-preview-box" aria-live="polite"></div>
       </div>
@@ -1507,42 +1382,42 @@ function renderSiteProfile() {
     <div class="panel-box">
       <div class="setting-row">
         <div class="setting-info"><b>📋 کپی کردن این سایت (Clone)</b><small>یک نسخهٔ مشابه با همین تنظیمات بسازید (برای بخش‌های دیگر همین سایت)</small></div>
-        <button class="btn" onclick="cloneCurrentSite(${s.key})">کپی گرفتن</button>
+        <button class="btn" data-click="cloneCurrentSite" data-arg="${escAttr(s.key)}">کپی گرفتن</button>
       </div>
       <div class="setting-row">
         <div class="setting-info"><b>🧹 شروع از صفر</b><small>حافظه و نسخه‌های قبلی این سایت پاک می‌شود</small></div>
-        <button class="btn danger" onclick="resetSiteMemory(${s.key})">ریست</button>
+        <button class="btn danger" data-click="resetSiteMemory" data-arg="${escAttr(s.key)}">ریست</button>
       </div>
       <div class="setting-row">
         <div class="setting-info"><b>🗑 حذف سایت</b><small>این سایت کامل از مانیتور برداشته می‌شود</small></div>
-        <button class="btn danger" onclick="deleteSite(${s.key})">حذف</button>
+        <button class="btn danger" data-click="deleteSite" data-arg="${escAttr(s.key)}">حذف</button>
       </div>
     </div>`;
 
   const subs = currentSiteData.subpages || [];
   document.getElementById("site-tab-subpages").innerHTML = `
     <div class="panel-box">
-      <h3 style="font-size:15px">🍪 وارد کردن کوکی</h3>
-      <p style="font-size:12px;color:var(--muted);margin:0 0 8px">اگر سایت لاگین یا کوکی <code>cf_clearance</code> می‌خواهد، خروجی JSON افزونهٔ Cookie-Editor، فرمت Netscape یا رشتهٔ کوکی را اینجا بچسبانید (برای هر دو موتور شبیه‌ساز کروم و مرورگر اعمال می‌شود):</p>
+      <h3 class="u-s37">🍪 وارد کردن کوکی</h3>
+      <p class="u-s16">اگر سایت لاگین یا کوکی <code>cf_clearance</code> می‌خواهد، خروجی JSON افزونهٔ Cookie-Editor، فرمت Netscape یا رشتهٔ کوکی را اینجا بچسبانید (برای هر دو موتور شبیه‌ساز کروم و مرورگر اعمال می‌شود):</p>
       <textarea class="input" id="cookie-input" rows="3" dir="ltr" autocapitalize="off" spellcheck="false" aria-label="متن کوکی" placeholder='[{"name":"cf_clearance","value":"..."}] یا cf_clearance=...;'></textarea>
-      <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap">
-        <button class="btn primary" onclick="submitCookies(${s.key})">🍪 ذخیره کوکی</button>
-        ${s.has_cookies ? `<button class="btn danger" onclick="clearCookies(${s.key})">پاک کردن کوکی فعلی</button>` : ""}
+      <div class="u-s38">
+        <button class="btn primary" data-click="submitCookies" data-arg="${escAttr(s.key)}">🍪 ذخیره کوکی</button>
+        ${s.has_cookies ? `<button class="btn danger" data-click="clearCookies" data-arg="${escAttr(s.key)}">پاک کردن کوکی فعلی</button>` : ""}
       </div>
     </div>
     <div class="panel-box">
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-        <h3 style="font-size:15px;margin:0">📂 صفحه‌های کشف‌شده (${fa(subs.length)})</h3>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
+      <div class="u-s39">
+        <h3 class="u-s40">📂 صفحه‌های کشف‌شده (${fa(subs.length)})</h3>
+        <div class="u-s2">
           <button class="btn sm" type="button" data-ai-site="${s.key}">✨ تحلیل کل سایت با AI</button>
-          <button class="btn sm primary" type="button" onclick="downloadSiteArchive(${s.key}, this)">📦 دانلود کامل سایت (ZIP)</button>
+          <button class="btn sm primary" type="button" data-click="downloadSiteArchive" data-arg="${escAttr(s.key)}">📦 دانلود کامل سایت (ZIP)</button>
         </div>
       </div>
       ${subs.length ? subs.map(p => `
-        <div style="padding:8px 0;border-bottom:1px solid var(--border);font-size:12px">
-          <div style="font-weight:700">${escHtml(p.title)}</div>
-          <a href="${safeHref(p.url)}" target="_blank" rel="noopener" dir="ltr" style="display:inline-block;word-break:break-all">${escHtml(p.url)}</a>
-          <div style="color:var(--muted)">آخرین بازدید: ${escHtml(p.last_seen)} · آخرین تغییر: ${escHtml(p.last_changed)}</div>
+        <div class="u-s41">
+          <div class="u-s42">${escHtml(p.title)}</div>
+          <a class="u-s43" href="${safeHref(p.url)}" target="_blank" rel="noopener" dir="ltr">${escHtml(p.url)}</a>
+          <div class="u-s44">آخرین بازدید: ${escHtml(p.last_seen)} · آخرین تغییر: ${escHtml(p.last_changed)}</div>
         </div>`).join("") : `<div class="empty">هنوز زیرصفحه‌ای کشف نشده است.</div>`}
     </div>`;
 
@@ -1571,13 +1446,13 @@ async function diagnoseSite(key, btn) {
     haptic("success");
     const rec = res.recommended;
     box.innerHTML = `
-      <div class="panel-box" style="margin:0;background:var(--bg)">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
+      <div class="panel-box u-s45">
+        <div class="u-s46">
           <b>🧪 نتیجهٔ تست دسترسی</b>
-          ${rec ? `<button class="btn sm primary" onclick="applyDiagRecommendation(${key}, '${escHtml(rec.route)}', '${escHtml(rec.engine)}')">⚡ استفاده از ${escHtml(rec.engine_label)} (${rec.route === 'fallback' ? 'پروکسی پشتیبان' : 'مستقیم'})</button>` : ""}
+          ${rec ? `<button class="btn sm primary" data-click="applyDiagRecommendation" data-arg="${escAttr(key)}" data-arg2="${escAttr(rec.route)}" data-arg3="${escAttr(rec.engine)}">⚡ استفاده از ${escHtml(rec.engine_label)} (${rec.route === 'fallback' ? 'پروکسی پشتیبان' : 'مستقیم'})</button>` : ""}
         </div>
-        ${res.results.map(r => `<div style="font-size:12.5px;padding:4px 0;border-bottom:1px solid var(--border)">
-          ${r.ok ? "✅" : "❌"} <b>${escHtml(r.route_label)} · ${escHtml(r.engine_label)}:</b> <span style="color:var(--muted)">${escHtml(r.detail)}</span>
+        ${res.results.map(r => `<div class="u-s47">
+          ${r.ok ? "✅" : "❌"} <b>${escHtml(r.route_label)} · ${escHtml(r.engine_label)}:</b> <span class="u-s44">${escHtml(r.detail)}</span>
         </div>`).join("")}
       </div>`;
   } catch (e) {
@@ -1615,11 +1490,11 @@ async function captureSiteScreenshot(key, btn) {
     const digest = res.digest || "";
     window._currentLiveShot = {key, digest, downloadUrl: dlUrl, filename: fname};
     document.getElementById("live-shot-box").innerHTML = `
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
-        <div style="font-size:12px;color:var(--muted)">📸 تصویر زنده، ثبت‌شده در ${escHtml(res.taken_at)}:</div>
-        <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <button type="button" class="btn sm primary" onclick="sendLiveShotToChat(${key}, '${escHtml(digest)}', this)">📨 ارسال به چت تلگرام</button>
-          <button type="button" class="btn sm" onclick="downloadLiveShot(this)">📥 دانلود فایل عکس</button>
+      <div class="u-s46">
+        <div class="u-s48">📸 تصویر زنده، ثبت‌شده در ${escHtml(res.taken_at)}:</div>
+        <div class="u-s2">
+          <button type="button" class="btn sm primary" data-click="sendLiveShotToChat" data-arg="${escAttr(key)}" data-arg2="${escAttr(digest)}">📨 ارسال به چت تلگرام</button>
+          <button type="button" class="btn sm" data-click="downloadLiveShot">📥 دانلود فایل عکس</button>
         </div>
       </div>
       <img class="live-shot" src="${safeImageDataUrl(res.image_data_url)}" alt="تصویر زندهٔ صفحه">`;
@@ -1773,7 +1648,7 @@ async function previewDetectionFilters(btn) {
   btn.disabled = true;
   btn.textContent = "⏳ دریافت پیش‌نمایش…";
   const box = document.getElementById("extract-preview-box");
-  box.innerHTML = `<div class="notice info" style="margin:6px 0 0"><div class="grow"><b>👁 در حال استخراج آزمایشی با فیلترهای فعلی…</b><small>بدون تغییر در حافظهٔ پایش</small></div></div>`;
+  box.innerHTML = `<div class="notice info u-s49"><div class="grow"><b>👁 در حال استخراج آزمایشی با فیلترهای فعلی…</b><small>بدون تغییر در حافظهٔ پایش</small></div></div>`;
   const selector = (document.getElementById("edit-sel").value || "").trim();
   const exclude_selectors = (document.getElementById("edit-excl").value || "").trim();
   const ignore_patterns = (document.getElementById("edit-igpat").value || "").trim();
@@ -1786,13 +1661,13 @@ async function previewDetectionFilters(btn) {
     const sample = (res.lines || []).length ? res.lines.map(escHtml).join("\n") : "(هیچ خطی با این انتخابگر/فیلتر باقی نماند)";
     const crawlMeta = res.crawl_count ? ` · ${fa(res.crawl_count)} لینک خزش` : "";
     box.innerHTML = `
-      <div class="preview-box" style="color:var(--text)">
-        <div style="font-size:11.5px;color:var(--muted);margin-bottom:4px">⚙️ ${escHtml(res.engine_label)} · HTTP ${res.status} · ${fa(res.elapsed)}s · ${fa(res.line_count)} خط (${fa(res.char_count)} کاراکتر · ${fa(res.links_count)} لینک${crawlMeta})</div>
+      <div class="preview-box u-s50">
+        <div class="u-s51">⚙️ ${escHtml(res.engine_label)} · HTTP ${res.status} · ${fa(res.elapsed)}s · ${fa(res.line_count)} خط (${fa(res.char_count)} کاراکتر · ${fa(res.links_count)} لینک${crawlMeta})</div>
         <div>${sample}</div>
       </div>`;
   } catch (e) {
     haptic("error");
-    box.innerHTML = `<div class="notice warn" style="margin:6px 0 0"><div class="grow"><b>⚠️ پیش‌نمایش ناموفق بود</b><small>${escHtml(e.message)}</small></div></div>`;
+    box.innerHTML = `<div class="notice warn u-s49"><div class="grow"><b>⚠️ پیش‌نمایش ناموفق بود</b><small>${escHtml(e.message)}</small></div></div>`;
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -2010,11 +1885,11 @@ function renderCmdList() {
   if (cmdActiveIndex >= cmdItems.length) cmdActiveIndex = 0;
   const listEl = document.getElementById("cmd-list");
   if (!cmdItems.length) {
-    listEl.innerHTML = `<div class="empty" style="padding:14px">موردی یافت نشد.</div>`;
+    listEl.innerHTML = `<div class="empty u-s52">موردی یافت نشد.</div>`;
     return;
   }
   listEl.innerHTML = cmdItems.map((item, idx) => `
-    <button type="button" class="cmd-item ${idx === cmdActiveIndex ? "active" : ""}" role="option" aria-selected="${idx === cmdActiveIndex}" onclick="runCmdItem(${idx})">
+    <button type="button" class="cmd-item ${idx === cmdActiveIndex ? "active" : ""}" role="option" aria-selected="${idx === cmdActiveIndex}" data-click="runCmdItem" data-arg="${escAttr(idx)}">
       <span>${escHtml(item.label)}</span>
       <small>${escHtml(item.sub || "")}</small>
     </button>`).join("");
@@ -2069,7 +1944,7 @@ async function runSmartAnalyze() {
   btn.disabled = true;
   btn.textContent = "⏳ بررسی…";
   box.hidden = false;
-  box.innerHTML = `<div class="notice info" style="margin:0"><div class="grow"><b>🔎 در حال تحلیل ساختار صفحه از روی سرور…</b><small>تشخیص بخش‌های مهم، خبرخوان، جدول آزمون گوته و محافظ ضدربات</small></div></div>`;
+  box.innerHTML = `<div class="notice info u-s14"><div class="grow"><b>🔎 در حال تحلیل ساختار صفحه از روی سرور…</b><small>تشخیص بخش‌های مهم، خبرخوان، جدول آزمون گوته و محافظ ضدربات</small></div></div>`;
   try {
     const res = await api("/api/app/analyze", {method: "POST", body: JSON.stringify({url})});
     wizardData = res;
@@ -2088,7 +1963,7 @@ async function runSmartAnalyze() {
     haptic("error");
     wizardData = null;
     wizardChoiceIndex = -1;
-    box.innerHTML = `<div class="notice warn" style="margin:0"><div class="grow"><b>⚠️ ${escHtml(e.message)}</b></div></div>`;
+    box.innerHTML = `<div class="notice warn u-s14"><div class="grow"><b>⚠️ ${escHtml(e.message)}</b></div></div>`;
   } finally {
     btn.disabled = false;
     btn.textContent = "🔎 بررسی هوشمند";
@@ -2135,9 +2010,9 @@ function renderWizardBox() {
   if (wizardData.route === "fallback") notes.push("🛡 از طریق پروکسی پشتیبان");
   if (wizardData.protected) notes.push("🛡 دارای محافظ ضدربات");
   const cityPicker = (ch && ch.cities && ch.cities.length) ? `
-    <div style="margin-top:8px">
+    <div class="u-s19">
       <label class="lbl" for="add-city">📍 فیلتر شهر آزمون</label>
-      <select class="input" id="add-city" onchange="onWizardCityChange(this.value)">
+      <select class="input" id="add-city" data-change="onWizardCityChange">
         <option value="">🌍 همهٔ شهرها</option>
         ${ch.cities.map(c => `<option value="${escHtml(c)}" ${wizardCity === c ? "selected" : ""}>${escHtml(c)}</option>`).join("")}
       </select>
@@ -2145,12 +2020,12 @@ function renderWizardBox() {
   const previewText = (ch && ch.preview && ch.preview.length) ? ch.preview.map(escHtml).join("\n") : "(پیش‌نمایش خالی است)";
   box.hidden = false;
   box.innerHTML = `
-    <div class="panel-box" style="margin:0;padding:10px 12px">
-      <div style="font-size:12px;color:var(--muted);margin-bottom:4px">${notes.join(" · ")}</div>
-      <b style="font-size:13px">🎯 پیشنهادهای پایش (یکی را انتخاب کنید):</b>
+    <div class="panel-box u-s53">
+      <div class="u-s54">${notes.join(" · ")}</div>
+      <b class="u-s55">🎯 پیشنهادهای پایش (یکی را انتخاب کنید):</b>
       <div class="choice-list">
         ${wizardData.choices.map((c, i) => `
-          <button type="button" class="choice-btn ${i === wizardChoiceIndex ? "active" : ""}" onclick="selectWizardChoice(${i})">
+          <button type="button" class="choice-btn ${i === wizardChoiceIndex ? "active" : ""}" data-click="selectWizardChoice" data-arg="${escAttr(i)}">
             <b>${c.recommended ? "⭐ " : ""}${escHtml(c.label)}</b>
             ${c.desc ? `<small>${escHtml(c.desc)}</small>` : ""}
           </button>`).join("")}
@@ -2171,9 +2046,9 @@ function openSettingsModal() {
         <b>👤 حساب کاربری (${escHtml(planLabel(acc.plan))})</b>
         <small>سایت‌ها: ${fa(acc.watch_count || 0)} از ${acc.max_watches >= 999 ? "∞" : fa(acc.max_watches)} · کانال‌ها: ${fa(acc.channel_count || 0)} از ${acc.max_channels >= 999 ? "∞" : fa(acc.max_channels)} · حداقل بازه: ${faDur(acc.min_interval_seconds || 30)}</small>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn sm" type="button" onclick="closeModals(); openChannelsModal();">📢 کانال‌های من</button>
-        ${isSuper ? `<button class="btn sm primary" type="button" onclick="closeModals(); openAdminModal();">👑 مدیریت پلتفرم</button>` : ""}
+      <div class="u-s56">
+        <button class="btn sm" type="button" data-click="closeAndOpenChannels">📢 کانال‌های من</button>
+        ${isSuper ? `<button class="btn sm primary" type="button" data-click="closeAndOpenAdmin">👑 مدیریت پلتفرم</button>` : ""}
       </div>
     </div>` : "";
   const customFp = (st.fallback_proxy && st.fallback_proxy !== "auto" && st.fallback_proxy !== "off") ? st.fallback_proxy : "";
@@ -2181,32 +2056,32 @@ function openSettingsModal() {
     ${accSummaryHtml}
     <div class="setting-row stack">
       <div class="setting-info"><b><label for="gs-rstyle">📝 سبک پیش‌فرض گزارش تغییرات</label></b><small>برای سایت‌های جدید و گزارش‌های پیش‌فرض</small></div>
-      <select class="input" id="gs-rstyle" onchange="saveGlobalSetting('report_style', this.value)">
+      <select class="input" id="gs-rstyle" data-change="saveGlobalSetting" data-arg="report_style">
         <option value="inline" ${st.report_style === "inline" ? "selected" : ""}>درون‌خطی (فشرده و کلمه‌به‌کلمه)</option>
         <option value="before_after" ${st.report_style === "before_after" ? "selected" : ""}>قبل / بعد + کلمه‌به‌کلمه (کامل)</option>
         <option value="side_by_side" ${st.report_style === "side_by_side" ? "selected" : ""}>مقایسهٔ دوطرفه (قبل ⫷⫸ بعد)</option>
       </select>
     </div>
-    ${switchRow("gs-shot", "📸 عکس خودکار با همهٔ تغییرها", "همراه هر گزارش تغییر، تصویر صفحه هم می‌آید", st.auto_screenshot, `saveGlobalSetting('auto_screenshot', ${!st.auto_screenshot})`)}
-    ${switchRow("gs-quiet", "🌙 ساعت سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰)", "تغییرهای عادی بی‌صدا می‌آیند؛ بیدارباش‌ها با صدا", st.quiet_hours, `saveGlobalSetting('quiet_hours', ${!st.quiet_hours})`)}
-    ${switchRow("gs-daily", "📊 گزارش خلاصهٔ روزانه", "هر روز آمار سلامت پایش ارسال شود", st.daily_digest, `saveGlobalSetting('daily_digest', ${!st.daily_digest})`)}
-    ${switchRow("gs-start", "🚀 پیام شروع‌به‌کار سرویس", "هنگام ری‌استارت سرور اطلاع بده", st.startup_notify, `saveGlobalSetting('startup_notify', ${!st.startup_notify})`)}
-    ${switchRow("gs-ch-broadcast", "📢 ارسال تغییرات به کانال/گروه", st.channels_disconnected ? "در حال حاضر قطع است (تغییرات فقط خصوصی برای مدیران)" : "تغییر سایت‌ها در کانال/گروه اطلاع‌رسانی منتشر می‌شود", !st.channels_disconnected, `saveGlobalSetting('channels_disconnected', ${!st.channels_disconnected})`)}
+    ${switchRow("gs-shot", "📸 عکس خودکار با همهٔ تغییرها", "همراه هر گزارش تغییر، تصویر صفحه هم می‌آید", st.auto_screenshot, "saveGlobalSetting", "auto_screenshot", !st.auto_screenshot)}
+    ${switchRow("gs-quiet", "🌙 ساعت سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰)", "تغییرهای عادی بی‌صدا می‌آیند؛ بیدارباش‌ها با صدا", st.quiet_hours, "saveGlobalSetting", "quiet_hours", !st.quiet_hours)}
+    ${switchRow("gs-daily", "📊 گزارش خلاصهٔ روزانه", "هر روز آمار سلامت پایش ارسال شود", st.daily_digest, "saveGlobalSetting", "daily_digest", !st.daily_digest)}
+    ${switchRow("gs-start", "🚀 پیام شروع‌به‌کار سرویس", "هنگام ری‌استارت سرور اطلاع بده", st.startup_notify, "saveGlobalSetting", "startup_notify", !st.startup_notify)}
+    ${switchRow("gs-ch-broadcast", "📢 ارسال تغییرات به کانال/گروه", st.channels_disconnected ? "در حال حاضر قطع است (تغییرات فقط خصوصی برای مدیران)" : "تغییر سایت‌ها در کانال/گروه اطلاع‌رسانی منتشر می‌شود", !st.channels_disconnected, "saveGlobalSetting", "channels_disconnected", !st.channels_disconnected)}
     <div class="setting-row stack">
       <div class="setting-info"><b><label for="gs-fp-mode">🛡 پروکسی پشتیبان ضدمسدودی</label></b><small>وقتی سایتی IP سرور را مسدود کند، خودکار از این مسیر می‌رود</small></div>
-      <select class="input" id="gs-fp-mode" onchange="onFallbackModeChange(this.value)">
+      <select class="input" id="gs-fp-mode" data-change="onFallbackModeChange">
         <option value="auto" ${st.fallback_proxy === "auto" ? "selected" : ""}>خودکار (Cloudflare WARP)</option>
         <option value="off" ${st.fallback_proxy === "off" ? "selected" : ""}>خاموش</option>
         <option value="custom" ${customFp ? "selected" : ""}>آدرس پروکسی دلخواه</option>
       </select>
       <div class="row-inline" id="gs-fp-custom-row" ${customFp ? "" : "hidden"}>
-        <input class="input" id="gs-fp-url" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(customFp)}" placeholder="socks5://127.0.0.1:40000" style="flex:1">
-        <button class="btn sm primary" onclick="saveGlobalSetting('fallback_proxy', document.getElementById('gs-fp-url').value.trim())">ذخیره</button>
+        <input class="input u-s5" id="gs-fp-url" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(customFp)}" placeholder="socks5://127.0.0.1:40000">
+        <button class="btn sm primary" data-click="saveFallbackProxy">ذخیره</button>
       </div>
     </div>
     <div class="setting-row stack">
       <div class="setting-info"><b><label for="gs-theme-pref">🎨 تم ظاهری مینی‌اپ</label></b><small>خودکار هماهنگ با تلگرام یا تم روشن/تیرهٔ ثابت</small></div>
-      <select class="input" id="gs-theme-pref" onchange="onThemePreferenceChange(this.value)">
+      <select class="input" id="gs-theme-pref" data-change="onThemePreferenceChange">
         <option value="auto" ${(localStorage.getItem("wm_theme_preference") || "auto") === "auto" ? "selected" : ""}>خودکار (پیروی از تلگرام یا سیستم)</option>
         <option value="dark" ${localStorage.getItem("wm_theme_preference") === "dark" ? "selected" : ""}>همیشه تیره (Dark)</option>
         <option value="light" ${localStorage.getItem("wm_theme_preference") === "light" ? "selected" : ""}>همیشه روشن (Light)</option>
@@ -2217,31 +2092,31 @@ function openSettingsModal() {
     </div>
     <div class="setting-row stack">
       <div class="setting-info"><b>💾 پشتیبان‌گیری و انتقال سایت‌ها</b><small>خروجی JSON بدون افشای رمز پروکسی · درون‌ریزی هوشمند با حذف تکراری‌ها</small></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button class="btn sm" type="button" onclick="exportWatchesJson(this)">📤 دانلود پشتیبان JSON</button>
-        <button class="btn sm" type="button" onclick="document.getElementById('gs-import-file').click()">📥 درون‌ریزی فایل JSON</button>
-        <input type="file" id="gs-import-file" accept=".json,application/json" hidden onchange="importWatchesFile(this)">
+      <div class="u-s56">
+        <button class="btn sm" type="button" data-click="exportWatchesJson">📤 دانلود پشتیبان JSON</button>
+        <button class="btn sm" type="button" data-click="triggerImportFile">📥 درون‌ریزی فایل JSON</button>
+        <input type="file" id="gs-import-file" accept=".json,application/json" hidden data-change="importWatchesFile">
       </div>
-      <small style="color:var(--muted)">💡 اگر انتخاب فایل در موبایل باز نشد، فایل JSON را مستقیماً برای چت ربات بفرستید.</small>
+      <small class="u-s44">💡 اگر انتخاب فایل در موبایل باز نشد، فایل JSON را مستقیماً برای چت ربات بفرستید.</small>
     </div>
     <div class="setting-row">
       <div class="setting-info"><b>🧹 صف پیام‌های در انتظار</b><small>${fa(appState.pending_outbox || 0)} پیام منتظر ارسال است</small></div>
-      <button class="btn danger" onclick="clearPendingOutbox()">پاکسازی</button>
+      <button class="btn danger" data-click="clearPendingOutbox">پاکسازی</button>
     </div>
     <div class="setting-row stack">
       <div class="setting-info"><b>🧼 پاکسازی کش و تاریخچه (شروع تازه)</b><small>همهٔ ${fa((appState.sites || []).length)} لینک و کانال‌ها حفظ می‌شوند؛ فقط کش صفحات، رویدادها و اسکرین‌شات‌ها پاک و پایش پلکانی از نو شروع می‌شود</small></div>
-      <label style="display:flex;align-items:center;gap:8px;font-size:.82rem;color:var(--muted);cursor:pointer">
+      <label class="u-s57">
         <input type="checkbox" id="gs-clean-cookies">
         <span>حذف کوکی‌ها و نشست‌های کلودفلر همزمان (اختیاری — پیش‌فرض حفظ می‌شود)</span>
       </label>
       <div>
-        <button class="btn sm" type="button" onclick="runCleanupCache(this)">🧹 پاکسازی کش و تاریخچه</button>
+        <button class="btn sm" type="button" data-click="runCleanupCache">🧹 پاکسازی کش و تاریخچه</button>
       </div>
     </div>
     <div class="setting-row stack">
       <div class="setting-info"><b>☢️ صفر کردن کامل پنل (Factory Reset)</b><small>حذف تمام سایت‌ها، تاریخچه، اسکرین‌شات‌ها و کوکی‌ها + قطع ارسال به کانال (مدیران، کلید مینی‌اپ و فایل کانفیگ حفظ می‌شوند)</small></div>
       <div>
-        <button class="btn sm danger" type="button" onclick="runFactoryReset(this)">☢️ صفر کردن کامل پنل</button>
+        <button class="btn sm danger" type="button" data-click="runFactoryReset">☢️ صفر کردن کامل پنل</button>
       </div>
     </div>`;
   openModal("modal-settings");
@@ -2278,17 +2153,17 @@ function renderAiConfigSection(ai) {
     ? `<span class="badge ok" dir="ltr">متصل: ${escHtml(ai.api_key_masked || "****")}</span>`
     : `<span class="badge neutral">تنظیم نشده</span>`;
   box.innerHTML = `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+    <div class="u-s58">
       <b>🤖 هوش مصنوعی (Gemini / AI Studio)</b>
       ${statusBadge}
     </div>
-    <small style="color:var(--muted)">کلید API شخصی شما با رمزنگاری احرازشده ذخیره می‌شود و هرگز در پاسخ‌ها یا لاگ‌ها نمایش داده نمی‌شود.</small>
+    <small class="u-s44">کلید API شخصی شما با رمزنگاری احرازشده ذخیره می‌شود و هرگز در پاسخ‌ها یا لاگ‌ها نمایش داده نمی‌شود.</small>
     <div class="row-inline">
-      <input class="input" id="ai-key-input" type="password" dir="ltr" autocomplete="off" spellcheck="false" placeholder="${ai.has_api_key ? "کلید جدید برای جایگزینی (خالی = حفظ کلید فعلی)" : "کلید Gemini API (AIza...)"}" style="flex:1">
+      <input class="input u-s5" id="ai-key-input" type="password" dir="ltr" autocomplete="off" spellcheck="false" placeholder="${ai.has_api_key ? "کلید جدید برای جایگزینی (خالی = حفظ کلید فعلی)" : "کلید Gemini API (AIza...)"}">
       ${ai.has_api_key ? `<button class="btn sm danger" type="button" data-ai-action="clear_key">🗑 حذف کلید</button>` : ""}
     </div>
-    <div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap">
-      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px;flex:1;min-width:190px">
+    <div class="u-s59">
+      <label class="u-s60">
         <span>مدل Gemini</span>
         <select class="input" id="ai-model-select" dir="ltr">
           ${presets.map(m => `<option value="${escHtml(m)}" ${!isCustomModel && curModel === m ? "selected" : ""}>${escHtml(m)}</option>`).join("")}
@@ -2298,8 +2173,8 @@ function renderAiConfigSection(ai) {
       <button class="btn sm" type="button" data-ai-action="models" id="ai-models-btn">🔄 دریافت لیست مدل‌های قابل دسترس</button>
     </div>
     <input class="input" id="ai-model-custom" dir="ltr" autocapitalize="off" spellcheck="false" value="${isCustomModel ? escHtml(curModel) : ""}" placeholder="نام مدل دلخواه (مثلاً gemini-2.5-flash)" ${isCustomModel ? "" : "hidden"}>
-    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:8px">
-      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+    <div class="u-s61">
+      <label class="u-s62">
         <span>زبان خروجی</span>
         <select class="input" id="ai-lang-select">
           <option value="fa" ${ai.language === "fa" ? "selected" : ""}>فارسی</option>
@@ -2308,7 +2183,7 @@ function renderAiConfigSection(ai) {
           <option value="auto" ${ai.language === "auto" ? "selected" : ""}>خودکار</option>
         </select>
       </label>
-      <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+      <label class="u-s62">
         <span>سبک خلاصه‌سازی</span>
         <select class="input" id="ai-style-select">
           <option value="structured" ${ai.style === "structured" ? "selected" : ""}>ساختاریافته</option>
@@ -2317,19 +2192,19 @@ function renderAiConfigSection(ai) {
         </select>
       </label>
     </div>
-    <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+    <label class="u-s62">
       <span>پرامپت سفارشی (اختیاری — حداکثر ۱۵۰۰ کاراکتر)</span>
       <textarea class="input" id="ai-prompt-input" rows="2" maxlength="1500" placeholder="مثلاً: تاریخ‌ها و لینک‌های ثبت‌نام را در بالای گزارش بیاور…">${escHtml(ai.custom_prompt || "")}</textarea>
     </label>
-    <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;cursor:pointer">
+    <label class="u-s63">
       <input type="checkbox" id="ai-auto-curate" ${ai.auto_curate_enabled ? "checked" : ""}>
       <span>انتشار خودکار هوشمند در کانال/گروه (مرتب‌سازی خودکار تغییرات با Gemini)</span>
     </label>
-    <div style="display:flex;gap:8px;flex-wrap:wrap">
+    <div class="u-s56">
       <button class="btn sm primary" type="button" data-ai-action="save">💾 ذخیره تنظیمات AI</button>
       <button class="btn sm" type="button" data-ai-action="test">🧪 تست اتصال API</button>
     </div>
-    <div id="ai-test-status" style="font-size:12px;color:var(--muted)" aria-live="polite"></div>`;
+    <div class="u-s48" id="ai-test-status" aria-live="polite"></div>`;
 }
 
 function populateAiModelSelect(models, currentModel) {
@@ -2636,19 +2511,19 @@ function renderEventsFeed() {
     const siteLabel = ev.site_label || "سامانه";
     const hasSite = siteKey !== null && siteKey !== undefined;
     return `
-      <article class="panel-box" style="margin-bottom:8px;padding:10px 12px">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px;flex-wrap:wrap">
-          <div style="display:flex;align-items:center;gap:6px;min-width:0">
+      <article class="panel-box u-s64">
+        <div class="u-s65">
+          <div class="u-s66">
             <span class="badge ${badgeClass}">${escHtml(kindLabel)}</span>
             ${hasSite
-              ? `<button type="button" class="btn sm" style="padding:2px 8px;min-height:28px;font-weight:700" onclick="openSite(${siteKey})">${escHtml(siteLabel)}</button>`
-              : `<b style="font-size:13px">${escHtml(siteLabel)}</b>`}
+              ? `<button type="button" class="btn sm u-s67" data-click="openSite" data-arg="${escAttr(siteKey)}">${escHtml(siteLabel)}</button>`
+              : `<b class="u-s55">${escHtml(siteLabel)}</b>`}
           </div>
-          <span style="font-size:11px;color:var(--muted)">${escHtml(ev.created_human || "")}</span>
+          <span class="u-s68">${escHtml(ev.created_human || "")}</span>
         </div>
-        <div style="font-size:12px;line-height:1.6;color:var(--text)">${escHtml(ev.summary || "")}</div>
-        ${ev.url ? `<div style="font-size:11px;color:var(--muted);direction:ltr;text-align:left;word-break:break-all;margin-top:2px"><a href="${safeHref(ev.url)}" target="_blank" rel="noopener">${escHtml(ev.url)}</a></div>` : ""}
-        ${ev.has_report ? `<div style="margin-top:6px;display:flex;gap:6px;flex-wrap:wrap"><button type="button" class="btn sm" onclick="downloadEventReport(${ev.id}, this)">📄 گزارش HTML</button><button type="button" class="btn sm" data-ai-event="${ev.id}">✨ تحلیل AI</button></div>` : `<div style="margin-top:6px"><button type="button" class="btn sm" data-ai-event="${ev.id}">✨ تحلیل AI</button></div>`}
+        <div class="u-s69">${escHtml(ev.summary || "")}</div>
+        ${ev.url ? `<div class="u-s70"><a href="${safeHref(ev.url)}" target="_blank" rel="noopener">${escHtml(ev.url)}</a></div>` : ""}
+        ${ev.has_report ? `<div class="u-s71"><button type="button" class="btn sm" data-click="downloadEventReport" data-arg="${escAttr(ev.id)}">📄 گزارش HTML</button><button type="button" class="btn sm" data-ai-event="${ev.id}">✨ تحلیل AI</button></div>` : `<div class="u-s25"><button type="button" class="btn sm" data-ai-event="${ev.id}">✨ تحلیل AI</button></div>`}
       </article>`;
   }).join("");
 }
@@ -2736,13 +2611,13 @@ function renderAddProfiles() {
   const profiles = (appState && appState.profiles && appState.profiles.length) ? appState.profiles : (allProfiles || FALLBACK_PROFILES);
   box.innerHTML = `
     <div>
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-        <label class="lbl" style="margin:0">🎯 الگوهای آماده (پرسونای کاربری)</label>
-        ${activeProfileId ? `<button type="button" class="btn sm" onclick="selectAddProfile(null)">پاک کردن انتخاب</button>` : ""}
+      <div class="u-s72">
+        <label class="lbl u-s14">🎯 الگوهای آماده (پرسونای کاربری)</label>
+        ${activeProfileId ? `<button type="button" class="btn sm" data-click="selectAddProfile" data-arg="">پاک کردن انتخاب</button>` : ""}
       </div>
       <div class="profile-grid">
         ${profiles.map(p => `
-          <button type="button" class="profile-btn ${activeProfileId === p.id ? "active" : ""}" onclick="selectAddProfile('${p.id}')">
+          <button type="button" class="profile-btn ${activeProfileId === p.id ? "active" : ""}" data-click="selectAddProfile" data-arg="${escAttr(p.id)}">
             <b>${PROFILE_EMOJIS[p.icon] || "🎯"} ${escHtml(p.label)}</b>
             <small>${escHtml(p.desc)}</small>
           </button>`).join("")}
@@ -3181,14 +3056,14 @@ function renderAccountQuotaStrip() {
   const subTxt = effSub > 0 ? `زیرصفحه: تا ${fa(effSub)}` : "زیرصفحه: نامحدود";
   const brTxt = acc.allow_browser ? "مرورگر فعال" : "حالت سبک";
   el.hidden = false;
-  el.innerHTML = `<div class="panel-box" style="margin:0 0 10px;padding:10px 12px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
-    <div style="display:flex;flex-direction:column;gap:2px">
-      <b style="font-size:13px">👤 پلن ${escHtml(planLabel(acc.plan))}</b>
-      <small style="color:var(--muted);font-size:12px">سایت: ${fa(acc.watch_count || 0)}/${maxW} · ${escHtml(subTxt)} · ${escHtml(brTxt)}</small>
+  el.innerHTML = `<div class="panel-box u-s73">
+    <div class="u-s74">
+      <b class="u-s55">👤 پلن ${escHtml(planLabel(acc.plan))}</b>
+      <small class="u-s75">سایت: ${fa(acc.watch_count || 0)}/${maxW} · ${escHtml(subTxt)} · ${escHtml(brTxt)}</small>
     </div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap">
-      <button class="btn sm" type="button" onclick="openChannelsModal()">📢 کانال‌ها (${fa((appState.channels || []).length)})</button>
-      ${acc.role === "superadmin" ? `<button class="btn sm primary" type="button" onclick="openAdminModal()">👑 مدیریت</button>` : ""}
+    <div class="u-s2">
+      <button class="btn sm" type="button" data-click="openChannelsModal">📢 کانال‌ها (${fa((appState.channels || []).length)})</button>
+      ${acc.role === "superadmin" ? `<button class="btn sm primary" type="button" data-click="openAdminModal">👑 مدیریت</button>` : ""}
     </div>
   </div>`;
 }
@@ -3197,31 +3072,31 @@ function renderAccountGate(status, acc) {
   const el = document.getElementById("view-account-gate");
   if (!el) return;
   if (status === "suspended") {
-    el.innerHTML = `<div class="panel-box" style="margin-top:20px;text-align:center;padding:24px 16px">
-      <div style="font-size:40px;margin-bottom:8px">⛔</div>
-      <h2 style="margin:0 0 8px">دسترسی حساب شما مسدود شده است</h2>
-      <p style="color:var(--muted);font-size:13px;margin:0">حساب کاربری شما توسط مدیر پلتفرم غیرفعال شده است. برای پیگیری با مدیر سامانه تماس بگیرید.</p>
+    el.innerHTML = `<div class="panel-box u-s76">
+      <div class="u-s77">⛔</div>
+      <h2 class="u-s78">دسترسی حساب شما مسدود شده است</h2>
+      <p class="u-s79">حساب کاربری شما توسط مدیر پلتفرم غیرفعال شده است. برای پیگیری با مدیر سامانه تماس بگیرید.</p>
     </div>`;
     return;
   }
-  el.innerHTML = `<div class="panel-box" style="margin-top:20px;padding:20px 16px">
-    <div style="text-align:center;margin-bottom:14px">
-      <div style="font-size:38px;margin-bottom:6px">⏳</div>
-      <h2 style="margin:0 0 6px">حساب شما در انتظار تایید است</h2>
-      <p style="color:var(--muted);font-size:13px;margin:0">درخواست عضویت شما ثبت شده و پس از تایید مدیر پلتفرم فعال می‌شود.</p>
+  el.innerHTML = `<div class="panel-box u-s80">
+    <div class="u-s81">
+      <div class="u-s82">⏳</div>
+      <h2 class="u-s83">حساب شما در انتظار تایید است</h2>
+      <p class="u-s79">درخواست عضویت شما ثبت شده و پس از تایید مدیر پلتفرم فعال می‌شود.</p>
     </div>
-    <div class="setting-row stack" style="border:none;padding:0">
+    <div class="setting-row stack u-s84">
       <div class="setting-info">
         <b><label for="gate-invite-code">🎟 کد دعوت دارید؟</label></b>
         <small>اگر کد دعوت دریافت کرده‌اید همینجا وارد کنید تا حسابتان بلافاصله فعال شود</small>
       </div>
       <div class="row-inline">
-        <input class="input" id="gate-invite-code" dir="ltr" autocapitalize="characters" spellcheck="false" placeholder="مثلاً: WM-AB12CD34" style="flex:1">
-        <button class="btn primary" type="button" id="btn-redeem-invite" onclick="submitRedeemInvite(this)">✅ فعال‌سازی</button>
+        <input class="input u-s5" id="gate-invite-code" dir="ltr" autocapitalize="characters" spellcheck="false" placeholder="مثلاً: WM-AB12CD34">
+        <button class="btn primary" type="button" id="btn-redeem-invite" data-click="submitRedeemInvite">✅ فعال‌سازی</button>
       </div>
     </div>
-    <div style="margin-top:12px;text-align:center">
-      <button class="btn sm" type="button" onclick="loadState(false)">🔄 بررسی مجدد وضعیت</button>
+    <div class="u-s85">
+      <button class="btn sm" type="button" data-click="loadState" data-arg="false">🔄 بررسی مجدد وضعیت</button>
     </div>
   </div>`;
 }
@@ -3254,7 +3129,7 @@ async function openChannelsModal() {
   openModal("modal-channels");
   const body = document.getElementById("channels-modal-body");
   if (!body) return;
-  body.innerHTML = `<div class="skeleton" style="height:64px"></div>`;
+  body.innerHTML = `<div class="skeleton u-s86"></div>`;
   try {
     const res = await api("/api/app/channels");
     if (appState) appState.channels = res.channels || [];
@@ -3273,31 +3148,31 @@ function renderChannelsModal(channels) {
     const statusBadge = ch.enabled
       ? `<span class="badge ok">فعال</span>`
       : `<span class="badge paused">متوقف</span>`;
-    return `<div class="setting-row stack" style="padding:10px 0">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+    return `<div class="setting-row stack u-s87">
+      <div class="u-s58">
         <div>
           <b>📢 ${escHtml(ch.title || ch.chat_id)}</b>
-          <div style="font-size:12px;color:var(--muted)" dir="ltr">${escHtml(String(ch.chat_id || "") + uname)}</div>
+          <div class="u-s48" dir="ltr">${escHtml(String(ch.chat_id || "") + uname)}</div>
         </div>
         ${statusBadge}
       </div>
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+      <div class="u-s88">
         <button class="btn sm" type="button" data-ch-action="test" data-ch-id="${id}">🧪 تست ارسال</button>
         <button class="btn sm" type="button" data-ch-action="toggle" data-ch-id="${id}">${ch.enabled ? "⏸ توقف" : "▶️ فعال"}</button>
         <button class="btn sm danger" type="button" data-ch-action="delete" data-ch-id="${id}">🗑 حذف</button>
       </div>
     </div>`;
-  }).join("") : `<div class="empty" style="padding:16px 8px">هنوز کانالی متصل نکرده‌اید.</div>`;
+  }).join("") : `<div class="empty u-s89">هنوز کانالی متصل نکرده‌اید.</div>`;
 
   body.innerHTML = `
-    <div class="setting-row stack" style="padding-top:0">
+    <div class="setting-row stack u-s90">
       <div class="setting-info">
         <b><label for="ch-add-input">➕ اتصال کانال جدید</label></b>
         <small>ابتدا ربات را با دسترسی ارسال پیام در کانال خود ادمین کنید، سپس آیدی عمومی (<code>@channel</code>) یا شناسه عددی (<code>-100...</code>) را وارد کنید. برای کانال‌های خصوصی می‌توانید یک پیام از کانال را در بخش «📢 کانال‌های من» ربات فوروارد کنید.</small>
       </div>
       <div class="row-inline">
-        <input class="input" id="ch-add-input" dir="ltr" autocapitalize="off" spellcheck="false" placeholder="@mychannel یا -1001234567890" style="flex:1">
-        <button class="btn primary" type="button" id="btn-ch-add" onclick="submitAddChannel(this)">اتصال</button>
+        <input class="input u-s5" id="ch-add-input" dir="ltr" autocapitalize="off" spellcheck="false" placeholder="@mychannel یا -1001234567890">
+        <button class="btn primary" type="button" id="btn-ch-add" data-click="submitAddChannel">اتصال</button>
       </div>
     </div>
     <div id="channels-list">${rows}</div>`;
@@ -3377,7 +3252,7 @@ async function openAdminModal() {
   openModal("modal-admin");
   const body = document.getElementById("admin-modal-body");
   if (!body) return;
-  body.innerHTML = `<div class="skeleton" style="height:90px"></div>`;
+  body.innerHTML = `<div class="skeleton u-s91"></div>`;
   try {
     const res = await api("/api/app/admin/overview");
     renderAdminModal(res);
@@ -3409,36 +3284,36 @@ function renderAdminModal(data) {
     const effSub = Number(eff.effective_subpage_cap || 0);
     const effSubTxt = effSub > 0 ? fa(effSub) : "نامحدود";
     const quotaFormHtml = (!isSelf && u.role !== "superadmin") ? `
-      <details class="admin-quota-details" style="margin-top:8px;background:var(--bg);border:1px solid var(--border);border-radius:10px;padding:8px 10px">
-        <summary style="cursor:pointer;font-size:12.5px;font-weight:600">⚙️ سهمیهٔ سفارشی ${hasCustom ? '<span class="badge info" style="margin-inline-start:6px">سفارشی</span>' : ""}</summary>
-        <div class="admin-quota-form" data-uid="${escHtml(uid)}" style="display:flex;flex-direction:column;gap:8px;margin-top:10px">
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px">
-            <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+      <details class="admin-quota-details u-s92">
+        <summary class="u-s93">⚙️ سهمیهٔ سفارشی ${hasCustom ? '<span class="badge info u-s94">سفارشی</span>' : ""}</summary>
+        <div class="admin-quota-form u-s95" data-uid="${escHtml(uid)}">
+          <div class="u-s96">
+            <label class="u-s62">
               <span>سقف سایت (۰=نامحدود)</span>
               <input class="input" type="number" min="0" max="10000" data-qf="max_watches" value="${ov.max_watches !== null && ov.max_watches !== undefined ? escHtml(ov.max_watches) : ""}" placeholder="پیش‌فرض: ${escHtml(eff.max_watches ?? "")}">
             </label>
-            <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+            <label class="u-s62">
               <span>حداقل بازه (ثانیه)</span>
               <input class="input" type="number" min="15" max="86400" data-qf="min_interval" value="${ov.min_interval !== null && ov.min_interval !== undefined ? escHtml(ov.min_interval) : ""}" placeholder="پیش‌فرض: ${escHtml(eff.min_interval ?? "")}">
             </label>
-            <label style="font-size:12px;display:flex;flex-direction:column;gap:3px">
+            <label class="u-s62">
               <span>سقف زیرصفحه (اختیاری)</span>
               <input class="input" type="number" min="0" max="2000" data-qf="max_subpages" value="${ov.max_subpages !== null && ov.max_subpages !== undefined ? escHtml(ov.max_subpages) : ""}" placeholder="۰ = نامحدود پلنی">
             </label>
           </div>
-          <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:12.5px">
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" data-qf="allow_browser" ${eff.allow_browser ? "checked" : ""}> مرورگر Playwright</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" data-qf="allow_proxy" ${eff.allow_proxy ? "checked" : ""}> پروکسی اختصاصی</label>
-            <label style="display:flex;align-items:center;gap:5px;cursor:pointer"><input type="checkbox" data-qf="allow_ai" ${eff.allow_ai !== false ? "checked" : ""}> هوش مصنوعی AI</label>
+          <div class="u-s97">
+            <label class="u-s98"><input type="checkbox" data-qf="allow_browser" ${eff.allow_browser ? "checked" : ""}> مرورگر Playwright</label>
+            <label class="u-s98"><input type="checkbox" data-qf="allow_proxy" ${eff.allow_proxy ? "checked" : ""}> پروکسی اختصاصی</label>
+            <label class="u-s98"><input type="checkbox" data-qf="allow_ai" ${eff.allow_ai !== false ? "checked" : ""}> هوش مصنوعی AI</label>
           </div>
-          <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <div class="u-s2">
             <button class="btn sm primary" type="button" data-admin-quota-save="1" data-uid="${escHtml(uid)}">💾 ذخیره سهمیه</button>
             <button class="btn sm" type="button" data-admin-quota-reset="1" data-uid="${escHtml(uid)}">↩️ بازگشت به پیش‌فرض پلن</button>
           </div>
         </div>
       </details>` : "";
     const actionsHtml = isSelf ? `<span class="badge info">شما</span>` : `
-      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+      <div class="u-s99">
         ${u.status !== "active" ? `<button class="btn sm primary" type="button" data-admin-action="approve_free" data-uid="${escHtml(uid)}">✅ تایید رایگان</button>` : ""}
         ${u.plan !== "pro" && u.role !== "superadmin" ? `<button class="btn sm" type="button" data-admin-action="approve_pro" data-uid="${escHtml(uid)}">⭐ ارتقا به Pro</button>` : ""}
         ${u.plan === "pro" && u.role !== "superadmin" ? `<button class="btn sm" type="button" data-admin-action="set_free" data-uid="${escHtml(uid)}">↩️ پلن رایگان</button>` : ""}
@@ -3446,30 +3321,30 @@ function renderAdminModal(data) {
           ? `<button class="btn sm primary" type="button" data-admin-action="activate" data-uid="${escHtml(uid)}">🔓 رفع مسدودی</button>`
           : (u.role !== "superadmin" ? `<button class="btn sm danger" type="button" data-admin-action="suspend" data-uid="${escHtml(uid)}">⛔ مسدود</button>` : "")}
       </div>${quotaFormHtml}`;
-    return `<div class="setting-row stack" style="padding:10px 0">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap">
+    return `<div class="setting-row stack u-s87">
+      <div class="u-s58">
         <div>
           <b>${escHtml(nameStr + unameStr)}</b>
-          <div style="font-size:12px;color:var(--muted)" dir="ltr">ID: ${escHtml(uid)} · ${escHtml(planLabel(u.plan))} · سایت ${fa(u.watch_count || 0)}/${effMaxW} · زیرصفحه: ${effSubTxt} · کانال: ${fa(u.channel_count || 0)}</div>
+          <div class="u-s48" dir="ltr">ID: ${escHtml(uid)} · ${escHtml(planLabel(u.plan))} · سایت ${fa(u.watch_count || 0)}/${effMaxW} · زیرصفحه: ${effSubTxt} · کانال: ${fa(u.channel_count || 0)}</div>
         </div>
         <span class="badge ${badgeCls}">${escHtml(statusLabelFa(u.status))}</span>
       </div>
       ${actionsHtml}
     </div>`;
-  }).join("") : `<div class="empty" style="padding:12px">کاربری ثبت نشده است.</div>`;
+  }).join("") : `<div class="empty u-s100">کاربری ثبت نشده است.</div>`;
 
   const invitesHtml = invites.length ? invites.slice(0, 10).map(inv => `
-    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--border);font-size:12.5px">
+    <div class="u-s101">
       <div>
         <code dir="ltr">${escHtml(inv.code)}</code>
-        <span style="color:var(--muted)"> · ${escHtml(planLabel(inv.plan))} · ${fa(inv.uses || 0)}/${fa(inv.max_uses || 1)}</span>
+        <span class="u-s44"> · ${escHtml(planLabel(inv.plan))} · ${fa(inv.uses || 0)}/${fa(inv.max_uses || 1)}</span>
       </div>
       <button class="btn sm" type="button" data-copy="${escHtml(inv.code)}">📋 کپی</button>
-    </div>`).join("") : `<div style="font-size:12px;color:var(--muted)">هنوز کد دعوتی ساخته نشده است.</div>`;
+    </div>`).join("") : `<div class="u-s48">هنوز کد دعوتی ساخته نشده است.</div>`;
 
   body.innerHTML = `
-    <div class="panel-box" style="margin:0 0 12px;background:var(--bg)">
-      <div style="display:flex;gap:12px;flex-wrap:wrap;font-size:13px">
+    <div class="panel-box u-s102">
+      <div class="u-s103">
         <span>👥 کل کاربران: <b>${fa(st.users_total || 0)}</b></span>
         <span>✅ فعال: <b>${fa(st.users_active || 0)}</b></span>
         <span>⏳ در انتظار: <b>${fa(st.users_pending || 0)}</b></span>
@@ -3483,7 +3358,7 @@ function renderAdminModal(data) {
         <b>🔐 حالت ثبت‌نام کاربران جدید</b>
         <small>${mode === "open" ? "ثبت‌نام آزاد است (کاربر جدید با پلن رایگان فعال می‌شود)" : "عضویت با تایید سوپرادمین یا کد دعوت (پیشنهادی برای کنترل مصرف سرور)"}</small>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <div class="u-s56">
         <button class="btn sm ${mode === "approval" ? "primary" : ""}" type="button" data-reg-mode="approval">🔐 تایید / کد دعوت</button>
         <button class="btn sm ${mode === "open" ? "primary" : ""}" type="button" data-reg-mode="open">🌐 ثبت‌نام آزاد</button>
       </div>
@@ -3495,7 +3370,7 @@ function renderAdminModal(data) {
         <small>برای محافظت از رم سرور روی کاربران عادی اعمال می‌شود (سوپرادمین بدون محدودیت است · فعلی: ${sysSubCap > 0 ? fa(sysSubCap) + " صفحه" : "نامحدود"})</small>
       </div>
       <div class="row-inline">
-        <input class="input" id="admin-sys-subcap" type="number" min="0" max="2000" value="${escHtml(sysSubCap)}" style="flex:1">
+        <input class="input u-s5" id="admin-sys-subcap" type="number" min="0" max="2000" value="${escHtml(sysSubCap)}">
         <button class="btn sm primary" type="button" data-admin-sys-cap="1">💾 ذخیره سقف</button>
       </div>
     </div>
@@ -3503,18 +3378,18 @@ function renderAdminModal(data) {
     <div class="setting-row stack">
       <div class="setting-info"><b>🎟 ساخت کد دعوت جدید</b><small>کد دعوت یک‌بارمصرف یا چندبارمصرف با پلن مشخص</small></div>
       <div class="row-inline">
-        <select class="input" id="admin-inv-plan" style="flex:1">
+        <select class="input u-s5" id="admin-inv-plan">
           <option value="free">پلن رایگان (Free)</option>
           <option value="pro">پلن حرفه‌ای (Pro)</option>
         </select>
-        <input class="input" id="admin-inv-uses" type="number" min="1" max="100" value="1" style="width:76px" aria-label="تعداد دفعات مجاز">
-        <button class="btn primary sm" type="button" id="btn-admin-create-inv" onclick="submitCreateInvite(this)">➕ ساخت کد</button>
+        <input class="input u-s104" id="admin-inv-uses" type="number" min="1" max="100" value="1" aria-label="تعداد دفعات مجاز">
+        <button class="btn primary sm" type="button" id="btn-admin-create-inv" data-click="submitCreateInvite">➕ ساخت کد</button>
       </div>
-      ${lastCreatedInviteCode ? `<div class="notice info" style="margin:6px 0 0"><div class="grow"><b>کد جدید:</b> <code dir="ltr">${escHtml(lastCreatedInviteCode)}</code></div><button class="btn sm" type="button" data-copy="${escHtml(lastCreatedInviteCode)}">📋 کپی</button></div>` : ""}
-      <div style="margin-top:8px">${invitesHtml}</div>
+      ${lastCreatedInviteCode ? `<div class="notice info u-s49"><div class="grow"><b>کد جدید:</b> <code dir="ltr">${escHtml(lastCreatedInviteCode)}</code></div><button class="btn sm" type="button" data-copy="${escHtml(lastCreatedInviteCode)}">📋 کپی</button></div>` : ""}
+      <div class="u-s19">${invitesHtml}</div>
     </div>
 
-    <div class="group-title" style="margin-top:12px">👥 فهرست کاربران (${fa(users.length)})</div>
+    <div class="group-title u-s105">👥 فهرست کاربران (${fa(users.length)})</div>
     <div>${usersHtml}</div>`;
 }
 
@@ -3748,7 +3623,7 @@ function renderAiResultModal(an) {
     badges.push(`<span class="badge neutral">📄 ${fa(an.pages_included || 0)} از ${fa(an.pages_total)} صفحه</span>`);
   }
   const truncWarn = an.truncated
-    ? `<div class="notice warn" style="margin:8px 0"><div class="grow"><b>ℹ️ بخشی از متن ورودی به دلیل حجم بالا کوتاه شد</b><small>خلاصه بر اساس مهم‌ترین بخش‌ها تولید شده است.</small></div></div>`
+    ? `<div class="notice warn u-s106"><div class="grow"><b>ℹ️ بخشی از متن ورودی به دلیل حجم بالا کوتاه شد</b><small>خلاصه بر اساس مهم‌ترین بخش‌ها تولید شده است.</small></div></div>`
     : "";
   const chans = (appState && Array.isArray(appState.channels)) ? appState.channels.filter(c => c.enabled) : [];
   const targetOpts = `<option value="self">💬 چت خصوصی من</option>` + chans.map(c =>
@@ -3756,19 +3631,19 @@ function renderAiResultModal(an) {
   ).join("");
   const previewHtml = sanitizeTelegramHtml(String(an.html_preview || "").replace(/\n/g, "<br>"));
   bodyEl.innerHTML = `
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">${badges.join("")}</div>
+    <div class="u-s107">${badges.join("")}</div>
     ${truncWarn}
-    <div class="panel-box" style="margin:0 0 10px;background:var(--bg);max-height:46vh;overflow-y:auto;line-height:1.8;font-size:13.5px;word-break:break-word">${previewHtml || escHtml(an.markdown || "")}</div>
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">
+    <div class="panel-box u-s108">${previewHtml || escHtml(an.markdown || "")}</div>
+    <div class="u-s109">
       <button class="btn sm" type="button" data-ai-res-act="copy">📋 کپی متن</button>
       <button class="btn sm" type="button" data-ai-res-act="dl_html">📄 دانلود HTML</button>
       <button class="btn sm" type="button" data-ai-res-act="dl_md">📝 دانلود Markdown</button>
       <button class="btn sm" type="button" data-ai-res-act="refresh">🔄 تحلیل مجدد</button>
     </div>
-    <div class="setting-row stack" style="padding:8px 0 0">
+    <div class="setting-row stack u-s110">
       <div class="setting-info"><b><label for="ai-pub-target">📢 ارسال مستقیم به کانال یا چت</label></b></div>
       <div class="row-inline">
-        <select class="input" id="ai-pub-target" style="flex:1">${targetOpts}</select>
+        <select class="input u-s5" id="ai-pub-target">${targetOpts}</select>
         <button class="btn sm primary" type="button" data-ai-res-act="publish">📢 ارسال</button>
       </div>
     </div>`;
@@ -3862,7 +3737,375 @@ document.addEventListener("visibilitychange", () => {
     loadState(true);
   }
 });
-</script>
+
+// ---------------------------------------------------------------- central CSP event delegation
+function _parseTypedArg(raw) {
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  if (raw === "null") return null;
+  return raw;
+}
+const _CLICK_HANDLERS = {
+  showHome: () => showHome(),
+  openAdminModal: () => openAdminModal(),
+  openChannelsModal: () => openChannelsModal(),
+  openSettingsModal: () => openSettingsModal(),
+  openAddModal: () => openAddModal(),
+  openCmdModal: () => openCmdModal(),
+  closeModals: () => closeModals(),
+  closeAndOpenAdmin: () => { closeModals(); openAdminModal(); },
+  closeAndOpenChannels: () => { closeModals(); openChannelsModal(); },
+  toggleHealth: () => toggleHealth(),
+  setHomeView: (el) => setHomeView(el.dataset.arg),
+  toggleBulkMode: () => toggleBulkMode(),
+  runHistorySearch: () => runHistorySearch(),
+  checkAllSites: () => checkAllSites(),
+  loadEventsFeed: (el) => loadEventsFeed(el.dataset.arg),
+  selectAllSites: (el) => selectAllSites(el.dataset.arg === "true"),
+  runBulkAction: (el) => runBulkAction(el.dataset.arg),
+  switchSiteTab: (el) => switchSiteTab(el.dataset.arg, el.dataset.arg2 === "true"),
+  runSmartAnalyze: () => runSmartAnalyze(),
+  toggleSwitch: (el) => toggleSwitch(el),
+  submitAddSite: () => submitAddSite(),
+  setFilter: (el) => setFilter(el.dataset.arg),
+  loadState: (el) => loadState(el.dataset.arg === "false" ? false : undefined),
+  openSite: (el) => openSite(Number(el.dataset.arg)),
+  toggleSiteSelect: (el, e) => toggleSiteSelect(Number(el.dataset.arg), e),
+  quickCheck: (el) => quickCheck(Number(el.dataset.arg), el),
+  captureSiteScreenshot: (el) => captureSiteScreenshot(Number(el.dataset.arg), el),
+  diagnoseSite: (el) => diagnoseSite(Number(el.dataset.arg), el),
+  downloadSiteArchive: (el) => downloadSiteArchive(Number(el.dataset.arg), el),
+  cloneCurrentSite: (el) => cloneCurrentSite(Number(el.dataset.arg)),
+  resetSiteMemory: (el) => resetSiteMemory(Number(el.dataset.arg)),
+  deleteSite: (el) => deleteSite(Number(el.dataset.arg)),
+  applySuggestion: (el) => applySuggestion(Number(el.dataset.arg), el),
+  applyDiagRecommendation: (el) => applyDiagRecommendation(Number(el.dataset.arg), el.dataset.arg2, el.dataset.arg3),
+  toggleSiteField: (el) => toggleSiteField(el.dataset.arg, _parseTypedArg(el.dataset.arg2)),
+  toggleOnlyKeywords: (el) => toggleOnlyKeywords(el.dataset.arg === "true"),
+  saveGlobalSetting: (el) => saveGlobalSetting(el.dataset.arg, _parseTypedArg(el.dataset.arg2)),
+  saveSiteName: (el) => saveSiteName(el),
+  saveSiteUrl: (el) => saveSiteUrl(el),
+  saveCustomInterval: () => saveCustomInterval(),
+  saveKeywords: () => saveKeywords(),
+  previewDetectionFilters: (el) => previewDetectionFilters(el),
+  saveDetectionFilters: () => saveDetectionFilters(),
+  saveSiteProxy: () => saveSiteProxy(),
+  submitCookies: (el) => submitCookies(Number(el.dataset.arg)),
+  clearCookies: (el) => clearCookies(Number(el.dataset.arg)),
+  downloadEventReport: (el) => downloadEventReport(Number(el.dataset.arg), el),
+  toggleDiffSplit: () => toggleDiffSplit(),
+  selectAddProfile: (el) => selectAddProfile(el.dataset.arg || null),
+  applySelectedPreset: () => applySelectedPreset(),
+  selectWizardChoice: (el) => selectWizardChoice(Number(el.dataset.arg)),
+  runCmdItem: (el) => runCmdItem(Number(el.dataset.arg)),
+  clearSearchResults: () => { const r = document.getElementById("search-results"); if (r) r.innerHTML = ""; },
+  triggerImportFile: () => { const f = document.getElementById("gs-import-file"); if (f) f.click(); },
+  exportWatchesJson: (el) => exportWatchesJson(el),
+  saveFallbackProxy: () => { const inp = document.getElementById("gs-fp-url"); saveGlobalSetting("fallback_proxy", inp ? inp.value.trim() : ""); },
+  clearPendingOutbox: () => clearPendingOutbox(),
+  runCleanupCache: (el) => runCleanupCache(el),
+  runFactoryReset: (el) => runFactoryReset(el),
+  submitRedeemInvite: (el) => submitRedeemInvite(el),
+  submitAddChannel: (el) => submitAddChannel(el),
+  submitCreateInvite: (el) => submitCreateInvite(el),
+  openChallengeModal: (el) => openChallengeModal(el.dataset.arg),
+  onChallengeImageClick: (_el, e) => onChallengeImageClick(e),
+  clickTurnstileCenter: () => clickTurnstileCenter(),
+  refreshChallengeFrame: () => refreshChallengeFrame(),
+  sendChallengeText: () => sendChallengeText(),
+  sendChallengeKey: (el) => sendChallengeKey(el.dataset.arg),
+  finishChallenge: (el) => finishChallenge(el.dataset.arg),
+  downloadLiveShot: (el) => downloadLiveShot(el),
+  sendLiveShotToChat: (el) => sendLiveShotToChat(Number(el.dataset.arg), el.dataset.arg2, el),
+};
+const _CHANGE_HANDLERS = {
+  importWatchesFile: (el) => importWatchesFile(el),
+  onFallbackModeChange: (el) => onFallbackModeChange(el.value),
+  onThemePreferenceChange: (el) => onThemePreferenceChange(el.value),
+  onWizardCityChange: (el) => onWizardCityChange(el.value),
+  saveGlobalSetting: (el) => saveGlobalSetting(el.dataset.arg, el.value),
+  toggleSiteField: (el) => toggleSiteField(el.dataset.arg, el.value),
+  toggleSiteFieldInt: (el) => toggleSiteField(el.dataset.arg, parseInt(el.value, 10)),
+};
+const _INPUT_HANDLERS = {
+  filterSiteDiffs: (el) => filterSiteDiffs(el.value),
+  onAddUrlEdit: () => onAddUrlEdit(),
+  onSearchInput: () => onSearchInput(),
+  renderCmdList: () => renderCmdList(),
+};
+document.addEventListener("click", (e) => {
+  const el = e.target && e.target.closest ? e.target.closest("[data-click]") : null;
+  if (!el) return;
+  const fn = _CLICK_HANDLERS[el.dataset.click];
+  if (fn) fn(el, e);
+});
+document.addEventListener("change", (e) => {
+  const el = e.target && e.target.closest ? e.target.closest("[data-change]") : null;
+  if (!el) return;
+  const fn = _CHANGE_HANDLERS[el.dataset.change];
+  if (fn) fn(el, e);
+});
+document.addEventListener("input", (e) => {
+  const el = e.target && e.target.closest ? e.target.closest("[data-input]") : null;
+  if (!el) return;
+  const fn = _INPUT_HANDLERS[el.dataset.input];
+  if (fn) fn(el, e);
+});
+document.addEventListener("keydown", (e) => {
+  const el = e.target && e.target.closest ? e.target.closest("[data-keydown]") : null;
+  if (!el) return;
+  if (el.dataset.keydown === "onCmdKeydown") onCmdKeydown(e);
+});
+document.addEventListener("mousemove", (e) => {
+  const el = e.target && e.target.closest ? e.target.closest("[data-mousemove]") : null;
+  if (!el) return;
+  if (el.dataset.mousemove === "onChallengeImageMove") onChallengeImageMove(e);
+});
+"""
+
+MINIAPP_CSS_VER = hashlib.sha256(MINIAPP_CSS.encode("utf-8")).hexdigest()[:12]
+MINIAPP_JS_VER = hashlib.sha256(MINIAPP_JS.encode("utf-8")).hexdigest()[:12]
+
+MINIAPP_HTML = r"""<!doctype html>
+<html lang="fa" dir="rtl" class="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" id="meta-theme-color" content="#0b0f17">
+<title>داشبورد هوشمند مانیتور</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="/app/static/miniapp.css?v=48ec3d130857">
+</head>
+<body>
+<a class="skip-link" href="#main">پرش به محتوای اصلی</a>
+<header class="top">
+  <button class="brand" data-click="showHome" aria-label="بازگشت به صفحهٔ اصلی">
+    <span class="brand-icon" aria-hidden="true">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9"></circle>
+        <circle cx="12" cy="12" r="4"></circle>
+        <path d="M12 3v3M21 12h-3M12 12l5.2-5.2"></path>
+      </svg>
+    </span>
+    <span class="brand-text">
+      <h1 id="nav-title">مانیتور سایت‌ها</h1>
+      <small id="nav-sub">در حال اتصال…</small>
+    </span>
+  </button>
+  <div class="top-actions" id="top-actions">
+    <button class="btn sm" id="btn-top-admin" data-click="openAdminModal" aria-label="مدیریت پلتفرم" title="مدیریت پلتفرم" hidden>👑</button>
+    <button class="btn sm" id="btn-top-channels" data-click="openChannelsModal" aria-label="کانال‌های من" title="کانال‌های من" hidden>📢</button>
+    <button class="btn icon-btn" id="btn-top-settings" data-click="openSettingsModal" aria-label="تنظیمات کلی" title="تنظیمات کلی">⚙️</button>
+    <button class="btn primary" id="btn-top-add" data-click="openAddModal" aria-label="افزودن سایت جدید">➕ سایت</button>
+  </div>
+</header>
+
+<main class="container" id="main">
+  <!-- ACCOUNT GATE (PENDING / SUSPENDED) -->
+  <div id="view-account-gate" hidden></div>
+
+  <!-- HOME -->
+  <div id="view-home">
+    <div id="account-quota-strip" hidden></div>
+    <div id="challenge-banner"></div>
+    <button class="health" id="health-strip" aria-expanded="false" aria-controls="health-detail" data-click="toggleHealth" hidden>
+      <span class="dot" aria-hidden="true"></span>
+      <span class="txt" id="health-text"></span>
+      <span class="chev" aria-hidden="true">▾</span>
+    </button>
+    <div class="health-detail" id="health-detail" hidden></div>
+
+    <div class="view-switch" role="tablist" aria-label="انتخاب نمای اصلی داشبورد">
+      <button class="vtab active" role="tab" id="view-tab-sites" aria-selected="true" data-click="setHomeView" data-arg="sites">📋 لیست سایت‌ها</button>
+      <button class="vtab" role="tab" id="view-tab-events" aria-selected="false" data-click="setHomeView" data-arg="events">⚡ جریان رویدادها</button>
+      <button class="vtab" type="button" id="btn-bulk-mode" data-click="toggleBulkMode">☑️ انتخاب گروهی</button>
+    </div>
+
+    <div class="chips" id="filter-chips" role="group" aria-label="فیلتر سایت‌ها"></div>
+    <div class="toolbar">
+      <input class="input" id="site-q" type="search" aria-label="جستجوی نام یا آدرس سایت" placeholder="🔍 نام سایت یا آدرس… (کلید /)" data-input="onSearchInput">
+      <button class="btn" type="button" data-click="openCmdModal" title="فرمان سریع و پرش به سایت (Ctrl+K)" aria-label="فرمان سریع و پرش به سایت">⌘</button>
+      <button class="btn" type="button" data-click="runHistorySearch" title="جستجو در تاریخچهٔ تغییرات" aria-label="جستجو در تاریخچهٔ تغییرات">🕘</button>
+      <button class="btn" type="button" data-click="checkAllSites" title="بررسی فوری همهٔ سایت‌ها" aria-label="بررسی فوری همهٔ سایت‌ها">🔄</button>
+    </div>
+    <div id="search-results" aria-live="polite"></div>
+    <div id="sites-list" role="list"></div>
+    <div id="events-feed-panel" hidden>
+      <div class="chips u-s0" id="events-filter-chips">
+        <button class="fchip active-chip" id="ef-all" aria-pressed="true" data-click="loadEventsFeed" data-arg="all">همه رویدادها</button>
+        <button class="fchip" id="ef-changes" aria-pressed="false" data-click="loadEventsFeed" data-arg="changes">🔔 فقط تغییرات</button>
+        <button class="fchip" id="ef-errors" aria-pressed="false" data-click="loadEventsFeed" data-arg="errors">⚠️ فقط خطاها</button>
+      </div>
+      <div id="events-feed-list"></div>
+    </div>
+    <div id="bulk-bar" class="bulk-bar" hidden>
+      <div class="u-s1">
+        <b id="bulk-count">۰ سایت انتخاب شد</b>
+        <button class="btn sm" type="button" data-click="selectAllSites" data-arg="true">انتخاب همه</button>
+        <button class="btn sm" type="button" data-click="selectAllSites" data-arg="false">لغو انتخاب</button>
+      </div>
+      <div class="u-s2">
+        <button class="btn sm primary" type="button" data-click="runBulkAction" data-arg="check">🔄 بررسی</button>
+        <button class="btn sm" type="button" data-click="runBulkAction" data-arg="pause">⏸ توقف</button>
+        <button class="btn sm" type="button" data-click="runBulkAction" data-arg="resume">▶️ ادامه</button>
+        <button class="btn sm" type="button" data-click="runBulkAction" data-arg="silent_on">🔕 بی‌صدا</button>
+        <button class="btn sm" type="button" data-click="runBulkAction" data-arg="silent_off">🔔 صدادار</button>
+        <button class="btn sm danger" type="button" data-click="runBulkAction" data-arg="delete">🗑 حذف</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ONE SITE -->
+  <div id="view-site" hidden>
+    <div class="u-s3">
+      <button class="btn sm" data-click="showHome">➡️ همهٔ سایت‌ها</button>
+      <div id="site-top-badges"></div>
+    </div>
+    <div class="panel-box" id="site-header-card"></div>
+    <div class="tabs" role="tablist" aria-label="بخش‌های سایت" id="site-tabs">
+      <button class="tab" role="tab" id="tab-btn-overview" aria-controls="site-tab-overview" aria-selected="true" data-click="switchSiteTab" data-arg="overview">📊<br>وضعیت</button>
+      <button class="tab" role="tab" id="tab-btn-diffs" aria-controls="site-tab-diffs" aria-selected="false" tabindex="-1" data-click="switchSiteTab" data-arg="diffs">🕘<br>تاریخچه</button>
+      <button class="tab" role="tab" id="tab-btn-settings" aria-controls="site-tab-settings" aria-selected="false" tabindex="-1" data-click="switchSiteTab" data-arg="settings">⚙️<br>تنظیمات</button>
+      <button class="tab" role="tab" id="tab-btn-subpages" aria-controls="site-tab-subpages" aria-selected="false" tabindex="-1" data-click="switchSiteTab" data-arg="subpages">📂<br>صفحات و کوکی</button>
+    </div>
+    <div id="site-tab-overview" role="tabpanel" aria-labelledby="tab-btn-overview"></div>
+    <div id="site-tab-diffs" role="tabpanel" aria-labelledby="tab-btn-diffs" hidden></div>
+    <div id="site-tab-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden></div>
+    <div id="site-tab-subpages" role="tabpanel" aria-labelledby="tab-btn-subpages" hidden></div>
+  </div>
+</main>
+
+<!-- ADD SITE -->
+<div class="modal-backdrop" id="modal-add" role="dialog" aria-modal="true" aria-labelledby="add-title" aria-hidden="true">
+  <div class="modal">
+    <h2 id="add-title">➕ افزودن سایت جدید</h2>
+    <div class="u-s4">
+      <div id="add-profiles-box"></div>
+      <div><label class="lbl" for="add-url">🔗 آدرس صفحه یا @کانال تلگرام</label>
+        <div class="row-inline">
+          <input class="input u-s5" id="add-url" dir="ltr" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://teheran.diplo.de/ir-fa" data-input="onAddUrlEdit">
+          <button class="btn sm" type="button" id="btn-analyze" data-click="runSmartAnalyze">🔎 بررسی هوشمند</button>
+        </div>
+      </div>
+      <div id="add-analysis-box" hidden></div>
+      <div><label class="lbl" for="add-name">📝 نام دلخواه</label>
+        <input class="input" id="add-name" placeholder="مثلاً: سفارت آلمان — بخش ویزا"></div>
+      <div><label class="lbl" for="add-type">🧭 نوع پایش</label>
+        <select class="input" id="add-type">
+          <option value="page">📄 کل صفحه یا بخش انتخابی (کلمه‌به‌کلمه)</option>
+          <option value="headlines">📰 تیترهای خبری جدید</option>
+          <option value="items">📌 فهرست آیتم‌ها / کانال تلگرام</option>
+          <option value="feed">📡 خبرخوان RSS/Atom</option>
+          <option value="json">🎓 ظرفیت آزمون / دادهٔ API</option>
+        </select></div>
+      <div><label class="lbl" for="add-interval">⏱ فاصلهٔ بررسی</label>
+        <select class="input" id="add-interval">
+          <option value="60">هر ۱ دقیقه</option><option value="120">هر ۲ دقیقه</option><option value="180">هر ۳ دقیقه</option>
+          <option value="300">هر ۵ دقیقه</option><option value="900" selected>هر ۱۵ دقیقه</option><option value="1800">هر ۳۰ دقیقه</option>
+          <option value="3600">هر ۱ ساعت</option><option value="7200">هر ۲ ساعت</option><option value="10800">هر ۳ ساعت</option>
+          <option value="21600">هر ۶ ساعت</option><option value="43200">هر ۱۲ ساعت</option><option value="86400">هر ۲۴ ساعت</option>
+        </select></div>
+      <div><label class="lbl" for="add-keywords">🔑 کلمات کلیدی مهم (با ویرگول جدا کنید)</label>
+        <input class="input" id="add-keywords" placeholder="نوبت, ویزا, Termin, appointment"></div>
+      <div class="setting-row u-s6">
+        <div class="setting-info"><b id="add-crawl-lbl">🕷 خزش خودکار زیرصفحه‌ها</b><small>پایش لینک‌ها و زیرصفحه‌های داخلی این بخش</small></div>
+        <button class="switch on" id="add-crawl" role="switch" aria-checked="true" aria-labelledby="add-crawl-lbl" data-click="toggleSwitch"></button>
+      </div>
+      <div class="u-s7">
+        <button class="btn" type="button" data-click="closeModals">انصراف</button>
+        <button class="btn primary" id="btn-submit-add" type="button" data-click="submitAddSite">✅ ذخیره و شروع پایش</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- GLOBAL SETTINGS -->
+<div class="modal-backdrop" id="modal-settings" role="dialog" aria-modal="true" aria-labelledby="gs-title" aria-hidden="true">
+  <div class="modal">
+    <h2 id="gs-title">⚙️ تنظیمات کلی</h2>
+    <div id="global-settings-body"></div>
+    <div class="u-s8"><button class="btn primary" data-click="closeModals">بستن</button></div>
+  </div>
+</div>
+
+<!-- MY CHANNELS -->
+<div class="modal-backdrop" id="modal-channels" role="dialog" aria-modal="true" aria-labelledby="ch-modal-title" aria-hidden="true">
+  <div class="modal">
+    <h2 id="ch-modal-title">📢 کانال‌های اطلاع‌رسانی من</h2>
+    <div id="channels-modal-body"></div>
+    <div class="u-s8"><button class="btn primary" data-click="closeModals">بستن</button></div>
+  </div>
+</div>
+
+<!-- SUPERADMIN PLATFORM -->
+<div class="modal-backdrop" id="modal-admin" role="dialog" aria-modal="true" aria-labelledby="admin-modal-title" aria-hidden="true">
+  <div class="modal u-s9">
+    <h2 id="admin-modal-title">👑 مدیریت پلتفرم</h2>
+    <div id="admin-modal-body"></div>
+    <div class="u-s8"><button class="btn primary" data-click="closeModals">بستن</button></div>
+  </div>
+</div>
+
+<!-- ON-DEMAND AI RESULT -->
+<div class="modal-backdrop" id="modal-ai-result" role="dialog" aria-modal="true" aria-labelledby="ai-res-title" aria-hidden="true">
+  <div class="modal u-s10">
+    <h2 id="ai-res-title">✨ تحلیل هوشمند AI</h2>
+    <div id="ai-res-body"></div>
+    <div class="u-s8"><button class="btn primary" data-click="closeModals">بستن</button></div>
+  </div>
+</div>
+
+<!-- COMMAND PALETTE -->
+<div class="modal-backdrop" id="modal-cmd" role="dialog" aria-modal="true" aria-labelledby="cmd-title" aria-hidden="true">
+  <div class="modal">
+    <div class="u-s3">
+      <h2 class="u-s11" id="cmd-title">⌘ فرمان سریع و پرش به سایت</h2>
+      <button class="btn sm" type="button" data-click="closeModals">بستن</button>
+    </div>
+    <input class="input" id="cmd-q" type="search" autocomplete="off" aria-label="جستجوی فرمان یا سایت" placeholder="نام سایت، آدرس یا عملیات…" data-input="renderCmdList" data-keydown="onCmdKeydown">
+    <div class="cmd-list" id="cmd-list" role="listbox" aria-label="نتایج فرمان سریع"></div>
+  </div>
+</div>
+
+<!-- LIVE CAPTCHA -->
+<div class="modal-backdrop" id="modal-challenge" role="dialog" aria-modal="true" aria-labelledby="ch-title" aria-hidden="true">
+  <div class="modal u-s12">
+    <div class="u-s13">
+      <h2 class="u-s14" id="ch-title">🛡 حل زندهٔ کپچا</h2>
+      <div class="u-s15">
+        <span class="badge neutral" id="ch-coords" dir="ltr">1280×900</span>
+        <span class="badge neutral" id="ch-timer" role="timer">--:--</span>
+      </div>
+    </div>
+    <p class="u-s16">روی مربع تیک کپچا یا دکمهٔ داخل تصویر لمس کنید تا کلیک شما مستقیماً در مرورگر سرور اعمال شود:</p>
+    <div class="u-s17">
+      <img class="u-s18" id="ch-img" alt="صفحهٔ چالش" data-mousemove="onChallengeImageMove" data-click="onChallengeImageClick">
+      <span id="ch-ripple" class="ch-ripple" aria-hidden="true"></span>
+    </div>
+    <div class="row-inline u-s19">
+      <input class="input u-s5" id="ch-text" placeholder="تایپ متن در صفحهٔ کپچا (اختیاری)…">
+      <button class="btn sm" type="button" data-click="sendChallengeText">⌨️ ارسال متن</button>
+      <button class="btn sm" type="button" data-click="sendChallengeKey" data-arg="Tab" aria-label="ارسال کلید Tab">⇥</button>
+      <button class="btn sm" type="button" data-click="sendChallengeKey" data-arg="Enter" aria-label="ارسال کلید Enter">⏎</button>
+    </div>
+    <div class="u-s20">
+      <div class="u-s2">
+        <button class="btn sm" data-click="refreshChallengeFrame">🔄 تصویر جدید</button>
+        <button class="btn sm" data-click="clickTurnstileCenter">🎯 کلیک روی مربع کپچا</button>
+        <button class="btn sm" type="button" data-click="sendChallengeKey" data-arg="PageDown" aria-label="اسکرول به پایین">⬇ پایین</button>
+        <button class="btn sm" type="button" data-click="sendChallengeKey" data-arg="PageUp" aria-label="اسکرول به بالا">⬆ بالا</button>
+      </div>
+      <div class="u-s2">
+        <button class="btn sm danger" data-click="finishChallenge" data-arg="cancel">❌ لغو</button>
+        <button class="btn sm success" data-click="finishChallenge" data-arg="done">✅ حل شد</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<script src="/app/static/miniapp.js?v=b2288ed88e93" defer></script>
 </body>
 </html>
 """

@@ -15,6 +15,7 @@ in Sprint 3.3 (engine.py) so the two pieces can be tested independently.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import secrets
 import time
@@ -38,8 +39,8 @@ MAX_SESSIONS_PER_OWNER = 1         # prevent a single tenant from holding all ch
 RATE_LIMIT_WINDOW = 60.0           # seconds for invalid-token window
 RATE_LIMIT_MAX_FAILURES = 20       # max invalid token lookups per IP per minute
 _CSP_HEADER = (
-    "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; "
-    "script-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; "
+    "default-src 'none'; img-src 'self' data:; style-src 'self'; "
+    "script-src 'self'; connect-src 'self'; base-uri 'none'; "
     "form-action 'none'; frame-ancestors 'none'"
 )
 
@@ -193,6 +194,8 @@ class ChallengeManager:
             return
         app = web.Application()
         app.router.add_get("/health", self._handle_health)
+        app.router.add_get("/challenge/static/challenge.css", self._handle_static_css)
+        app.router.add_get("/challenge/static/challenge.js", self._handle_static_js)
         app.router.add_get("/c/{token}", self._handle_page)
         app.router.add_get("/c/{token}/frame.mjpg", self._handle_frame)
         app.router.add_post("/c/{token}/click", self._handle_click)
@@ -221,7 +224,7 @@ class ChallengeManager:
             self._purge_task.cancel()
             try:
                 await self._purge_task
-            except (asyncio.CancelledError, Exception):
+            except (asyncio.CancelledError, Exception):  # noqa: S110
                 pass
             self._purge_task = None
         # Cancel any live sessions cleanly.
@@ -410,6 +413,22 @@ class ChallengeManager:
             status = 503 if report.get("status") == "down" else 200
         return web.json_response(data, status=status)
 
+    async def _handle_static_css(self, _request: web.Request) -> web.Response:
+        return web.Response(
+            text=_CHALLENGE_CSS,
+            content_type="text/css",
+            charset="utf-8",
+            headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"},
+        )
+
+    async def _handle_static_js(self, _request: web.Request) -> web.Response:
+        return web.Response(
+            text=_CHALLENGE_JS,
+            content_type="application/javascript",
+            charset="utf-8",
+            headers={"Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff"},
+        )
+
     async def _handle_page(self, request: web.Request) -> web.Response:
         ip = self._client_ip(request)
         token = request.match_info["token"]
@@ -484,7 +503,7 @@ class ChallengeManager:
                 cur.active_streams -= 1
             try:
                 await response.write_eof()
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
         return response
 
@@ -597,103 +616,54 @@ def _escape(text: str) -> str:
 
 # --------------------------------------------------------------------------- page
 
-_PAGE_HTML = """<!doctype html>
-<html lang="fa" dir="rtl"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="theme-color" content="#090d14">
-<title>حل چالش — __LABEL__</title>
-<style>
-  :root { color-scheme: dark; --ease-out: cubic-bezier(0.23, 1, 0.32, 1); }
-  * { box-sizing: border-box; }
-  :focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; border-radius: 6px; }
-  body { font-family: Vazirmatn, Tahoma, system-ui, sans-serif; margin: 0; background: #090d14; color: #f1f5f9; }
-  header { padding: 12px 16px; background: #111826; border-bottom: 1px solid #243046; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-  header h1 { font-size: 16px; margin: 0 0 4px; font-weight: 700; }
-  header .url { font-size: 12px; color: #9aa8bd; word-break: break-all; }
-  main { display: grid; grid-template-columns: 1fr 350px; gap: 0; height: calc(100vh - 68px); }
-  @media (max-width: 900px) {
-    main { grid-template-columns: 1fr; height: auto; }
-    #stage { max-height: 60vh; border-bottom: 1px solid #243046; }
-  }
-  #stage { position: relative; background: #05070a; overflow: auto; overscroll-behavior: contain; display: flex; justify-content: center; align-items: flex-start; }
-  #frame { display: block; max-width: 100%; height: auto; cursor: crosshair; touch-action: manipulation; }
-  .ripple { position: absolute; width: 20px; height: 20px; border-radius: 50%; border: 2px solid #38bdf8; box-shadow: 0 0 10px rgba(56,189,248,.6); transform: translate(-50%, -50%); pointer-events: none; animation: pop .45s var(--ease-out) forwards; }
-  @keyframes pop { from { opacity: 1; transform: translate(-50%, -50%) scale(0.45); } to { opacity: 0; transform: translate(-50%, -50%) scale(2.3); } }
-  aside { padding: 16px; background: #0e1420; border-inline-start: 1px solid #243046; overflow: auto; overscroll-behavior: contain; }
-  aside h2 { font-size: 12px; color: #9aa8bd; margin: 14px 0 8px; font-weight: 700; }
-  aside h2:first-child { margin-top: 0; }
-  aside p { font-size: 12.5px; color: #cbd5e1; line-height: 1.75; margin: 0 0 10px; }
-  .row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
-  input[type=text] { flex: 1; min-width: 140px; min-height: 40px; padding: 9px 11px; background: #090d14; border: 1px solid #2a364d; border-radius: 8px; color: #f1f5f9; font-size: 14px; }
-  input[type=text]:focus { border-color: #3b82f6; }
-  button { min-height: 40px; padding: 9px 13px; border: 1px solid #2a364d; background: #172032; color: #f1f5f9; border-radius: 8px; cursor: pointer; font-size: 13px; font-family: inherit; touch-action: manipulation;
-    transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 120ms var(--ease-out); }
-  button:active:not(:disabled) { transform: scale(0.97); }
-  @media (hover: hover) and (pointer: fine) {
-    button:hover:not(:disabled) { background: #222e46; border-color: #3a4a68; }
-    button.primary:hover:not(:disabled) { background: #1d4ed8; }
-    button.accent:hover:not(:disabled)  { background: #115e59; }
-    button.danger:hover:not(:disabled)  { background: #991b1b; }
-  }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  button.primary { background: #2563eb; border-color: #2563eb; font-weight: 600; flex: 1; }
-  button.accent  { background: #0f766e; border-color: #0d9488; width: 100%; font-weight: 600; }
-  button.danger  { background: #7f1d1d; border-color: #991b1b; }
-  .keys button { flex: 1; min-width: 58px; direction: ltr; }
-  #status { margin-top: 12px; padding: 8px 10px; border-radius: 8px; background: #090d14; border: 1px solid #1e293b; font-size: 12.5px; color: #93c5fd; min-height: 38px; display: flex; align-items: center; }
-  .badge { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 6px; background: #1a2436; font-size: 11.5px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
-  #timer { font-variant-numeric: tabular-nums; color: #fbbf24; font-weight: 700; }
-  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
-</style>
-</head><body>
-<header>
-  <div>
-    <h1>🛡 حل چالش امنیتی «__LABEL__»</h1>
-    <div class="url">🔗 <span dir="ltr">__URL__</span> · <span class="badge">token: __TOKEN__</span></div>
-  </div>
-  <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-    <div class="badge" id="coords" dir="ltr">1280×900</div>
-    <div class="badge" aria-live="off">⏱ زمان باقی‌مانده: <span id="timer" dir="ltr">--:--</span></div>
-  </div>
-</header>
-<main>
-  <section id="stage" aria-label="نمایش زنده مرورگر سرور">
-    <img id="frame" src="/c/__TOKEN__/frame.mjpg" alt="تصویر زنده صفحه چالش در مرورگر سرور">
-  </section>
-  <aside>
-    <h2>راهنمای سریع</h2>
-    <p>روی هر نقطه از تصویر کلیک کنید تا دقیقاً همان‌جا در مرورگر سرور کلیک شود. برای Turnstile کلادفلر می‌توانید دکمهٔ خودکار زیر را بزنید.</p>
-    <div class="row">
-      <button id="btn-auto" type="button" class="accent">🎯 کلیک خودکار روی مربع کپچا</button>
-    </div>
-    <h2>تایپ متن در کادر انتخاب‌شده</h2>
-    <div class="row">
-      <input id="text" type="text" placeholder="متن برای تایپ…" aria-label="متن برای تایپ در مرورگر" autocomplete="off" autocapitalize="off" spellcheck="false">
-      <button id="btn-type" type="button" aria-label="ارسال متن">ارسال</button>
-    </div>
-    <h2>کلیدهای کنترلی و اسکرول</h2>
-    <div class="row keys">
-      <button type="button" data-key="Enter">Enter ↵</button>
-      <button type="button" data-key="Tab">Tab ⇥</button>
-      <button type="button" data-key="Backspace">⌫</button>
-      <button type="button" data-key="Escape">Esc</button>
-    </div>
-    <div class="row keys">
-      <button type="button" data-key="PageUp">PgUp ↑</button>
-      <button type="button" data-key="PageDown">PgDn ↓</button>
-    </div>
-    <h2>ثبت نتیجه</h2>
-    <div class="row">
-      <button id="btn-done" type="button" class="primary">✅ حل شد (ذخیره کوکی)</button>
-      <button id="btn-cancel" type="button" class="danger">❌ انصراف</button>
-    </div>
-    <div id="status" role="status" aria-live="polite">آماده دریافت دستور شما…</div>
-  </aside>
-</main>
-<script>
-const TOKEN = "__TOKEN__";
-let remaining = parseInt("__TTL__", 10) || 600;
+_CHALLENGE_CSS = """\
+:root { color-scheme: dark; --ease-out: cubic-bezier(0.23, 1, 0.32, 1); }
+* { box-sizing: border-box; }
+:focus-visible { outline: 2px solid #3b82f6; outline-offset: 2px; border-radius: 6px; }
+body { font-family: Vazirmatn, Tahoma, system-ui, sans-serif; margin: 0; background: #090d14; color: #f1f5f9; }
+header { padding: 12px 16px; background: #111826; border-bottom: 1px solid #243046; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+header h1 { font-size: 16px; margin: 0 0 4px; font-weight: 700; }
+header .url { font-size: 12px; color: #9aa8bd; word-break: break-all; }
+.badges-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+main { display: grid; grid-template-columns: 1fr 350px; gap: 0; height: calc(100vh - 68px); }
+@media (max-width: 900px) {
+  main { grid-template-columns: 1fr; height: auto; }
+  #stage { max-height: 60vh; border-bottom: 1px solid #243046; }
+}
+#stage { position: relative; background: #05070a; overflow: auto; overscroll-behavior: contain; display: flex; justify-content: center; align-items: flex-start; }
+#frame { display: block; max-width: 100%; height: auto; cursor: crosshair; touch-action: manipulation; }
+.ripple { position: absolute; width: 20px; height: 20px; border-radius: 50%; border: 2px solid #38bdf8; box-shadow: 0 0 10px rgba(56,189,248,.6); transform: translate(-50%, -50%); pointer-events: none; animation: pop .45s var(--ease-out) forwards; }
+@keyframes pop { from { opacity: 1; transform: translate(-50%, -50%) scale(0.45); } to { opacity: 0; transform: translate(-50%, -50%) scale(2.3); } }
+aside { padding: 16px; background: #0e1420; border-inline-start: 1px solid #243046; overflow: auto; overscroll-behavior: contain; }
+aside h2 { font-size: 12px; color: #9aa8bd; margin: 14px 0 8px; font-weight: 700; }
+aside h2:first-child { margin-top: 0; }
+aside p { font-size: 12.5px; color: #cbd5e1; line-height: 1.75; margin: 0 0 10px; }
+.row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+input[type=text] { flex: 1; min-width: 140px; min-height: 40px; padding: 9px 11px; background: #090d14; border: 1px solid #2a364d; border-radius: 8px; color: #f1f5f9; font-size: 14px; }
+input[type=text]:focus { border-color: #3b82f6; }
+button { min-height: 40px; padding: 9px 13px; border: 1px solid #2a364d; background: #172032; color: #f1f5f9; border-radius: 8px; cursor: pointer; font-size: 13px; font-family: inherit; touch-action: manipulation;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out), transform 120ms var(--ease-out); }
+button:active:not(:disabled) { transform: scale(0.97); }
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) { background: #222e46; border-color: #3a4a68; }
+  button.primary:hover:not(:disabled) { background: #1d4ed8; }
+  button.accent:hover:not(:disabled)  { background: #115e59; }
+  button.danger:hover:not(:disabled)  { background: #991b1b; }
+}
+button:disabled { opacity: 0.5; cursor: not-allowed; }
+button.primary { background: #2563eb; border-color: #2563eb; font-weight: 600; flex: 1; }
+button.accent  { background: #0f766e; border-color: #0d9488; width: 100%; font-weight: 600; }
+button.danger  { background: #7f1d1d; border-color: #991b1b; }
+.keys button { flex: 1; min-width: 58px; direction: ltr; }
+#status { margin-top: 12px; padding: 8px 10px; border-radius: 8px; background: #090d14; border: 1px solid #1e293b; font-size: 12.5px; color: #93c5fd; min-height: 38px; display: flex; align-items: center; }
+.badge { display: inline-flex; align-items: center; gap: 4px; padding: 4px 9px; border-radius: 6px; background: #1a2436; font-size: 11.5px; color: #cbd5e1; font-variant-numeric: tabular-nums; }
+#timer { font-variant-numeric: tabular-nums; color: #fbbf24; font-weight: 700; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+"""
+
+_CHALLENGE_JS = """\
+const TOKEN = document.body.dataset.token || "";
+let remaining = parseInt(document.body.dataset.ttl || "600", 10) || 600;
 const timerEl = document.getElementById("timer");
 const statusEl = document.getElementById("status");
 const coordsEl = document.getElementById("coords");
@@ -787,6 +757,63 @@ async function post(path, body) {
     return false;
   }
 }
-</script>
-</body></html>
 """
+
+_CHALLENGE_CSS_VER = hashlib.sha256(_CHALLENGE_CSS.encode("utf-8")).hexdigest()[:12]
+_CHALLENGE_JS_VER = hashlib.sha256(_CHALLENGE_JS.encode("utf-8")).hexdigest()[:12]
+
+_PAGE_HTML = ("""<!doctype html>
+<html lang="fa" dir="rtl"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#090d14">
+<title>حل چالش — __LABEL__</title>
+<link rel="stylesheet" href="/challenge/static/challenge.css?v=__CSS_V__">
+</head><body data-token="__TOKEN__" data-ttl="__TTL__">
+<header>
+  <div>
+    <h1>🛡 حل چالش امنیتی «__LABEL__»</h1>
+    <div class="url">🔗 <span dir="ltr">__URL__</span> · <span class="badge">token: __TOKEN__</span></div>
+  </div>
+  <div class="badges-row">
+    <div class="badge" id="coords" dir="ltr">1280×900</div>
+    <div class="badge" aria-live="off">⏱ زمان باقی‌مانده: <span id="timer" dir="ltr">--:--</span></div>
+  </div>
+</header>
+<main>
+  <section id="stage" aria-label="نمایش زنده مرورگر سرور">
+    <img id="frame" src="/c/__TOKEN__/frame.mjpg" alt="تصویر زنده صفحه چالش در مرورگر سرور">
+  </section>
+  <aside>
+    <h2>راهنمای سریع</h2>
+    <p>روی هر نقطه از تصویر کلیک کنید تا دقیقاً همان‌جا در مرورگر سرور کلیک شود. برای Turnstile کلادفلر می‌توانید دکمهٔ خودکار زیر را بزنید.</p>
+    <div class="row">
+      <button id="btn-auto" type="button" class="accent">🎯 کلیک خودکار روی مربع کپچا</button>
+    </div>
+    <h2>تایپ متن در کادر انتخاب‌شده</h2>
+    <div class="row">
+      <input id="text" type="text" placeholder="متن برای تایپ…" aria-label="متن برای تایپ در مرورگر" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button id="btn-type" type="button" aria-label="ارسال متن">ارسال</button>
+    </div>
+    <h2>کلیدهای کنترلی و اسکرول</h2>
+    <div class="row keys">
+      <button type="button" data-key="Enter">Enter ↵</button>
+      <button type="button" data-key="Tab">Tab ⇥</button>
+      <button type="button" data-key="Backspace">⌫</button>
+      <button type="button" data-key="Escape">Esc</button>
+    </div>
+    <div class="row keys">
+      <button type="button" data-key="PageUp">PgUp ↑</button>
+      <button type="button" data-key="PageDown">PgDn ↓</button>
+    </div>
+    <h2>ثبت نتیجه</h2>
+    <div class="row">
+      <button id="btn-done" type="button" class="primary">✅ حل شد (ذخیره کوکی)</button>
+      <button id="btn-cancel" type="button" class="danger">❌ انصراف</button>
+    </div>
+    <div id="status" role="status" aria-live="polite">آماده دریافت دستور شما…</div>
+  </aside>
+</main>
+<script src="/challenge/static/challenge.js?v=__JS_V__" defer></script>
+</body></html>
+""".replace("__CSS_V__", _CHALLENGE_CSS_VER).replace("__JS_V__", _CHALLENGE_JS_VER))

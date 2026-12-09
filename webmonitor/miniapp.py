@@ -25,21 +25,19 @@ import re
 import secrets
 import time
 from collections import Counter, OrderedDict, deque
-from dataclasses import replace
 from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import web
 
 from . import netguard
 from .ai_gemini import (
-    ALLOWED_LANGUAGES, ALLOWED_MODEL_PRESETS, ALLOWED_STYLES, DEFAULT_GEMINI_MODEL,
-    MAX_CUSTOM_PROMPT_CHARS, ai_config_fingerprint, analyze_event, analyze_site_snapshot,
-    chunk_telegram_html, list_available_models, mask_api_key, render_ai_html_document,
-    test_api_key, validate_model_name,
+    ALLOWED_MODEL_PRESETS, DEFAULT_GEMINI_MODEL, ai_config_fingerprint, analyze_event,
+    analyze_site_snapshot, chunk_telegram_html, list_available_models, mask_api_key,
+    render_ai_html_document, test_api_key, validate_model_name,
 )
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
-from .bot import ENGINE_NAMES, _error_kind, normalize_input_url
+from .bot import ENGINE_NAMES, normalize_input_url
 from .challenge import _check_csrf
 from .config import REPORT_STYLES, ConfigError, Proxy, Watch, redact_watch_spec
 from .engine import DIGESTABLE, ENGINE_LABELS
@@ -47,12 +45,12 @@ from .extract import ExtractError, detect_block, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
 from .health import build_health
 from .logfmt import redact_secrets
-from .miniapp_ui import MINIAPP_HTML as _MINIAPP_HTML
+from .miniapp_ui import MINIAPP_CSS as _MINIAPP_CSS, MINIAPP_HTML as _MINIAPP_HTML, MINIAPP_JS as _MINIAPP_JS
 from .registry import default_crawl
 from .report import render_document
 from .tenants import (
     ChannelVerificationError, DEFAULT_SIGNUP_MODE, MAX_SYSTEM_SUBPAGE_HARD_CAP, PLANS, QuotaError, TenantUser,
-    USER_SCOPED_SETTINGS, check_watch_quota, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
+    USER_SCOPED_SETTINGS, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     validate_tenant_proxy, verify_and_bind_channel,
 )
 from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
@@ -64,8 +62,8 @@ DOWNLOAD_TOKEN_TTL = 1200  # 20 minutes: reusable for mobile download managers, 
 _PROXY_HEADERS = ("X-Forwarded-For", "X-Real-IP", "Forwarded", "CF-Connecting-IP")
 _MINIAPP_CSP = (
     "default-src 'self'; "
-    "script-src 'self' https://telegram.org 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; "
+    "script-src 'self' https://telegram.org; "
+    "style-src 'self'; "
     "img-src 'self' data: blob:; "
     "connect-src 'self'; "
     "font-src 'self' data:; "
@@ -321,6 +319,8 @@ class MiniApp:
 
     def register_routes(self, app: web.Application) -> None:
         app.router.add_get("/app", self.handle_app_page)
+        app.router.add_get("/app/static/miniapp.css", self.handle_app_css)
+        app.router.add_get("/app/static/miniapp.js", self.handle_app_js)
         app.router.add_get("/api/app/state", self.handle_state)
         app.router.add_get("/api/app/bootstrap", self.handle_state)
         app.router.add_post("/api/app/account/redeem-invite", self.handle_redeem_invite)
@@ -801,6 +801,28 @@ class MiniApp:
         }
 
     # ------------------------------------------------------------------ HTTP handlers
+
+    async def handle_app_css(self, request: web.Request) -> web.Response:
+        return web.Response(
+            text=_MINIAPP_CSS,
+            content_type="text/css",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    async def handle_app_js(self, request: web.Request) -> web.Response:
+        return web.Response(
+            text=_MINIAPP_JS,
+            content_type="application/javascript",
+            charset="utf-8",
+            headers={
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     async def handle_app_page(self, request: web.Request) -> web.Response:
         return web.Response(
@@ -1872,11 +1894,9 @@ class MiniApp:
             return err
         watch_id = None
         try:
-            data = await request.json()
-            if isinstance(data, dict) and data.get("watch_id"):
-                watch_id = str(data["watch_id"]).strip()
-        except Exception:
-            pass
+            await request.json()
+        except Exception as exc:
+            log.debug("clear-pending invalid JSON body: %s", exc)
         cleared = self.m.store.clear_pending_events(watch_id)
         return web.json_response({"ok": True, "cleared": cleared})
 
@@ -1887,11 +1907,9 @@ class MiniApp:
             return err
         clear_cookies = False
         try:
-            data = await request.json()
-            if isinstance(data, dict):
-                clear_cookies = bool(data.get("clear_cookies", False))
-        except Exception:
-            pass
+            await request.json()
+        except Exception as exc:
+            log.debug("cleanup invalid JSON body: %s", exc)
         owner_arg = None if self._use_legacy_scope(uid, actor) else uid
         result = await self.m.clear_all_cache_and_history(owner_id=owner_arg, clear_cookies=clear_cookies)
         return web.json_response({"ok": True, **result})
@@ -2029,7 +2047,7 @@ class MiniApp:
         if err is not None:
             return err
         owner_filter = None if (self._use_legacy_scope(uid, actor) or self._is_superadmin(uid)) else uid
-        built = self._build_event_report(request, owner_id=owner_filter)
+        built = await asyncio.to_thread(self._build_event_report, request, owner_id=owner_filter)
         if isinstance(built, web.Response):
             return built
         event_id, filename, html_doc, _ = built
@@ -2048,12 +2066,12 @@ class MiniApp:
             event_id = int(request.match_info["event_id"])
         except (KeyError, TypeError, ValueError):
             return web.json_response({"ok": False, "error": "شناسهٔ رویداد نامعتبر است"}, status=400)
-        row = self.m.store.get_event(event_id)
+        row = await asyncio.to_thread(self.m.store.get_event, event_id)
         ev_owner = str(row["owner_id"] or "").strip() if (row is not None and "owner_id" in row.keys()) else ""
         err = self._verify_download_request(request, f"event_report:{event_id}", owner_id=ev_owner or None)
         if err is not None:
             return err
-        built = self._build_event_report(request)
+        built = await asyncio.to_thread(self._build_event_report, request)
         if isinstance(built, web.Response):
             return built
         _, filename, html_doc, _ = built
@@ -2075,7 +2093,7 @@ class MiniApp:
         if err is not None:
             return err
         owner_filter = None if (self._use_legacy_scope(uid, actor) or self._is_superadmin(uid)) else uid
-        built = self._build_event_report(request, owner_id=owner_filter)
+        built = await asyncio.to_thread(self._build_event_report, request, owner_id=owner_filter)
         if isinstance(built, web.Response):
             return built
         event_id, filename, html_doc, doc_title = built
@@ -2293,11 +2311,10 @@ class MiniApp:
             caption = f"📦 آرشیو کامل «{esc(truncate(record.label, 80))}» ({fa_digits(archive.page_count)} صفحه)"
             try:
                 async with self.m._heavy_upload_sem:
-                    data = await asyncio.to_thread(archive.path.read_bytes)
                     await self.m.notifier.send_document(
                         target_chat,
                         archive.filename,
-                        data,
+                        archive.path,
                         caption,
                         content_type="application/zip",
                     )
@@ -2788,8 +2805,8 @@ class MiniApp:
                     f"🎉 <b>حساب شما روی پلن {plan_label} تأیید و فعال شد!</b>\n"
                     "اکنون می‌توانید وارد مینی‌اپ یا ربات (/panel) شوید.",
                 )
-            except Exception:
-                pass
+            except Exception as exc:
+                log.debug("failed to notify approved user %s via miniapp: %s", target_uid, exc)
         tu = TenantUser.from_row(updated)
         lim = tu.effective_limits()
         sys_cap = self.m.store.get_system_subpage_hard_cap()
@@ -3088,22 +3105,31 @@ class MiniApp:
         except Exception:
             data = {}
         force_refresh = bool(data.get("force_refresh"))
-        ws = self.m.store.watch_state(record.id)
-        total_pages = int(self.m.store.page_counts().get(record.id, 0) or 0)
-        state_sig = f"site:{record.id}:{ws.get('last_ok') or 0}:{ws.get('last_crawl') or 0}:{total_pages}"
-        fp = ai_config_fingerprint(cfg, state_sig)
-        if not force_refresh:
-            cached = self.m.store.get_latest_ai_analysis(uid, "site", record.id, fingerprint=fp)
-            if cached is not None:
-                return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
+        def _load_site_ai_state():
+            ws_local = self.m.store.watch_state(record.id)
+            tp_local = int(self.m.store.page_counts().get(record.id, 0) or 0)
+            sig = f"site:{record.id}:{ws_local.get('last_ok') or 0}:{ws_local.get('last_crawl') or 0}:{tp_local}"
+            fp_local = ai_config_fingerprint(cfg, sig)
+            cached_local = None if force_refresh else self.m.store.get_latest_ai_analysis(
+                uid, "site", record.id, fingerprint=fp_local
+            )
+            return tp_local, fp_local, cached_local
+
+        total_pages, fp, cached = await asyncio.to_thread(_load_site_ai_state)
+        if cached is not None:
+            return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
         owner_filter = None if self._use_legacy_scope(uid, actor) else uid
-        latest_events = self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_filter)
-        pages_iter = self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)
+        latest_events, pages_list = await asyncio.to_thread(
+            lambda: (
+                self.m.store.recent_events(watch_id=record.id, limit=5, owner_id=owner_filter),
+                list(self.m.store.iter_pages_for_ai(record.id, primary_url=record.watch.url)),
+            )
+        )
         http_sess = getattr(getattr(self.m, "http", None), "_session", None)
         res = await analyze_site_snapshot(
             http_sess, cfg,
             watch=record.watch,
-            pages_iter=pages_iter,
+            pages_iter=pages_list,
             latest_events=latest_events,
             total_pages=total_pages,
         )

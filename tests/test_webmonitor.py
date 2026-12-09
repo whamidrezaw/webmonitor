@@ -78,7 +78,7 @@ class UtilTests(unittest.TestCase):
         self.assertEqual(gregorian_to_jalali(2024, 3, 20), (1403, 1, 1))
 
     def test_clean_text_keeps_zwnj(self):
-        self.assertEqual(clean_text("  می‌خواهم ​\n\tویزا‏  "), "می‌خواهم ویزا")
+        self.assertEqual(clean_text("  می‌خواهم \u200b\n\tویزا\u200f  "), "می‌خواهم ویزا")
 
     def test_keywords_normalisation(self):
         self.assertEqual(find_keywords(["نوبت", "visa"], "نوبتدهي VISA"), ["نوبت", "visa"])
@@ -301,7 +301,7 @@ class ReportTests(unittest.TestCase):
         self.assertTrue(payload["blocks"][0].startswith("📍 <b>Most read</b>\n<blockquote>🟡"))
         self.assertIn("📍 <b>Other story</b>\n<blockquote>🟢 Appointments open</blockquote>", payload["blocks"])
         self.assertEqual(payload["buttons"], [[{"text": report.OPEN_PAGE, "url": "https://e.example/"}]])
-        for kind, text in build_parts(payload):
+        for _kind, text in build_parts(payload):
             self.assertEqual(text.count("<blockquote"), text.count("</blockquote>"))
 
     def test_html_to_text(self):
@@ -441,7 +441,7 @@ class FakeTelegram:
 
     def button(self, label_part: str) -> str:
         """callback_data of the newest button whose label contains ``label_part``."""
-        for method, data in reversed(self.calls):
+        for _method, data in reversed(self.calls):
             for row in (data.get("reply_markup") or {}).get("inline_keyboard", []):
                 for button in row:
                     if label_part in button["text"]:

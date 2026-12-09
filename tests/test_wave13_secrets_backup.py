@@ -154,7 +154,8 @@ class Wave13SecretsBackupTests(unittest.TestCase):
                 sent_docs: list[tuple[str, bytes]] = []
 
                 async def _fake_doc(chat_id, filename, data, caption="", *, silent=True, content_type=None):
-                    sent_docs.append((filename, data))
+                    raw = Path(data).read_bytes() if hasattr(data, "read_bytes") else data  # noqa: ASYNC240
+                    sent_docs.append((filename, raw))
 
                 fake_notifier = MagicMock()
                 fake_notifier.send_document = AsyncMock(side_effect=_fake_doc)

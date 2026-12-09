@@ -6,7 +6,6 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
@@ -174,7 +173,7 @@ class TestMiniAppNativeDownloads(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(exported["watches"][0]["headers"]["Authorization"], "REDACTED")
 
     def test_miniapp_ui_uses_hybrid_telegram_download_with_cancel_and_chat_fallback(self):
-        html = miniapp_ui.MINIAPP_HTML
+        html = miniapp_ui.MINIAPP_JS
         self.assertIn("async function deliverMiniAppFile(", html)
         self.assertIn('absUrl.startsWith("https://") && typeof tg.downloadFile === "function"', html)
         self.assertIn("if (accepted === false)", html)

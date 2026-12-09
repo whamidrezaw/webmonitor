@@ -195,7 +195,7 @@ class Phase4AMultiTenantBotTests(unittest.IsolatedAsyncioTestCase):
     async def test_anti_idor_across_all_bot_callbacks(self):
         self.monitor.store.upsert_user("1001", name="User A", role="user", plan="free", status="active")
         self.monitor.store.upsert_user("2002", name="User B", role="user", plan="pro", status="active")
-        rec_a = self.monitor.registry.for_owner("1001").add(
+        self.monitor.registry.for_owner("1001").add(
             {"id": "wa_bot", "name": "Site A", "url": "https://a.example.com/", "type": "page"}
         )
         rec_b = self.monitor.registry.for_owner("2002").add(

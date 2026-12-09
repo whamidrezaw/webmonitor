@@ -179,7 +179,7 @@ class Wave23PerfOpsTests(unittest.IsolatedAsyncioTestCase):
         b_pw.write_text('{"cookies":[]}', encoding="utf-8")
         b_imp.write_text('{"sid":"456"}', encoding="utf-8")
         bot = AdminBot(self.monitor)
-        bot.tg = SimpleNamespace(send_text=AsyncMock(), edit_text=AsyncMock())
+        bot.tg = SimpleNamespace(send_text=AsyncMock(return_value={}), edit_text=AsyncMock(return_value={}))
         await bot.delete("2001", rec_bot.key, uid="2001")
         self.assertFalse(b_pw.exists())
         self.assertFalse(b_imp.exists())
