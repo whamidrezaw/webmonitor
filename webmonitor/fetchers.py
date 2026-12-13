@@ -1207,7 +1207,7 @@ class BrowserFetcher:
             if last["response"] is None:
                 last["response"] = response
             await self._verify_main_response(last["response"], page, watch, strict=strict)
-            await self._settle(page, watch, wait_for)
+            saw_interstitial = await self._settle(page, watch, wait_for)
             await self._verify_main_response(last["response"], page, watch, strict=strict)
             main = last["response"]
             status = main.status if main is not None else 200
@@ -1218,7 +1218,7 @@ class BrowserFetcher:
             else:
                 body = b""
                 text = await self._content(page)
-            if (watch.persist_session or persist_always) and status < 400 and detect_block(text) is None:
+            if (watch.persist_session or persist_always or saw_interstitial) and status < 400 and detect_block(text) is None:
                 state = await context.storage_state()
                 self.save_storage_state(watch, json.dumps(state, ensure_ascii=False).encode("utf-8"))
             return status, content_type, text, body, page.url
@@ -1441,15 +1441,21 @@ class BrowserFetcher:
                     pass
         return clicked
 
-    async def _settle(self, page, watch, wait_for: str) -> None:
-        """Wait out bot interstitials (and auto-click Turnstile), then for the monitored element."""
+    async def _settle(self, page, watch, wait_for: str) -> bool:
+        """Wait out bot interstitials (and auto-click Turnstile), then for the monitored element.
+
+        Returns True if an interstitial bot wall was encountered during settling.
+        """
         deadline = time.monotonic() + watch.challenge_wait_seconds
         tried_click = False
+        saw_interstitial = False
         while time.monotonic() < deadline:
             html = await self._content(page)
             block_kind = detect_block(html, include_js=False)
             if block_kind is None:
                 break
+            if block_kind in INTERSTITIALS:
+                saw_interstitial = True
             if wait_for and await page.query_selector(wait_for) is not None:
                 break
             if not tried_click or block_kind in ("Cloudflare", "CAPTCHA"):
@@ -1470,6 +1476,7 @@ class BrowserFetcher:
             pass  # pages with endless background requests never become idle
         if watch.wait_ms:
             await page.wait_for_timeout(watch.wait_ms)
+        return saw_interstitial
 
     @staticmethod
     async def _content(page) -> str:

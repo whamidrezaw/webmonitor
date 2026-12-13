@@ -873,6 +873,10 @@ _BLOCK_PATTERNS = (
     ("DataDome", re.compile(r"captcha-delivery\.com|geo\.captcha", re.I)),
     ("PerimeterX", re.compile(r"_pxCaptcha|px-captcha", re.I)),
     ("AWS WAF", re.compile(r"awswaf|aws-waf-token", re.I)),
+    ("Enodia", re.compile(
+        r"<title>\s*Enodia Verification\s*</title>|/\.enodia/verify|var\s+cookieName\s*=\s*['\"]enodia['\"]",
+        re.I,
+    )),
     ("CAPTCHA", re.compile(r"g-recaptcha|h-captcha|hcaptcha\.com|challenges\.cloudflare\.com/turnstile", re.I)),
 )
 _JS_REQUIRED = re.compile(
@@ -880,7 +884,7 @@ _JS_REQUIRED = re.compile(
     r"requires\s+javascript|جاوا\s*اسکریپت", re.I)
 # Bot walls that a real browser can usually pass by simply waiting a few seconds.
 INTERSTITIALS = frozenset({"Cloudflare", "DDoS-Guard", "Imperva/Incapsula", "Sucuri", "AWS WAF", "DataDome",
-                           "PerimeterX"})
+                           "PerimeterX", "Enodia"})
 _MARKUP_RE = re.compile(r"<(script|style|noscript|template)\b.*?</\1\s*>|<!--.*?-->|<[^>]+>", re.S | re.I)
 
 

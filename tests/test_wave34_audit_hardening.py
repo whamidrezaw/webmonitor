@@ -11,7 +11,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from webmonitor.ai_gemini import wrap_untrusted_data
 from webmonitor.bot import AdminBot, _Callback
-from webmonitor.config import BrowserConfig, Config, TelegramConfig
+from webmonitor.config import BrowserConfig, Config, TelegramConfig, Watch
+from webmonitor.engine import Monitor
+from webmonitor.extract import INTERSTITIALS, detect_block
+from webmonitor.fetchers import FetchError, FetchResult, _http_error
 from webmonitor.miniapp import MiniApp
 from webmonitor.storage import Store
 from webmonitor.tenants import QuotaError, TenantUser, enforce_watch_limits, enforce_watch_limits_async
@@ -169,6 +172,49 @@ class Wave34AuditHardeningTests(unittest.IsolatedAsyncioTestCase):
         with patch("webmonitor.tenants.is_public_host_strict", new=AsyncMock(return_value=True)):
             async_out = await enforce_watch_limits_async(user, spec, is_new=True, current_watch_count=0)
             self.assertEqual(async_out["proxy"], "http://rebind-proxy.example:8080")
+
+    # ------------------------------------------------------------------ Enodia HTTP 400
+    def test_enodia_http_400_detected_without_breaking_normal_400(self) -> None:
+        enodia_html = (
+            "<html><head><title>Enodia Verification</title></head>"
+            '<body><script>var cookieName = "enodia"; req.open("POST", "/.enodia/verify");</script></body></html>'
+        )
+        self.assertEqual(detect_block(enodia_html), "Enodia")
+        self.assertIn("Enodia", INTERSTITIALS)
+
+        err_enodia = _http_error(400, enodia_html)
+        self.assertEqual(err_enodia.kind, "blocked")
+        self.assertEqual(err_enodia.status, 400)
+
+        err_plain = _http_error(400, "<html><body>Bad Request: invalid query</body></html>")
+        self.assertEqual(err_plain.kind, "http")
+        self.assertEqual(err_plain.status, 400)
+
+    async def test_enodia_crawl_fetch_escalates_to_browser_while_plain_400_does_not(self) -> None:
+        m = Monitor(self.cfg)
+        try:
+            watch = Watch(id="diplo_test", url="https://teheran.diplo.de/ir-de", engine="auto")
+
+            async def _fake_fetch(target, url, engine, *, conditional=None):
+                if engine in ("http", "impersonate"):
+                    raise FetchError("blocked", "HTTP 400 — looks like Enodia bot protection", 400)
+                return FetchResult(url, url, 200, "text/html", "<html><body>OK</body></html>", b"", "browser")
+
+            with patch.object(m, "_fetch", side_effect=_fake_fetch):
+                res = await m._crawl_fetch(watch, "https://teheran.diplo.de/ir-de/subpage")
+            self.assertEqual(res.engine, "browser")
+            self.assertEqual(res.status, 200)
+
+            async def _plain_400(target, url, engine, *, conditional=None):
+                raise FetchError("http", "HTTP 400", 400)
+
+            with patch.object(m, "_fetch", side_effect=_plain_400):
+                with self.assertRaises(FetchError) as ctx:
+                    await m._crawl_fetch(watch, "https://example.com/bad")
+            self.assertEqual(ctx.exception.kind, "http")
+            self.assertEqual(ctx.exception.status, 400)
+        finally:
+            m.store.close()
 
 
 if __name__ == "__main__":
