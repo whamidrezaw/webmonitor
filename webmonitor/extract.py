@@ -38,6 +38,7 @@ BLOCK_TAGS = frozenset({
 })
 CELL_TAGS = frozenset({"td", "th"})
 _HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+_SECTION_TAGS = frozenset({"article", "aside", "details", "dialog", "footer", "li", "main", "nav", "section"})
 # Cookie/consent overlays injected by well-known consent managers.
 DEFAULT_EXCLUDES = (
     "#onetrust-consent-sdk", "#CybotCookiebotDialog", "#usercentrics-root", ".cc-window",
@@ -324,8 +325,15 @@ def drop_selectors(doc, selectors) -> None:
                 el.drop_tree()
 
 
+@dataclass(frozen=True)
+class _Section:
+    title: str = ""
+    anchor: str = ""
+    parent_anchor: str = ""
+
+
 class _Lines:
-    __slots__ = ("lines", "headings", "anchors", "_buf", "_limit", "_stack", "_id_stack")
+    __slots__ = ("lines", "headings", "anchors", "_buf", "_limit", "section", "_id_stack")
 
     def __init__(self, limit: int):
         self.lines: list[str] = []
@@ -333,16 +341,18 @@ class _Lines:
         self.anchors: list[str] = []   # parallel to lines; nearest DOM id
         self._buf: list[str] = []
         self._limit = limit
-        self._stack: list[str] = []  # current heading stack
+        self.section = _Section()
         self._id_stack: list[str] = []  # current element-id stack
 
-    def push_heading(self, text: str | None) -> None:
-        if text:
-            self._stack.append(text)
-
-    def pop_heading(self) -> None:
-        if self._stack:
-            self._stack.pop()
+    def finish_heading(self, start: int, anchor: str) -> None:
+        """Use visible heading lines for the heading itself and the following content."""
+        if start == len(self.lines):
+            return
+        parent = self._current_anchor()
+        self.section = _Section(" ".join(self.lines[start:]), anchor, parent)
+        for i in range(start, len(self.lines)):
+            self.headings[i] = self.section.title
+            self.anchors[i] = anchor or parent
 
     def push_anchor(self, el_id: str | None) -> None:
         if el_id:
@@ -354,12 +364,6 @@ class _Lines:
 
     def _current_anchor(self) -> str:
         return self._id_stack[-1] if self._id_stack else ""
-
-    def _current(self) -> str:
-        # Two levels are enough: h1 · h2. Longer stacks would just eat space.
-        if not self._stack:
-            return ""
-        return " · ".join(self._stack[-2:])
 
     def text(self, value: str | None) -> None:
         if value:
@@ -379,8 +383,13 @@ class _Lines:
             line = clean_text(raw)
         if line and has_alnum(line) and len(self.lines) < self._limit:
             self.lines.append(line)
-            self.headings.append(self._current())
-            self.anchors.append(self._current_anchor())
+            self.headings.append(self.section.title)
+            anchor = self._current_anchor()
+            # A row's own id is more specific than the heading, which in turn
+            # is more useful than a shared wrapper such as <main id="main">.
+            if self.section.anchor and anchor == self.section.parent_anchor:
+                anchor = self.section.anchor
+            self.anchors.append(anchor)
 
 
 def _walk(el, out: _Lines, depth: int) -> None:
@@ -393,22 +402,22 @@ def _walk(el, out: _Lines, depth: int) -> None:
     if tag == "br":
         out.br()
         return
-    if tag == "pre":
+    block = tag in BLOCK_TAGS or tag == "pre"
+    if block:
         out.br()
-        for line in el.text_content().splitlines():
-            out.text(line)
-            out.br()
-        return
-    is_heading = tag in _HEADING_TAGS
+    outer_section = out.section
+    start = len(out.lines)
     el_id = el.get("id") or ""
-    if is_heading:
-        out.push_heading(clean_text(el.text_content()))
+    if len(el_id) > 256:
+        el_id = ""  # avoid repeating unbounded ids on every line of a snapshot
     if el_id:
         out.push_anchor(el_id)
     try:
-        block = tag in BLOCK_TAGS
-        if block:
-            out.br()
+        if tag == "pre":
+            for line in el.text_content().splitlines():
+                out.text(line)
+                out.br()
+            return
         out.text(el.text)
         for child in el:
             _walk(child, out, depth + 1)
@@ -420,14 +429,16 @@ def _walk(el, out: _Lines, depth: int) -> None:
     finally:
         if el_id:
             out.pop_anchor()
-        if is_heading:
-            out.pop_heading()
+    if tag in _HEADING_TAGS:
+        out.finish_heading(start, el_id)
+    elif tag in _SECTION_TAGS:
+        out.section = outer_section
 
 
 def extract_lines(roots, limit: int = MAX_LINES, return_headings: bool = False):
     out = _Lines(limit)
     for root in roots:
-        out.br()
+        out.section = _Section()
         _walk(root, out, 0)
         out.br()
     if return_headings:
@@ -441,21 +452,21 @@ def extract_lines(roots, limit: int = MAX_LINES, return_headings: bool = False):
     return out.lines
 
 
+def _filtered_line(line: str, patterns) -> str:
+    cleaned = line
+    for pattern in patterns:
+        cleaned = pattern.sub(" ", cleaned)
+    if cleaned != line:
+        cleaned = _EMPTY_CELLS.sub(" | ", clean_text(cleaned)).strip(" |")  # tidy cells emptied by a pattern
+    return cleaned if cleaned and has_alnum(cleaned) else ""
+
+
 def apply_ignore(lines: list[str], patterns=(), noise: bool = True) -> list[str]:
     """Remove self-changing noise (see NOISE_PATTERNS) and the watch's own ignore patterns."""
     patterns = (*NOISE_PATTERNS, *patterns) if noise else tuple(patterns)
     if not patterns:
         return lines
-    result = []
-    for line in lines:
-        cleaned = line
-        for pattern in patterns:
-            cleaned = pattern.sub(" ", cleaned)
-        if cleaned != line:
-            cleaned = _EMPTY_CELLS.sub(" | ", clean_text(cleaned)).strip(" |")  # tidy cells emptied by a pattern
-        if cleaned and has_alnum(cleaned):
-            result.append(cleaned)
-    return result
+    return [cleaned for line in lines if (cleaned := _filtered_line(line, patterns))]
 
 
 def apply_ignore_keep_headings(lines: list[str], headings: list[str], patterns=(), noise: bool = True,
@@ -468,16 +479,19 @@ def apply_ignore_keep_headings(lines: list[str], headings: list[str], patterns=(
     result_lines: list[str] = []
     result_headings: list[str] = []
     result_anchors: list[str] = []
+    last_heading = clean_heading = ""
     for idx, line in enumerate(lines):
-        cleaned = line
-        for pattern in patterns:
-            cleaned = pattern.sub(" ", cleaned)
-        if cleaned != line:
-            cleaned = _EMPTY_CELLS.sub(" | ", clean_text(cleaned)).strip(" |")
-        if cleaned and has_alnum(cleaned):
-            result_lines.append(cleaned)
-            result_headings.append(headings[idx] if idx < len(headings) else "")
-            result_anchors.append(anchors[idx] if idx < len(anchors) else "")
+        cleaned = _filtered_line(line, patterns)
+        if not cleaned:
+            continue
+        result_lines.append(cleaned)
+        heading = headings[idx] if idx < len(headings) else ""
+        if heading != last_heading:
+            last_heading = heading
+            visible = cleaned if heading == line else _filtered_line(heading, patterns)
+            clean_heading = truncate(visible, 120)
+        result_headings.append(clean_heading)
+        result_anchors.append(anchors[idx] if idx < len(anchors) else "")
     return result_lines, result_headings, result_anchors
 
 

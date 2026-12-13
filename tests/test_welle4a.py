@@ -131,6 +131,24 @@ class MiniAppCase(unittest.IsolatedAsyncioTestCase):
 # =========================================================================== API fields and the new route
 
 class ApiTests(MiniAppCase):
+    async def test_keyword_options_round_trip_and_reject_invalid_values(self):
+        opts = {"keyword_whole_words": True, "keyword_new_only": True}
+        with mock.patch("webmonitor.miniapp.netguard.is_public_host", new=mock.AsyncMock(return_value=True)):
+            status, data = await self.post("/api/app/add", {
+                "url": "https://example.org/news", "keywords": ["موجود"], **opts,
+            })
+        self.assertEqual(status, 200, data)
+        path = f"/api/app/site/{data['key']}"
+        site = (await self.get(path))[1]["site"]
+        for field in opts:
+            self.assertTrue(site[field])
+            self.assertEqual((await self.post(path + "/update", {field: "false"}))[0], 400)
+            self.assertEqual((await self.post(path + "/update", {field: False}))[0], 200)
+        site = (await self.get(path))[1]["site"]
+        self.assertFalse(site["keyword_whole_words"])
+        self.assertFalse(site["keyword_new_only"])
+        self.assertEqual(site["keywords"], ["موجود"])
+
     async def test_the_page_comes_from_the_ui_module(self):
         self.assertIs(miniapp._MINIAPP_HTML, miniapp_ui.MINIAPP_HTML)
         async with aiohttp.ClientSession() as session:
@@ -451,6 +469,21 @@ class SiteScreenTests(BrowserCase):
         await pg.keyboard.press("Enter")
         await pg.wait_for_selector("#view-site:not([hidden]) #site-header-card h2")
         self.assertIn("پرتال نوبت‌دهی", await pg.locator("#site-header-card h2").inner_text())
+
+    async def test_keyword_switches_save_and_keep_unsaved_input(self):
+        pg = await self.open_site("سفارت آلمان")
+        await pg.click("#tab-btn-settings")
+        await pg.fill("#edit-kw", "موجود، ثبت‌نام")
+        for name in ("sw-wholekw", "sw-newkw"):
+            switch = pg.locator(f'button[aria-labelledby="{name}-l"]')
+            self.assertEqual(await switch.get_attribute("aria-checked"), "false")
+            await switch.click()
+            await pg.wait_for_selector(f'button[aria-labelledby="{name}-l"][aria-checked="true"]')
+            self.assertEqual(await pg.input_value("#edit-kw"), "موجود، ثبت‌نام")
+        w = self.monitor.watch("embassy")
+        self.assertTrue(w.keyword_whole_words)
+        self.assertTrue(w.keyword_new_only)
+        self.assertEqual(self.errors, [])
 
     async def test_all_four_tabs_are_visible_and_work_with_the_keyboard(self):
         pg = await self.open_site("سفارت آلمان")

@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from datetime import tzinfo
 from urllib.parse import urlsplit
 
-from .util import clean_text, esc, esc_attr, fa_datetime, fa_digits, fa_number, find_keywords, human_duration, truncate
+from .util import KeywordMatcher, clean_text, esc, esc_attr, fa_datetime, fa_digits, fa_number, human_duration, truncate
 
 MSG_LINE_LIMIT = 1800     # max chars of one changed line inside a Telegram message
 EXCERPT_LINES = 35        # lines shown for a newly discovered page
@@ -43,7 +43,7 @@ class Hunk:
     kind: str          # add | remove | modify
     old: str = ""
     new: str = ""
-    context: str = ""  # nearest meaningful unchanged line before this change
+    context: str = ""  # section heading or nearest meaningful unchanged line
     anchor: str = ""   # DOM id near this change (used for a jump link)
 
 
@@ -58,7 +58,7 @@ def _similarity(a: str, b: str) -> float:
 
 def _pair_replace(olds: list[str], news: list[str]) -> list[Hunk]:
     """Pair similar old/new lines of a replaced block (in order) to show word-level edits."""
-    if len(olds) * len(news) > 3000:
+    if not olds or not news or len(olds) * len(news) > 3000:
         return [Hunk("remove", old=o) for o in olds] + [Hunk("add", new=n) for n in news]
     pairs: dict[int, int] = {}
     start = 0
@@ -86,28 +86,16 @@ def _pair_replace(olds: list[str], news: list[str]) -> list[Hunk]:
     return hunks
 
 
-def _drop_moves(hunks: list[Hunk]) -> list[Hunk]:
-    """Lines that were only moved (removed here, added there unchanged) are not real changes."""
-    moved = Counter(h.old for h in hunks if h.kind == "remove") & Counter(h.new for h in hunks if h.kind == "add")
-    if not moved:
-        return hunks
-    removed_budget, added_budget = moved.copy(), moved.copy()
-    result: list[Hunk] = []
-    carry = ""
-    for h in hunks:
-        if h.kind == "remove" and removed_budget[h.old] > 0:
-            removed_budget[h.old] -= 1
-            carry = carry or h.context
-            continue
-        if h.kind == "add" and added_budget[h.new] > 0:
-            added_budget[h.new] -= 1
-            carry = carry or h.context
-            continue
-        if carry and not h.context:
-            h.context = carry
-        carry = ""
-        result.append(h)
-    return result
+def _changed_indices(lines: list[str], start: int, end: int, remaining: Counter[str] | None) -> list[int]:
+    """Keep only unmatched copies, retaining their positions for headings and jump links."""
+    if remaining is None:
+        return list(range(start, end))
+    indices = []
+    for i in range(start, end):
+        if remaining[lines[i]] > 0:
+            remaining[lines[i]] -= 1
+            indices.append(i)
+    return indices
 
 
 def _meaningful(line: str) -> bool:
@@ -117,7 +105,16 @@ def _meaningful(line: str) -> bool:
 
 def diff_lines(old: list[str], new: list[str], ignore_reorder: bool = True,
                new_headings: list[str] | None = None,
-               new_anchors: list[str] | None = None) -> list[Hunk]:
+               new_anchors: list[str] | None = None,
+               old_headings: list[str] | None = None) -> list[Hunk]:
+    removed = added = None
+    if ignore_reorder:
+        # Reserve exact matches before pairing similar lines. Otherwise two moved
+        # rows can become a spurious edit and trigger a keyword alert.
+        old_counts, new_counts = Counter(old), Counter(new)
+        if old_counts == new_counts:
+            return []
+        removed, added = old_counts - new_counts, new_counts - old_counts
     sm = difflib.SequenceMatcher(None, old, new, autojunk=False)
     hunks: list[Hunk] = []
     last_equal = ""
@@ -125,30 +122,33 @@ def diff_lines(old: list[str], new: list[str], ignore_reorder: bool = True,
         if tag == "equal":
             last_equal = next((line for line in reversed(new[j1:j2]) if _meaningful(line)), last_equal)
             continue
-        if tag == "delete":
-            group = [Hunk("remove", old=line) for line in old[i1:i2]]
-        elif tag == "insert":
-            group = [Hunk("add", new=line) for line in new[j1:j2]]
-        else:
-            group = _pair_replace(old[i1:i2], new[j1:j2])
-        if group:
-            heading = ""
-            if new_headings:
-                if j1 < len(new_headings):
-                    heading = new_headings[j1] or ""
-                if not heading and j1 > 0 and (j1 - 1) < len(new_headings):
-                    heading = new_headings[j1 - 1] or ""
-            group[0].context = heading or last_equal
-            if new_anchors:
-                anchor = ""
-                if j1 < len(new_anchors):
-                    anchor = (new_anchors[j1] or "").strip()
-                if not anchor and j1 > 0 and (j1 - 1) < len(new_anchors):
-                    anchor = (new_anchors[j1 - 1] or "").strip()
-                if anchor:
-                    group[0].anchor = anchor
+        old_indices = _changed_indices(old, i1, i2, removed)
+        new_indices = _changed_indices(new, j1, j2, added)
+        group = _pair_replace([old[i] for i in old_indices], [new[j] for j in new_indices])
+        old_pos = new_pos = 0
+        for h in group:
+            j = new_indices[new_pos] if new_pos < len(new_indices) else j2
+            if h.kind == "remove":
+                # The next surviving line might already belong to the next section.
+                heading = _at(old_headings, old_indices[old_pos])
+                h.context = heading or last_equal
+                for neighbor in (j - 1, j):
+                    if _at(new_headings, neighbor) == heading:
+                        h.anchor = _at(new_anchors, neighbor)
+                        if h.anchor:
+                            break
+            else:
+                h.context = _at(new_headings, j) or last_equal
+                h.anchor = _at(new_anchors, j)
+                new_pos += 1
+            if h.kind != "add":
+                old_pos += 1
         hunks.extend(group)
-    return _drop_moves(hunks) if ignore_reorder else hunks
+    return hunks
+
+
+def _at(values: list[str] | None, index: int) -> str:
+    return (values[index] or "").strip() if values and 0 <= index < len(values) else ""
 
 
 def diff_links(old: list, new: list) -> tuple[list, list]:
@@ -197,8 +197,16 @@ def word_diff_html(old: str, new: str, budget: int | None = MSG_LINE_LIMIT, cont
                 segments.append(f"<b><u>{esc(added)}</u></b>")
             part = " ".join(segments)
         if budget and used + len(part) > budget and parts:
-            parts.append("…")
-            break
+            if index == 1 and ops[0][0] == "equal":
+                # Keep the first edit visible. Start the remaining context at a
+                # word boundary so we don't cut through an escaped HTML entity.
+                room = budget - len(part) - 3
+                tail = parts[0][-room:].partition(" ")[2] if room > 0 else ""
+                parts[0] = f"… {tail}" if tail else "…"
+                used = len(parts[0]) + 1
+            else:
+                parts.append("…")
+                break
         parts.append(part)
         used += len(part) + 1
     return " ".join(parts)
@@ -320,6 +328,7 @@ def _important_removed(watch, removed: list) -> list:
     keywords = getattr(watch, "keywords", None) or []
     if not keywords or not removed:
         return []
+    matcher = KeywordMatcher.for_watch(watch)
     result = []
     seen = set()
     for text, url in removed:
@@ -327,7 +336,7 @@ def _important_removed(watch, removed: list) -> list:
             continue
         if url in seen:
             continue
-        if find_keywords(keywords, text):
+        if matcher.find(text):
             result.append((text, url))
             seen.add(url)
             if len(result) >= IMPORTANT_LINK_MAX:
@@ -641,17 +650,30 @@ def _drift_lines(drift: Drift) -> list[str]:
             "اگر این صفحه فهرست یا جدول تاریخ‌هاست، طبیعی است."]
 
 
+def matching_changes(watch, hunks: list[Hunk], links_added: list):
+    """Yield the actual line or link label behind each keyword alert."""
+    if not watch.keywords:
+        return
+    matcher = KeywordMatcher.for_watch(watch)
+    for h in hunks:
+        if h.kind in ("add", "modify"):
+            hits = matcher.find(h.new, previous=h.old)
+            if hits:
+                yield h.new, hits
+    for text, _ in links_added:
+        hits = matcher.find(text)
+        if hits:
+            yield text, hits
+
+
 def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_removed: list,
                  ts: float, tz: tzinfo, page_title: str = "", total_chars: int = 0,
                  style: str = "", drift: Drift | None = None) -> tuple[dict, str, list[str]]:
     """Payload, one-line summary and keyword hits for a content change."""
     style = style or getattr(watch, "report_style", "inline")
     counts = Counter(h.kind for h in hunks)
-    hits = find_keywords(
-        watch.keywords,
-        *(h.new for h in hunks if h.kind in ("add", "modify")),
-        *(text for text, _ in links_added),
-    )
+    matched = {kw for _, terms in matching_changes(watch, hunks, links_added) for kw in terms}
+    hits = [kw for kw in watch.keywords if kw in matched]
     stats = []
     if counts["add"]:
         stats.append(f"🟢 {fa_digits(counts['add'])} جدید")
@@ -668,7 +690,12 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
     shown_url = watch.page_url if is_json else url
     lines = []
     if is_json and hits and "{availability}" in getattr(watch, "json_template", ""):
-        lines.append("🎉 <b>ظرفیت/نوبت آزاد شد — هرچه زودتر ثبت‌نام کنید!</b>")
+        from .analyzer import GOETHE, goethe_seat_opened
+
+        if watch.json_template == GOETHE["template"] and any(
+            h.kind == "modify" and goethe_seat_opened(h.old, h.new) for h in hunks
+        ):
+            lines.append("🎉 <b>ظرفیت/نوبت آزاد شد — هرچه زودتر ثبت‌نام کنید!</b>")
     if not is_json:
         lines.append(_page_identity(watch, url, page_title))
     lines.append("📊 <b>خلاصه:</b> " + " · ".join(stats))
@@ -688,11 +715,7 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
         lines.extend(_drift_lines(drift))
 
     # --- Sprint 1.1: بخش‌های درگیر ---
-    contexts = []
-    for h in hunks:
-        ctx = (h.context or "").strip()
-        if ctx and ctx not in contexts:
-            contexts.append(ctx)
+    contexts = list(dict.fromkeys(h.context.strip() for h in hunks if h.context and h.context.strip()))
     if contexts:
         shown = contexts[:5]
         extra = len(contexts) - len(shown)
@@ -733,7 +756,8 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
     summary = "، ".join(s.split(" ", 1)[1] for s in stats)
     if drift is not None and drift.level != "normal":
         summary = f"{DRIFT_LABELS[drift.level]} · {summary}"
-    shortened = any(len(h.old) > MSG_LINE_LIMIT or len(h.new) > MSG_LINE_LIMIT for h in hunks)
+    # Word-level excerpts can omit context even when both lines fit MSG_LINE_LIMIT.
+    shortened = blocks != full_blocks
     payload = _payload(header, f"<i>ادامهٔ تغییرات «{esc(watch.label)}»</i>", blocks,
                        silent=watch.silent and not hits, doc_title=f"تغییرات {watch.label}",
                        full_blocks=full_blocks, attach=shortened or compact, buttons=page_button(shown_url))
@@ -741,7 +765,7 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
 
 
 def new_page_event(watch, url: str, snapshot, ts: float, tz: tzinfo) -> tuple[dict, str, list[str]]:
-    hits = find_keywords(watch.keywords, snapshot.title, *snapshot.lines)
+    hits = KeywordMatcher.for_watch(watch).find(snapshot.title, *snapshot.lines)
     title = snapshot.title or url
     lines = [f"📄 <b>{esc(truncate(title, 150))}</b>",
              f"📏 {fa_number(len(snapshot.lines))} خط متن", _keywords_line(hits)]

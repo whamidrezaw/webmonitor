@@ -178,6 +178,8 @@ class Watch:
     ignore_patterns: list = field(default_factory=list)  # compiled regexes
     keywords: list = field(default_factory=list)
     only_keywords: bool = False
+    keyword_whole_words: bool = False
+    keyword_new_only: bool = False
     track_links: bool = False
     ignore_reorder: bool = True
     interval_seconds: float = 120
@@ -436,6 +438,8 @@ _WATCH_SPEC = {
     "ignore_patterns": (list, []),
     "keywords": (list, []),
     "only_keywords": (bool, False),
+    "keyword_whole_words": (bool, False),
+    "keyword_new_only": (bool, False),
     "track_links": (bool, False),
     "ignore_reorder": (bool, True),
     "interval_seconds": (float, 120.0),

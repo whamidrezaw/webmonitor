@@ -84,7 +84,8 @@ header.top {
   background: linear-gradient(135deg, #2563eb, #1e40af); display: flex; align-items: center; justify-content: center;
   box-shadow: inset 0 1px 0 rgba(255,255,255,0.22); }
 .brand-text { min-width: 0; }
-.brand h1 { font-size: 16px; margin: 0; font-weight: 700; white-space: nowrap; letter-spacing: -0.01em; }
+.brand h1 { font-size: 16px; line-height: 1.45; margin: 0; font-weight: 700; white-space: nowrap;
+  overflow: hidden; text-overflow: ellipsis; letter-spacing: -0.01em; }
 .brand small { font-size: 11px; color: var(--muted); display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .top-actions { display: flex; gap: 6px; flex: none; }
 
@@ -1327,6 +1328,8 @@ function renderSiteProfile() {
           <button class="btn primary" data-click="saveKeywords">ذخیره</button>
         </div>
       </div>
+      ${switchRow("sw-wholekw", "تطبیق کلمهٔ کامل", "مثلاً «موجود» در «ناموجود» تطبیق ندارد", s.keyword_whole_words, "toggleSiteField", "keyword_whole_words", !s.keyword_whole_words)}
+      ${s.type === "page" || s.type === "json" ? switchRow("sw-newkw", "فقط کلیدواژهٔ تازه", "در سطر ویرایش‌شده، فقط عبارتی اولویت می‌گیرد که قبلاً در همان سطر نبود", s.keyword_new_only, "toggleSiteField", "keyword_new_only", !s.keyword_new_only) : ""}
       ${switchRow("sw-onlykw", "🎯 فقط تغییرهای دارای کلمهٔ کلیدی", "بقیهٔ تغییرها ثبت می‌شوند ولی پیام نمی‌فرستند", s.only_keywords, "toggleOnlyKeywords", !s.only_keywords)}
       ${switchRow("sw-alarm", "⏰ حالت بیدارباش", "تکرار هشدار تا وقتی «دیدم» را بزنید", s.alarm, "toggleSiteField", "alarm", !s.alarm)}
       ${switchRow("sw-silent", "🔕 ارسال بی‌صدا", "بدون صدای اعلان (مگر کلمهٔ کلیدی داشته باشد)", s.silent, "toggleSiteField", "silent", !s.silent)}

@@ -33,18 +33,52 @@ def has_alnum(text: str) -> bool:
     return any(ch.isalnum() for ch in text)
 
 
-def match_key(text: str) -> str:
+def match_key(text: str, *, keep_zwnj: bool = False) -> str:
     """Normalise text for keyword matching (case, Arabic/Persian letters, digits, ZWNJ)."""
     text = text.lower().translate(_DIGITS)
-    text = text.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک").replace("‌", " ")
+    text = text.replace("ي", "ی").replace("ى", "ی").replace("ك", "ک")
+    if not keep_zwnj:
+        text = text.replace("\u200c", " ")
     return _WS_RE.sub(" ", text)
 
 
-def find_keywords(keywords: list[str], *texts: str) -> list[str]:
-    if not keywords:
-        return []
-    haystack = match_key(" \n ".join(t for t in texts if t))
-    return [kw for kw in keywords if match_key(kw) in haystack]
+class KeywordMatcher:
+    """Prepare literal terms once for all lines or items in one report."""
+
+    def __init__(self, keywords: list[str], *, whole_words: bool = False, new_only: bool = False):
+        self.whole_words = whole_words
+        self.new_only = new_only
+        self.terms = []
+        for kw in keywords:
+            key = match_key(kw).strip()
+            if not key:
+                continue
+            if whole_words:
+                # A half-space can be inside a phrase (ثبت‌نام) but must not
+                # turn a suffix (کیک‌ها) into a standalone word boundary.
+                phrase = r"[ \u200c]".join(re.escape(word) for word in key.split(" "))
+                key = re.compile(r"(?<![\w\u200c])" + phrase + r"(?![\w\u200c])")
+            self.terms.append((kw, key))
+
+    @classmethod
+    def for_watch(cls, watch) -> KeywordMatcher:
+        return cls(watch.keywords, whole_words=getattr(watch, "keyword_whole_words", False),
+                   new_only=getattr(watch, "keyword_new_only", False))
+
+    def find(self, *texts: str, previous: str = "") -> list[str]:
+        if not self.terms:
+            return []
+        # Normalize each field first. The separator cannot match a space in a phrase.
+        text = "\n".join(match_key(t, keep_zwnj=self.whole_words) for t in texts if t)
+        old = match_key(previous, keep_zwnj=self.whole_words) if self.new_only and previous else ""
+        if self.whole_words:
+            return [kw for kw, rx in self.terms if rx.search(text) and not (old and rx.search(old))]
+        return [kw for kw, key in self.terms if key in text and key not in old]
+
+
+def find_keywords(keywords: list[str], *texts: str, whole_words: bool = False) -> list[str]:
+    """Match literal phrases within each independent field, in configuration order."""
+    return KeywordMatcher(keywords, whole_words=whole_words).find(*texts)
 
 
 def esc(text: object) -> str:

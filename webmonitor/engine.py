@@ -44,7 +44,7 @@ from .registry import WatchRegistry
 from .storage import Store
 from .tenants import TenantUser, is_public_proxy_host
 from .util import (
-    esc, fa_datetime, fa_digits, fa_elapsed, fa_number, find_keywords, human_duration, load_timezone, sha256_text,
+    KeywordMatcher, esc, fa_datetime, fa_digits, fa_elapsed, fa_number, human_duration, load_timezone, sha256_text,
     truncate,
 )
 
@@ -1566,7 +1566,7 @@ class Monitor:
             return f"baseline saved (missing snapshot): {len(snap.lines)} lines, {snap.text_length} chars{links}"
         old = Snapshot.from_json(prev_snapshot)
         hunks = report.diff_lines(old.lines, snap.lines, w.ignore_reorder,
-                                   new_headings=snap.headings, new_anchors=snap.anchors)
+                                   new_headings=snap.headings, new_anchors=snap.anchors, old_headings=old.headings)
         added, removed = report.diff_links(old.links, snap.links) if w.track_links else ([], [])
         if not hunks and not added and not removed:
             self.store.record_page(w.id, url, **fields)
@@ -1615,10 +1615,12 @@ class Monitor:
         self._stats[w.id]["changes"] += 1
         self._outbox.set()
         if status == "pending":
-            changed = [h.new for h in hunks if h.kind in ("add", "modify")]
-            detail = next((line for line in changed if find_keywords(w.keywords, line)), changed[0] if changed else "")
-            self._maybe_alarm(w, detail or summary, hits)
-            if url == self._root(w):
+            detail = next((h.new for h in hunks if h.new), summary)
+            if w.alarm and hits:
+                detail = next((text for text, _ in report.matching_changes(w, hunks, added)), detail)
+            is_root = url == self._root(w)
+            self._maybe_alarm(w, detail, hits, w.page_url if is_root else url)
+            if is_root:
                 self._maybe_suggest_headlines(w)
         note = f" [keywords: {', '.join(hits)}]" if hits else ""
         if status == "filtered":
@@ -1686,8 +1688,15 @@ class Monitor:
             # Dozens of "new" stories at once means a redesign or another variant of the page, not news.
             self.store.record_items(w.id, ids)
             return f"baseline refreshed: {len(new)} of {len(items)} headlines changed at once (page layout changed?)"
-        matching = [item for item in new if find_keywords(w.keywords, item.title, item.text)]
-        hits = find_keywords(w.keywords, *(f"{item.title}\n{item.text}" for item in new))
+        matcher = KeywordMatcher.for_watch(w)
+        matching = []
+        matched = set()
+        for item in new:
+            terms = matcher.find(item.title, item.text)
+            if terms:
+                matching.append(item)
+                matched.update(terms)
+        hits = [kw for kw in w.keywords if kw in matched]
         shown = matching if w.only_keywords else new
         status = "pending" if shown else "filtered"
         payload, summary = report.new_items_event(w, shown or new, time.time(), self.tz, hits)

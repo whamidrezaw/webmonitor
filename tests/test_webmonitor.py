@@ -37,7 +37,7 @@ from webmonitor.extract import (  # noqa: E402
     ExtractError, detect_block, extract_headlines, extract_items, normalize_url, page_snapshot, parse_feed,
     parse_html,
 )
-from webmonitor.notifier import TEXT_LIMIT, build_parts, html_to_text  # noqa: E402
+from webmonitor.notifier import TEXT_LIMIT, build_parts, html_to_text, utf16_len  # noqa: E402
 from webmonitor.storage import Store  # noqa: E402
 from webmonitor.util import (  # noqa: E402
     clean_text, fa_datetime, find_keywords, gregorian_to_jalali, human_duration, load_timezone,
@@ -85,6 +85,16 @@ class UtilTests(unittest.TestCase):
         self.assertEqual(find_keywords(["کیک"], "كيك"), ["کیک"])
         self.assertEqual(find_keywords(["1405"], "سال ۱۴۰۵"), ["1405"])
         self.assertEqual(find_keywords(["termin"], "nothing here"), [])
+
+    def test_keywords_do_not_span_unrelated_lines_or_fields(self):
+        self.assertEqual(find_keywords(["ثبت نام"], "رسید ثبت", "نام کاربری"), [])
+        self.assertEqual(find_keywords(["ثبت نام"], "شروع ثبت‌نام"), ["ثبت نام"])
+
+    def test_whole_keywords_are_literal_and_support_persian_and_digits(self):
+        keys = ["available", "کیک", "1405", "ثبت نام", "C++"]
+        self.assertEqual(find_keywords(keys, "unavailable کیک‌ها ۱۴۰۵۳ ثبت نامی C++17", whole_words=True), [])
+        self.assertEqual(find_keywords(keys, "AVAILABLE، كيك (۱۴۰۵) ثبت‌نام و C++!", whole_words=True), keys)
+        self.assertEqual(find_keywords(["visa"], "visas"), ["visa"])
 
     def test_persian_dates_and_durations(self):
         from datetime import datetime
@@ -165,6 +175,25 @@ class ExtractTests(unittest.TestCase):
     def test_nested_matches_are_not_duplicated(self):
         doc = parse_html("<div class='c'>A<div class='c'>B</div></div>", "https://x.example/")
         self.assertEqual(page_snapshot(doc, "https://x.example/", selector=".c").lines, ["A", "B"])
+
+    def test_heading_and_jump_link_follow_the_section_and_reset_between_roots(self):
+        doc = parse_html("""
+            <div class="watch" id="main">مقدمه<h2 id="tickets">بلیط</h2>
+              <p>مهلت ثبت نام</p><p>قیمت بلیط</p>
+              <section><h3 id="train">قطار</h3><p>ساعت حرکت</p><p id="fare">نرخ کودک</p></section>
+              <p>شرایط عمومی</p>
+            </div>
+            <div class="watch"><p>خبر دیگر</p></div>""", BASE)
+        snap = page_snapshot(doc, BASE, selector=".watch")
+        self.assertEqual(snap.headings, ["", "بلیط", "بلیط", "بلیط", "قطار", "قطار", "قطار", "بلیط", ""])
+        self.assertEqual(snap.anchors, ["main", "tickets", "tickets", "tickets", "train", "train", "fare",
+                                        "tickets", ""])
+
+    def test_heading_context_respects_ignore_patterns_and_hidden_tags(self):
+        doc = parse_html("<h2>اخبار <script>internal</script> شماره ۱۴۰۵</h2><p>متن خبر</p>", BASE)
+        snap = page_snapshot(doc, BASE, ignore_patterns=[re.compile(r"شماره \d+")])
+        self.assertEqual(snap.lines, ["اخبار", "متن خبر"])
+        self.assertEqual(snap.headings, ["اخبار", "اخبار"])
 
     def test_normalize_url(self):
         self.assertEqual(normalize_url("HTTPS://Site.Example:443/a b/ص?utm_medium=x&id=3#frag"),
@@ -251,6 +280,24 @@ class ExtractTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_price_or_unrelated_keyword_does_not_announce_free_seats(self):
+        from webmonitor.analyzer import GOETHE
+        from webmonitor.config import parse_watch
+        from webmonitor.extract import json_snapshot
+
+        w = parse_watch({"id": "exam", "type": "json", "url": BASE, "json_template": GOETHE["template"],
+                         "json_labels": GOETHE["labels"], "keywords": [*GOETHE["keywords"], "Izmir"]})
+
+        def lines(status, price):
+            row = dict(GOETHE_RECORDS[0], availability=status, price=price)
+            return json_snapshot([row], template=w.json_template, labels=w.json_labels).lines
+
+        for before, after, opened in [(1, 1, False), (2, 2, False), (1, 4, False), (2, 1, True), (11, 4, True)]:
+            with self.subTest(before=before, after=after):
+                hunks = report.diff_lines(lines(before, 100), lines(after, 120))
+                payload, _, _ = report.change_event(w, BASE, hunks, [], [], 0, load_timezone("UTC"))
+                self.assertEqual("آزاد شد" in payload["header"], opened)
+
     def test_diff_kinds_and_context(self):
         old = ["Title", "Appointments from 15 October", "Fee 80 EUR", "Old notice"]
         new = ["Title", "Appointments from 20 October", "Fee 80 EUR", "New announcement"]
@@ -263,10 +310,34 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(report.diff_lines(["a", "b", "c"], ["c", "a", "b"]), [])
         self.assertEqual(len(report.diff_lines(["a", "b", "c"], ["c", "a", "b"], ignore_reorder=False)), 2)
 
+    def test_similar_moved_lines_do_not_absorb_edits_or_extra_copies(self):
+        a, b, c, d, e = [f"اطلاعیه شماره {i} مربوط به ثبت نام" for i in range(5)]
+        old, reordered = [a, b, c, d], [b, a, d, c]
+        self.assertEqual(report.diff_lines(old, reordered), [])
+        self.assertTrue(report.diff_lines(old, reordered, ignore_reorder=False))
+        for extra in (d, e):
+            with self.subTest(extra=extra):
+                hunks = report.diff_lines(old, [*reordered, extra])
+                self.assertEqual([(h.kind, h.new) for h in hunks], [("add", extra)])
+                reverse = report.diff_lines([*reordered, extra], old)
+                self.assertEqual([(h.kind, h.old) for h in reverse], [("remove", extra)])
+
+    def test_change_after_a_moved_line_keeps_its_own_section(self):
+        hunks = report.diff_lines(["First", "Second", "Third"], ["Third", "New", "First", "Second"],
+                                  new_headings=["قدیمی", "تازه", "", ""],
+                                  new_anchors=["old", "new", "", ""])
+        self.assertEqual(hunks, [report.Hunk("add", new="New", context="تازه", anchor="new")])
+
     def test_word_diff_escapes_html(self):
         out = report.word_diff_html("Fee <b> & 10 EUR", "Fee <b> & 20 EUR")
         self.assertIn("&lt;b&gt; &amp;", out)
         self.assertIn("<s>10</s> <b><u>20</u></b>", out)
+
+    def test_long_unchanged_prefix_does_not_hide_the_edit(self):
+        prefix = "A&B" * 500 + " قیمت "
+        excerpt = report.word_diff_html(prefix + "۱۰۰", prefix + "۱۲۰")
+        self.assertIn("قیمت <s>۱۰۰</s> <b><u>۱۲۰</u></b>", excerpt)
+        self.assertLessEqual(len(excerpt), report.MSG_LINE_LIMIT)
 
     def test_long_reports_are_split_with_valid_html(self):
         blocks = [f"🟢 <b>line {i}</b> " + "x" * 300 for i in range(60)]
@@ -283,6 +354,30 @@ class ReportTests(unittest.TestCase):
     def test_short_reports_have_no_attachment(self):
         payload = report._payload("<b>H</b>", "", ["a", "b"], silent=False, doc_title="t")
         self.assertEqual([kind for kind, _ in build_parts(payload)], ["text"])
+
+    def test_shortened_word_context_includes_the_complete_report(self):
+        class W:
+            label, url, page_url, keywords, silent = "خبر", BASE, BASE, [], False
+
+        prefix = "آغاز اطلاعیه " + "متن ثابت " * 60
+        hunks = report.diff_lines([prefix + "قدیم"], [prefix + "جدید"])
+        payload, _, _ = report.change_event(W, BASE, hunks, [], [], 0, load_timezone("UTC"))
+        parts = build_parts(payload)
+        self.assertEqual([kind for kind, _ in parts], ["text", "doc"])
+        self.assertNotIn("آغاز اطلاعیه", parts[0][1])
+        self.assertIn("آغاز اطلاعیه", parts[1][1]["content"])
+
+    def test_oversized_block_fits_without_splitting_entities_and_keeps_full_text(self):
+        body = "🟡 &amp; &lt; &gt; " * 200 + "پایان گزارش"
+        payload = report._payload("عنوان", "", [f"<b>{body}</b>"], silent=False, doc_title="تغییرات")
+        parts = build_parts(payload, limit=240)
+        self.assertEqual(parts[-1][0], "doc")
+        self.assertIn(body, parts[-1][1]["content"])
+        for kind, text in parts[:-1]:
+            self.assertEqual(kind, "text")
+            self.assertTrue(text)
+            self.assertLessEqual(utf16_len(text), 240)
+            self.assertNotRegex(text, r"&(?!amp;|lt;|gt;)")
 
     def test_report_groups_changes_by_place_with_a_page_button(self):
         old = ["Most read", "1", "Old story about visas", "2", "Other story"]
@@ -507,6 +602,70 @@ class EngineTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class PageFlowTests(EngineTestCase):
+    async def test_keyword_controls_filter_unrelated_edits_and_point_to_the_right_alarm_line(self):
+        self.site.set("/page", page_html(["Room A is available for 100", "Room B is unavailable for 100"]))
+        m = await self.monitor([self.page_watch(keywords=["available"], only_keywords=True, alarm=True,
+                                                keyword_whole_words=True, keyword_new_only=True)])
+        w = m.watches[0]
+        await m.check_watch(w)
+        with mock.patch.object(m, "_maybe_alarm") as alarm:
+            self.site.set("/page", page_html(["Room A is available for 120", "Room B is unavailable for 120"]))
+            self.assertIn("not sent", await m.check_watch(w))
+            alarm.assert_not_called()
+            self.site.set("/page", page_html(["Room A is available for 130", "Room B is available for 120"]))
+            await m.check_watch(w)
+            alarm.assert_called_once_with(w, "Room B is available for 120", ["available"], w.page_url)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        self.assertEqual(sorted(r["status"] for r in m.store.recent_events(w.id)), ["filtered", "sent"])
+
+    async def test_keyword_link_alert_uses_the_matching_label(self):
+        self.site.set("/page", section_html(["/news"]))
+        m = await self.monitor([self.page_watch(keywords=["guide"], only_keywords=True, alarm=True,
+                                                keyword_whole_words=True, track_links=True)])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/page", '<main id="main"><p>Updated</p><a href="/guide" aria-label="New guide"></a></main>')
+        with mock.patch.object(m, "_maybe_alarm") as alarm:
+            await m.check_watch(w)
+            alarm.assert_called_once_with(w, "New guide", ["guide"], w.page_url)
+
+    async def test_report_links_an_edit_and_a_deletion_to_their_actual_sections(self):
+        def page(price, notice):
+            return (f'<main id="main"><h2 id="tickets">بلیط</h2><p>مهلت ثبت نام تا فردا</p>'
+                    f'<p>قیمت بلیط {price} تومان</p><h2 id="routes">مسیرها</h2>{notice}'
+                    '<h2 id="contact">تماس</h2><p>تلفن دفتر</p></main>')
+
+        self.site.set("/page", page(150, "<p>مسیر قدیمی</p>"))
+        m = await self.monitor([self.page_watch()])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/page", page(180, ""))
+        await m.check_watch(w)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        text = self.tg.messages[-1]["text"]
+        self.assertIn('📍 <b>بلیط</b> <a href="' + w.url + '#tickets">', text)
+        self.assertIn('📍 <b>مسیرها</b> <a href="' + w.url + '#routes">', text)
+        self.assertNotIn("#contact", text)
+        self.assertIn("<s>150</s> <b><u>180</u></b>", text)
+        self.assertIn("<s>مسیر قدیمی</s>", text)
+
+    async def test_reorder_does_not_queue_an_alert_or_repeat_a_keyword(self):
+        a, b, c, d = [f"اطلاعیه شماره {i} مربوط به ثبت نام" for i in range(4)]
+        self.site.set("/page", page_html([a, b, c, d]))
+        m = await self.monitor([self.page_watch(keywords=[b])])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/page", page_html([b, a, d, c]))
+        self.assertIn("ignored", await m.check_watch(w))
+        self.assertEqual(m.store.recent_events(w.id), [])
+        self.assertEqual(await m.check_watch(w), "no change")
+        self.site.set("/page", page_html([b, a, d, c, "اطلاعیه جدید"]))
+        await m.check_watch(w)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        message = self.tg.messages[-1]["text"]
+        self.assertIn("اطلاعیه جدید", message)
+        self.assertNotIn("🚨", message)
+
     async def test_change_is_reported_with_word_diff_and_escaping(self):
         self.site.set("/page", page_html(["Appointments from 15 October", "Fee: 80 EUR"]))
         m = await self.monitor([self.page_watch(keywords=["appointment"])])
@@ -705,6 +864,20 @@ class AccessTests(EngineTestCase):
 
 
 class ItemsAndFeedTests(EngineTestCase):
+    async def test_feed_uses_the_same_whole_word_rule_for_filter_and_header(self):
+        self.site.set("/feed", rss([("a", "Yesterday")]), ctype="application/rss+xml")
+        m = await self.monitor([{"id": "feed", "type": "feed", "url": self.url("/feed"),
+                                 "keywords": ["available", "visa"], "only_keywords": True,
+                                 "keyword_whole_words": True}])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/feed", rss([("b", "Room unavailable"), ("c", "VISA update")]), ctype="application/rss+xml")
+        await m.check_watch(w)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        text = self.tg.messages[-1]["text"]
+        self.assertIn("VISA update", text)
+        self.assertNotIn("available", text)
+
     async def test_new_list_items_are_reported(self):
         self.site.set("/news", news_html([("/n/1", "First headline here")]))
         m = await self.monitor([{"id": "n", "type": "items", "url": self.url("/news"), "item_selector": "ul.news > li"}])
@@ -840,6 +1013,20 @@ class FallbackProxyTests(EngineTestCase):
 
 
 class CrawlTests(EngineTestCase):
+    async def test_alarm_links_to_the_subpage_that_changed(self):
+        self.site.set("/sec/", section_html(["/sec/a"]))
+        self.site.set("/sec/a", page_html(["Room A is unavailable"]))
+        m = await self.monitor([{"id": "c", "url": self.url("/sec/"), "selector": "#main", "crawl": True,
+                                 "alarm": True, "keywords": ["available"], "keyword_whole_words": True,
+                                 "keyword_new_only": True, "only_keywords": True}])
+        w = m.watches[0]
+        await m.check_watch(w)
+        await m.crawl(w)
+        self.site.set("/sec/a", page_html(["Room A is available"]))
+        with mock.patch.object(m, "_maybe_alarm") as alarm:
+            await m.crawl(w)
+            alarm.assert_called_once_with(w, "Room A is available", ["available"], self.url("/sec/a"))
+
     async def test_new_changed_removed_pages_and_files(self):
         s = self.site
         s.set("/sec/", section_html(["/sec/a", "/sec/b", "/sec/doc.pdf", "/other/x"]))
@@ -995,6 +1182,19 @@ class BotTests(EngineTestCase):
         self.assertTrue(any(method == "answerCallbackQuery" and data.get("show_alert")
                             for method, data in self.tg.calls))
         self.assertEqual(m.store.admin_ids(), [])
+
+    async def test_keyword_options_can_be_switched_without_resetting_the_baseline(self):
+        m, bot = await self.make_bot([self.page_watch(keywords=["visa"])])
+        self.site.set("/page", page_html(["Visa appointment dates"]))
+        await m.check_watch(m.watches[0])
+        key = m.registry.records()[0].key
+        await bot.handle_update(self.press(f"e:{key}"))
+        for label in ("کلمهٔ کامل", "کلیدواژهٔ تازه"):
+            await bot.handle_update(self.press(self.tg.button(label)))
+        w = m.registry.get(key=key).watch
+        self.assertTrue(w.keyword_whole_words)
+        self.assertTrue(w.keyword_new_only)
+        self.assertEqual(await m.check_watch(w), "no change")
 
     async def test_channel_creator_gets_the_panel(self):
         m, bot = await self.make_bot()

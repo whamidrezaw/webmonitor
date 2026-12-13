@@ -105,27 +105,27 @@ def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
 
-def _truncate_utf16(text: str, limit: int) -> str:
-    """Truncate plain text to at most ``limit`` UTF-16 code units without splitting surrogate pairs."""
-    if utf16_len(text) <= limit:
-        return text
+def _truncate_utf16(text: str, limit: int, *, escape_html: bool = False) -> str:
+    """Fit plain text into a UTF-16 budget without splitting characters or HTML entities."""
+    rendered = html.escape(text, quote=False) if escape_html else text
+    if utf16_len(rendered) <= limit:
+        return rendered
     budget = max(0, limit - 1)
     out: list[str] = []
     used = 0
     for ch in text:
-        w = 2 if ord(ch) > 0xFFFF else 1
+        token = html.escape(ch, quote=False) if escape_html else ch
+        w = 2 if ord(ch) > 0xFFFF else len(token)
         if used + w > budget:
             break
-        out.append(ch)
+        out.append(token)
         used += w
     return "".join(out).rstrip() + "…"
 
 
 def _fit(piece: str, limit: int) -> str:
     """Last-resort guard for a block that is too long to fit in one message."""
-    if utf16_len(piece) <= limit:
-        return ensure_balanced_telegram_html(piece)
-    return html.escape(_truncate_utf16(html_to_text(piece), max(1, limit - 100)), quote=False)
+    return _truncate_utf16(html_to_text(piece), limit, escape_html=True)
 
 
 def build_parts(payload: dict, limit: int = TEXT_LIMIT, max_messages: int = MAX_MESSAGES) -> list[tuple[str, object]]:
@@ -135,11 +135,16 @@ def build_parts(payload: dict, limit: int = TEXT_LIMIT, max_messages: int = MAX_
     The result is deterministic, which lets delivery resume after a partial failure.
     """
     cont = payload.get("cont") or ""
-    pieces = [_fit(p, limit) for p in [payload["header"], *(payload.get("blocks") or [])] if p]
     messages: list[str] = []
     current = ""
     truncated = False
-    for piece in pieces:
+    for raw in [payload["header"], *(payload.get("blocks") or [])]:
+        if not raw:
+            continue
+        piece = ensure_balanced_telegram_html(raw)
+        if utf16_len(piece) > limit:
+            piece = _fit(piece, limit)
+            truncated = True
         candidate = f"{current}\n\n{piece}" if current else piece
         if utf16_len(candidate) <= limit:
             current = candidate
@@ -153,12 +158,12 @@ def build_parts(payload: dict, limit: int = TEXT_LIMIT, max_messages: int = MAX_
     if current:
         messages.append(current)
     has_doc = bool(payload.get("doc_title"))
-    if truncated:
+    if truncated and messages:
         note = ("<i>… بقیهٔ موارد در فایل گزارش کامل (پیوست بعدی)</i>" if has_doc
                 else "<i>… بقیهٔ موارد نمایش داده نشد</i>")
         if utf16_len(messages[-1]) + utf16_len(note) + 2 <= limit:
             messages[-1] += "\n\n" + note
-        else:
+        elif utf16_len(note) <= limit:
             messages.append(note)
     parts: list[tuple[str, object]] = [("text", ensure_balanced_telegram_html(m)) for m in messages]
     if has_doc and (truncated or payload.get("attach")):

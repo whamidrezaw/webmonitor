@@ -57,6 +57,20 @@ GOETHE = {
     "keywords": ["قابل رزرو", "جای خالی"],
     "filter_field": "locationName",
 }
+
+
+def goethe_seat_opened(before: str, after: str) -> bool:
+    """Confirm a closed-to-bookable transition in two rows of the Goethe preset."""
+    # The template ends with availability and price. Only compare the same
+    # location, date and format, and never infer availability from a price edit.
+    old, new = before.rsplit(" · ", 2), after.rsplit(" · ", 2)
+    if len(old) != 3 or len(new) != 3 or old[0] != new[0]:
+        return False
+    labels = GOETHE["labels"]["availability"]
+    closed = old[1] in (labels["2"], labels["12"]) or old[1].startswith(labels["11"].split("{")[0])
+    return closed and new[1] in (labels["1"], labels["3"], labels["4"])
+
+
 _JS_APP = re.compile(r"<template[\s>]|\sv-(if|for|bind)=|\sng-app|data-reactroot|__NEXT_DATA__|"
                      r"<div id=\"(app|root)\">\s*</div>", re.I)
 
