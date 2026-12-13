@@ -103,10 +103,48 @@ def _meaningful(line: str) -> bool:
     return sum(ch.isalpha() for ch in line) >= 4
 
 
+def _section_indices(lines: list[str], headings: list[str], shared: set[str]) -> dict[str, list[int]]:
+    """Keep unmatched titles together so a rename does not repeat unchanged rows."""
+    groups: dict[str, list[int]] = {}
+    for i in range(len(lines)):
+        heading = _at(headings, i)
+        groups.setdefault(heading if heading in shared else "", []).append(i)
+    return groups
+
+
 def diff_lines(old: list[str], new: list[str], ignore_reorder: bool = True,
                new_headings: list[str] | None = None,
                new_anchors: list[str] | None = None,
                old_headings: list[str] | None = None) -> list[Hunk]:
+    # Match repeated values within their own sections. A status moving from
+    # Tehran to Shiraz matters even when the page-wide counts stay the same.
+    if ignore_reorder and old_headings and new_headings:
+        shared = set(old_headings).intersection(new_headings) - {""}
+        if len(shared) >= 2:
+            before = _section_indices(old, old_headings, shared)
+            after = _section_indices(new, new_headings, shared)
+            changes = []
+            for heading in dict.fromkeys([*after, *before]):
+                left, right = before.get(heading, []), after.get(heading, [])
+                changes.extend(_diff_group(
+                    [old[i] for i in left], [new[j] for j in right], True,
+                    [_at(new_headings, j) for j in right], [_at(new_anchors, j) for j in right],
+                    [_at(old_headings, i) for i in left],
+                ))
+            return changes
+    return _diff_group(old, new, ignore_reorder, new_headings, new_anchors, old_headings)
+
+
+def _diff_group(old: list[str], new: list[str], ignore_reorder: bool,
+                new_headings: list[str] | None, new_anchors: list[str] | None,
+                old_headings: list[str] | None) -> list[Hunk]:
+    if old == new:
+        return []
+    # A heading followed by a single value identifies the field even when
+    # its old and new values share no words (e.g. "open" -> "closed").
+    if (len(old) == len(new) == 2 and old[0] == new[0] == _at(old_headings, 1) == _at(new_headings, 1)
+            and len(old[1].split()) == len(new[1].split()) == 1):
+        return [Hunk("modify", old[1], new[1], new[0], _at(new_anchors, 1))]
     removed = added = None
     if ignore_reorder:
         # Reserve exact matches before pairing similar lines. Otherwise two moved
@@ -298,7 +336,7 @@ def _sections(hunks: list[Hunk], full: bool, show_context: bool, style: str = "i
     groups: list[tuple[str, list[str], str]] = []
     for h in hunks:
         ctx = h.context if show_context else ""
-        if not groups or (ctx and ctx != groups[-1][0]):
+        if not groups or ctx != groups[-1][0]:
             groups.append((ctx, [], ""))
         if not groups[-1][2] and h.anchor:
             groups[-1] = (groups[-1][0], groups[-1][1], h.anchor)
@@ -650,8 +688,25 @@ def _drift_lines(drift: Drift) -> list[str]:
             "اگر این صفحه فهرست یا جدول تاریخ‌هاست، طبیعی است."]
 
 
-def matching_changes(watch, hunks: list[Hunk], links_added: list):
-    """Yield the actual line or link label behind each keyword alert."""
+@dataclass
+class KeywordMatch:
+    text: str
+    terms: list[str]
+    anchor: str = ""
+    removed: bool = False
+    context: str = ""
+
+    def alarm_detail(self) -> str:
+        detail = self.text
+        if self.removed:
+            detail = f"حذف «{'، '.join(self.terms)}» از سطر یا لینک قبلی — {detail}"
+        if self.context and self.context != self.text:
+            detail = f"{truncate(self.context, 90)}\n{detail}"
+        return detail
+
+
+def matching_changes(watch, hunks: list[Hunk], links_added: list, links_removed=()):
+    """Prefer current matches for alarms. Report losses only when explicitly enabled."""
     if not watch.keywords:
         return
     matcher = KeywordMatcher.for_watch(watch)
@@ -659,11 +714,26 @@ def matching_changes(watch, hunks: list[Hunk], links_added: list):
         if h.kind in ("add", "modify"):
             hits = matcher.find(h.new, previous=h.old)
             if hits:
-                yield h.new, hits
+                yield KeywordMatch(h.new, hits, h.anchor, context=h.context)
     for text, _ in links_added:
         hits = matcher.find(text)
         if hits:
-            yield text, hits
+            yield KeywordMatch(text, hits)
+    if not getattr(watch, "keyword_on_remove", False):
+        return
+    for h in hunks:
+        if not h.old:
+            continue
+        previous = matcher.find(h.old)
+        if previous:
+            present = set(matcher.find(h.new)) if h.new else set()
+            lost = [kw for kw in previous if kw not in present]
+            if lost:
+                yield KeywordMatch(h.old, lost, h.anchor, removed=True, context=h.context)
+    for text, _ in links_removed:
+        hits = matcher.find(text)
+        if hits:
+            yield KeywordMatch(text, hits, removed=True)
 
 
 def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_removed: list,
@@ -672,8 +742,12 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
     """Payload, one-line summary and keyword hits for a content change."""
     style = style or getattr(watch, "report_style", "inline")
     counts = Counter(h.kind for h in hunks)
-    matched = {kw for _, terms in matching_changes(watch, hunks, links_added) for kw in terms}
-    hits = [kw for kw in watch.keywords if kw in matched]
+    matched, lost = set(), set()
+    match_anchor = ""
+    for match in matching_changes(watch, hunks, links_added, links_removed):
+        (lost if match.removed else matched).update(match.terms)
+        match_anchor = match_anchor or match.anchor
+    hits = [kw for kw in watch.keywords if kw in matched or kw in lost]
     stats = []
     if counts["add"]:
         stats.append(f"🟢 {fa_digits(counts['add'])} جدید")
@@ -689,7 +763,7 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
     is_json = getattr(watch, "type", "page") == "json"
     shown_url = watch.page_url if is_json else url
     lines = []
-    if is_json and hits and "{availability}" in getattr(watch, "json_template", ""):
+    if is_json and matched and "{availability}" in getattr(watch, "json_template", ""):
         from .analyzer import GOETHE, goethe_seat_opened
 
         if watch.json_template == GOETHE["template"] and any(
@@ -728,10 +802,13 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
         lines.append("⚠️ <b>لینک مهم حذف شد:</b>")
         for text, _ in important_removed:
             lines.append(f"   🔗 <s>{esc(truncate(text, 80))}</s>")
-    lines.append(_keywords_line(hits))
+    lines.append(_keywords_line([kw for kw in hits if kw in matched]))
+    if lost:
+        terms = "، ".join(kw for kw in hits if kw in lost)
+        lines.append(f"🔻 <b>کلیدواژهٔ حذف‌شده از سطر یا لینک:</b> {esc(terms)}")
     # Sprint 4.1: direct jump link to the part of the page where the change is.
     if shown_url and shown_url.startswith(("http://", "https://")) and not is_json:
-        jump_anchor = next((h.anchor for h in hunks if h.anchor), "")
+        jump_anchor = match_anchor or next((h.anchor for h in hunks if h.anchor), "")
         if jump_anchor:
             from urllib.parse import urlsplit, urlunsplit
             parts = urlsplit(shown_url)

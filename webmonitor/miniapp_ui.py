@@ -1330,6 +1330,7 @@ function renderSiteProfile() {
       </div>
       ${switchRow("sw-wholekw", "تطبیق کلمهٔ کامل", "مثلاً «موجود» در «ناموجود» تطبیق ندارد", s.keyword_whole_words, "toggleSiteField", "keyword_whole_words", !s.keyword_whole_words)}
       ${s.type === "page" || s.type === "json" ? switchRow("sw-newkw", "فقط کلیدواژهٔ تازه", "در سطر ویرایش‌شده، فقط عبارتی اولویت می‌گیرد که قبلاً در همان سطر نبود", s.keyword_new_only, "toggleSiteField", "keyword_new_only", !s.keyword_new_only) : ""}
+      ${s.type === "page" || s.type === "json" ? switchRow("sw-removekw", "هشدار حذف کلیدواژه", "حذف عبارت از یک سطر یا حذف لینک حاوی آن هم هشدار می‌دهد، حتی اگر عبارت جای دیگری باقی بماند", s.keyword_on_remove, "toggleSiteField", "keyword_on_remove", !s.keyword_on_remove) : ""}
       ${switchRow("sw-onlykw", "🎯 فقط تغییرهای دارای کلمهٔ کلیدی", "بقیهٔ تغییرها ثبت می‌شوند ولی پیام نمی‌فرستند", s.only_keywords, "toggleOnlyKeywords", !s.only_keywords)}
       ${switchRow("sw-alarm", "⏰ حالت بیدارباش", "تکرار هشدار تا وقتی «دیدم» را بزنید", s.alarm, "toggleSiteField", "alarm", !s.alarm)}
       ${switchRow("sw-silent", "🔕 ارسال بی‌صدا", "بدون صدای اعلان (مگر کلمهٔ کلیدی داشته باشد)", s.silent, "toggleSiteField", "silent", !s.silent)}

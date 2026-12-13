@@ -11,8 +11,6 @@ import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
-os.environ.setdefault("WEBMONITOR_SKIP_BROWSER", "1")
-
 from webmonitor.config import load_config  # noqa: E402
 from webmonitor.engine import Monitor  # noqa: E402
 from webmonitor.miniapp import miniapp_secret  # noqa: E402

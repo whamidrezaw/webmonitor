@@ -132,7 +132,7 @@ class MiniAppCase(unittest.IsolatedAsyncioTestCase):
 
 class ApiTests(MiniAppCase):
     async def test_keyword_options_round_trip_and_reject_invalid_values(self):
-        opts = {"keyword_whole_words": True, "keyword_new_only": True}
+        opts = {"keyword_whole_words": True, "keyword_new_only": True, "keyword_on_remove": True}
         with mock.patch("webmonitor.miniapp.netguard.is_public_host", new=mock.AsyncMock(return_value=True)):
             status, data = await self.post("/api/app/add", {
                 "url": "https://example.org/news", "keywords": ["موجود"], **opts,
@@ -147,6 +147,7 @@ class ApiTests(MiniAppCase):
         site = (await self.get(path))[1]["site"]
         self.assertFalse(site["keyword_whole_words"])
         self.assertFalse(site["keyword_new_only"])
+        self.assertFalse(site["keyword_on_remove"])
         self.assertEqual(site["keywords"], ["موجود"])
 
     async def test_the_page_comes_from_the_ui_module(self):
@@ -474,7 +475,7 @@ class SiteScreenTests(BrowserCase):
         pg = await self.open_site("سفارت آلمان")
         await pg.click("#tab-btn-settings")
         await pg.fill("#edit-kw", "موجود، ثبت‌نام")
-        for name in ("sw-wholekw", "sw-newkw"):
+        for name in ("sw-wholekw", "sw-newkw", "sw-removekw"):
             switch = pg.locator(f'button[aria-labelledby="{name}-l"]')
             self.assertEqual(await switch.get_attribute("aria-checked"), "false")
             await switch.click()
@@ -483,6 +484,7 @@ class SiteScreenTests(BrowserCase):
         w = self.monitor.watch("embassy")
         self.assertTrue(w.keyword_whole_words)
         self.assertTrue(w.keyword_new_only)
+        self.assertTrue(w.keyword_on_remove)
         self.assertEqual(self.errors, [])
 
     async def test_all_four_tabs_are_visible_and_work_with_the_keyboard(self):

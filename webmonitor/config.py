@@ -180,6 +180,7 @@ class Watch:
     only_keywords: bool = False
     keyword_whole_words: bool = False
     keyword_new_only: bool = False
+    keyword_on_remove: bool = False
     track_links: bool = False
     ignore_reorder: bool = True
     interval_seconds: float = 120
@@ -440,6 +441,7 @@ _WATCH_SPEC = {
     "only_keywords": (bool, False),
     "keyword_whole_words": (bool, False),
     "keyword_new_only": (bool, False),
+    "keyword_on_remove": (bool, False),
     "track_links": (bool, False),
     "ignore_reorder": (bool, True),
     "interval_seconds": (float, 120.0),

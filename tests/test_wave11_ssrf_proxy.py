@@ -2,15 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import socket
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-
-os.environ.setdefault("WEBMONITOR_SKIP_BROWSER", "1")
 
 from webmonitor import netguard  # noqa: E402
 from webmonitor.config import ConfigError, Proxy, Watch, load_config  # noqa: E402

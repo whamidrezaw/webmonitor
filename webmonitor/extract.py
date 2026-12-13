@@ -168,7 +168,10 @@ class Snapshot:
 
     @property
     def digest(self) -> str:
-        return sha256_text(json.dumps([self.lines, self.links], ensure_ascii=False))
+        content = [self.lines, self.links]
+        if len(set(self.headings) - {""}) >= 2:
+            content.append(self.headings)
+        return sha256_text(json.dumps(content, ensure_ascii=False))
 
     @property
     def text_length(self) -> int:
@@ -855,7 +858,7 @@ def json_snapshot(data, records_path: str = "", template: str = "", labels: dict
         if template:
             line = render_record(record, template, labels or {})
         elif isinstance(record, dict):
-            line = " · ".join(f"{key}: {json_text(value)}" for key, value in record.items()
+            line = " · ".join(f"{key}: {json_text(value)}" for key, value in sorted(record.items())
                               if not isinstance(value, (dict, list)))
         else:
             line = json_text(record)

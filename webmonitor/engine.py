@@ -119,6 +119,8 @@ def watch_fingerprint(w) -> str:
              [p.pattern for p in w.ignore_patterns], w.track_links, w.crawl.selector if w.crawl else ""]
     if w.type == "json":
         parts += [w.json_records, w.json_template, w.json_labels, w.json_filter]
+        if not w.json_template:
+            parts.append("sorted-fields-v1")  # old untemplated rows used server key order
     return sha256_text(json.dumps(parts, ensure_ascii=False, sort_keys=True))[:16]
 
 
@@ -1617,7 +1619,9 @@ class Monitor:
         if status == "pending":
             detail = next((h.new for h in hunks if h.new), summary)
             if w.alarm and hits:
-                detail = next((text for text, _ in report.matching_changes(w, hunks, added)), detail)
+                match = next(report.matching_changes(w, hunks, added, removed), None)
+                if match:
+                    detail = match.alarm_detail()
             is_root = url == self._root(w)
             self._maybe_alarm(w, detail, hits, w.page_url if is_root else url)
             if is_root:

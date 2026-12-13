@@ -280,6 +280,55 @@ class ExtractTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_equal_titles_share_rows_and_anchor_changes_do_not_trigger_alerts(self):
+        from webmonitor.extract import Snapshot
+
+        headings = ["شرق", "شرق", "غرب", "غرب", "شرق", "شرق"]
+        rows = ["شرق", "اول", "غرب", "وسط", "شرق", "آخر"]
+        before = Snapshot(rows, headings=headings, anchors=["link"] * 6)
+        self.assertEqual(before.digest, Snapshot(rows, headings=headings).digest)
+        moved = rows.copy()
+        moved[1], moved[5] = moved[5], moved[1]
+        self.assertEqual(report.diff_lines(rows, moved, old_headings=headings, new_headings=headings), [])
+        self.assertTrue(report.diff_lines(rows, moved, False, old_headings=headings, new_headings=headings))
+        reassigned = headings.copy()
+        reassigned[1] = "غرب"
+        self.assertNotEqual(before.digest, Snapshot(rows, headings=reassigned).digest)
+        self.assertTrue(report.diff_lines(rows, rows, old_headings=headings, new_headings=reassigned))
+
+    def test_section_reorder_is_quiet_but_swapping_values_is_not(self):
+        old = ["تهران", "وضعیت موجود", "شیراز", "وضعیت ناموجود"]
+        headings = ["تهران"] * 2 + ["شیراز"] * 2
+        order = [2, 3, 0, 1]
+        self.assertEqual(report.diff_lines(old, [old[i] for i in order],
+                         old_headings=headings, new_headings=[headings[i] for i in order]), [])
+        new = [old[2], old[1], old[0], old[3]]
+        hunks = report.diff_lines(old, new, old_headings=headings, new_headings=[headings[i] for i in order],
+                                  new_anchors=["sh", "sh", "th", "th"])
+        self.assertEqual(hunks, [report.Hunk("modify", old[3], old[1], "شیراز", "sh"),
+                                 report.Hunk("modify", old[1], old[3], "تهران", "th")])
+
+    def test_renamed_section_and_legacy_snapshot_do_not_repeat_unchanged_content(self):
+        old = ["A", "first", "B", "second", "C", "last"]
+        new = [*old[:-2], "D", "last"]
+        for previous in ([], ["A", "A", "B", "B", "C", "C"]):
+            hunks = report.diff_lines(old, new, old_headings=previous,
+                                      new_headings=["A", "A", "B", "B", "D", "D"])
+            self.assertEqual([(h.old, h.new) for h in hunks], [("C", ""), ("", "D")])
+
+    def test_removed_keyword_alerts_are_opt_in_and_distinguish_unchanged_terms(self):
+        from webmonitor.config import parse_watch
+
+        opts = dict(id="prices", url=BASE, keywords=["موجود", "کالا", "ثبت نام"],
+                    keyword_whole_words=True, keyword_new_only=True, silent=True)
+        hunks = [report.Hunk("modify", "کالا موجود است", "کالا ناموجود است")]
+        for enabled in (False, True):
+            w = parse_watch(dict(opts, keyword_on_remove=True) if enabled else opts)
+            payload, _, hits = report.change_event(w, BASE, hunks, [], [("ثبت‌نام", BASE)], 0, load_timezone("UTC"))
+            self.assertEqual(hits, ["موجود", "ثبت نام"] if enabled else [])
+            self.assertEqual(payload["silent"], not enabled)
+            self.assertEqual("کلیدواژهٔ حذف‌شده" in payload["header"], enabled)
+
     def test_price_or_unrelated_keyword_does_not_announce_free_seats(self):
         from webmonitor.analyzer import GOETHE
         from webmonitor.config import parse_watch
@@ -602,6 +651,57 @@ class EngineTestCase(unittest.IsolatedAsyncioTestCase):
 
 
 class PageFlowTests(EngineTestCase):
+    async def test_opposite_changes_between_cities_deliver_the_right_keyword_alert(self):
+        def cities(a, b):
+            return (f'<main id="main"><h2 id="tehran">تهران</h2><p>{a}</p>'
+                    f'<h2 id="shiraz">شیراز</h2><p>{b}</p></main>')
+
+        self.site.set("/page", cities("موجود", "ناموجود"))
+        m = await self.monitor([self.page_watch(keywords=["موجود"], only_keywords=True, alarm=True,
+                                                keyword_whole_words=True, keyword_new_only=True)])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/page", cities("ناموجود", "موجود"))
+        with mock.patch.object(m, "_maybe_alarm") as alarm:
+            await m.check_watch(w)
+            alarm.assert_called_once_with(w, "شیراز\nموجود", ["موجود"], w.page_url)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        text = self.tg.messages[-1]["text"]
+        self.assertIn("🚨", text)
+        self.assertIn('href="' + w.url + '#shiraz">پرش', text)
+        self.assertIn("۲ ویرایش", text)
+        self.assertIn("<s>ناموجود</s> <b><u>موجود</u></b>", text)
+        self.assertIn('📍 <b>شیراز</b> <a href="' + w.url + '#shiraz">', text)
+        self.assertEqual(await m.check_watch(w), "no change")
+
+    async def test_only_keywords_delivers_removal_and_alarm_names_the_deleted_line(self):
+        self.site.set("/page", page_html(["Contact us", "Registration open"]))
+        m = await self.monitor([self.page_watch(keywords=["open"], only_keywords=True, alarm=True,
+                                                keyword_on_remove=True)])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/page", page_html(["Contact us"]))
+        with mock.patch.object(m, "_maybe_alarm") as alarm:
+            await m.check_watch(w)
+            alarm.assert_called_once_with(w, "Contact us\nحذف «open» از سطر یا لینک قبلی — Registration open",
+                                          ["open"], w.page_url)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        self.assertIn("کلیدواژهٔ حذف‌شده", self.tg.messages[-1]["text"])
+
+    async def test_json_key_reorder_is_quiet_then_loss_of_keyword_notifies(self):
+        m = await self.monitor([self.page_watch(type="json", keywords=["available"], keyword_whole_words=True,
+                                                keyword_on_remove=True, keyword_new_only=True, only_keywords=True)])
+        w = m.watches[0]
+        self.site.set("/page", '{"status":"available","city":"Berlin"}', ctype="application/json")
+        self.assertIn("baseline", await m.check_watch(w))
+        self.site.set("/page", '{"city":"Berlin","status":"available"}', ctype="application/json")
+        self.assertEqual(await m.check_watch(w), "no change")
+        self.assertEqual(m.store.recent_events(w.id), [])
+        self.site.set("/page", '{"status":"unavailable","city":"Berlin"}', ctype="application/json")
+        self.assertIn("CHANGE", await m.check_watch(w))
+        self.assertEqual(await m.dispatch_pending(), 1)
+        self.assertIn("کلیدواژهٔ حذف‌شده", self.tg.messages[-1]["text"])
+
     async def test_keyword_controls_filter_unrelated_edits_and_point_to_the_right_alarm_line(self):
         self.site.set("/page", page_html(["Room A is available for 100", "Room B is unavailable for 100"]))
         m = await self.monitor([self.page_watch(keywords=["available"], only_keywords=True, alarm=True,
@@ -628,6 +728,20 @@ class PageFlowTests(EngineTestCase):
         with mock.patch.object(m, "_maybe_alarm") as alarm:
             await m.check_watch(w)
             alarm.assert_called_once_with(w, "New guide", ["guide"], w.page_url)
+
+    async def test_removed_link_alert_uses_the_label_even_when_text_is_unchanged(self):
+        self.site.set("/page", '<main id="main"><p>Contacts</p><a href="/guide" aria-label="A &amp; B"></a></main>')
+        m = await self.monitor([self.page_watch(keywords=["A & B"], only_keywords=True,
+                                                track_links=True, keyword_on_remove=True)])
+        w = m.watches[0]
+        await m.check_watch(w)
+        self.site.set("/page", '<main id="main"><p>Contacts</p></main>')
+        await m.check_watch(w)
+        self.assertEqual(await m.dispatch_pending(), 1)
+        text = self.tg.messages[-1]["text"]
+        self.assertIn("کلیدواژهٔ حذف‌شده", text)
+        self.assertIn("A &amp; B", text)
+        self.assertNotIn("A & B", text)
 
     async def test_report_links_an_edit_and_a_deletion_to_their_actual_sections(self):
         def page(price, notice):
@@ -1081,6 +1195,13 @@ def goethe_page(api_path: str = "/rest/examfinderv3/exams/institute/") -> str:
 
 
 class JsonAndGoetheTests(unittest.TestCase):
+    def test_default_json_field_order_is_stable_and_values_still_matter(self):
+        from webmonitor.extract import json_snapshot
+        first = json_snapshot({"city": "شیراز", "available": True})
+        second = json_snapshot({"available": True, "city": "شیراز"})
+        self.assertEqual(first.digest, second.digest)
+        self.assertNotEqual(first.digest, json_snapshot({"city": "شیراز", "available": False}).digest)
+
     def test_json_snapshot_renders_goethe_records(self):
         from webmonitor.analyzer import GOETHE
         from webmonitor.extract import json_snapshot
@@ -1189,11 +1310,12 @@ class BotTests(EngineTestCase):
         await m.check_watch(m.watches[0])
         key = m.registry.records()[0].key
         await bot.handle_update(self.press(f"e:{key}"))
-        for label in ("کلمهٔ کامل", "کلیدواژهٔ تازه"):
+        for label in ("کلمهٔ کامل", "کلیدواژهٔ تازه", "هشدار حذف کلیدواژه"):
             await bot.handle_update(self.press(self.tg.button(label)))
         w = m.registry.get(key=key).watch
         self.assertTrue(w.keyword_whole_words)
         self.assertTrue(w.keyword_new_only)
+        self.assertTrue(w.keyword_on_remove)
         self.assertEqual(await m.check_watch(w), "no change")
 
     async def test_channel_creator_gets_the_panel(self):

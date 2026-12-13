@@ -1446,6 +1446,7 @@ class AdminBot:
         lines.append(f"🔑 کلمات کلیدی: {esc(truncate(keywords, 200))}"
                      + (" · کلمهٔ کامل" if w.keyword_whole_words else "")
                      + (" · فقط کلیدواژهٔ تازه" if w.keyword_new_only and w.type in ("page", "json") else "")
+                     + (" · هشدار حذف کلیدواژه" if w.keyword_on_remove and w.type in ("page", "json") else "")
                      + (" · فقط همین‌ها ارسال می‌شود" if w.only_keywords else ""))
         if w.alarm:
             lines.append("⏰ بیدارباش: روشن — " + ("فقط تغییرات دارای کلمهٔ کلیدی" if w.keywords else "برای هر تغییر"))
@@ -1753,6 +1754,7 @@ class AdminBot:
         rows.append([(f"کلمهٔ کامل: {onoff(w.keyword_whole_words)}", f"eb:{key}:wholekw")])
         if w.type in ("page", "json"):
             rows[-1].append((f"کلیدواژهٔ تازه: {onoff(w.keyword_new_only)}", f"eb:{key}:newkw"))
+            rows.append([(f"هشدار حذف کلیدواژه: {onoff(w.keyword_on_remove)}", f"eb:{key}:removekw")])
         # Sprint 2.2: screenshot / notify settings
         nm = getattr(w, "notify_mode", "text")
         nm_label = {"text": "فقط متن", "screenshot": "فقط عکس", "both": "متن + عکس"}.get(nm, nm)
@@ -1852,6 +1854,8 @@ class AdminBot:
             spec["keyword_whole_words"] = not w.keyword_whole_words
         elif flag == "newkw" and w.type in ("page", "json"):
             spec["keyword_new_only"] = not w.keyword_new_only
+        elif flag == "removekw" and w.type in ("page", "json"):
+            spec["keyword_on_remove"] = not w.keyword_on_remove
         elif flag == "onlykw":
             if not w.keywords and not w.only_keywords:
                 await ctx.ack("اول «کلمات کلیدی» را تعیین کنید.", alert=True)
@@ -1864,6 +1868,8 @@ class AdminBot:
                 await ctx.ack("کلمه باید مستقل باشد. مثلاً «موجود» در «ناموجود» تطبیق ندارد.", alert=True)
             if flag == "newkw" and spec["keyword_new_only"]:
                 await ctx.ack("در سطر ویرایش‌شده، فقط کلیدواژه‌ای اولویت می‌گیرد که قبلاً در همان سطر نبود.", alert=True)
+            if flag == "removekw" and spec["keyword_on_remove"]:
+                await ctx.ack("حذف کلیدواژه از یک سطر یا حذف لینک حاوی آن هم هشدار می‌دهد، حتی اگر در جای دیگری باقی بماند.", alert=True)
             if flag == "crawl" and spec.get("crawl"):
                 await ctx.ack("🕸 خزش روشن شد؛ اولین خزش (بدون پیام) تا یک دقیقهٔ دیگر انجام می‌شود.", alert=True)
             if flag == "alarm" and spec.get("alarm"):

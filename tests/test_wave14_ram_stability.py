@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-
-os.environ.setdefault("WEBMONITOR_SKIP_BROWSER", "1")
 
 from webmonitor.bot import AdminBot  # noqa: E402
 from webmonitor.challenge import MAX_CONCURRENT_SESSIONS, MAX_SESSIONS_PER_OWNER, ChallengeManager  # noqa: E402

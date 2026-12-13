@@ -4,14 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-
-os.environ.setdefault("WEBMONITOR_SKIP_BROWSER", "1")
 
 from aiohttp.test_utils import make_mocked_request
 

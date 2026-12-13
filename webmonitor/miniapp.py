@@ -765,6 +765,7 @@ class MiniApp:
             "only_keywords": bool(w.only_keywords) if w else False,
             "keyword_whole_words": w.keyword_whole_words if w else False,
             "keyword_new_only": w.keyword_new_only if w else False,
+            "keyword_on_remove": w.keyword_on_remove if w else False,
             "track_links": bool(w.track_links) if w else True,
             "silent": bool(w.silent) if w else False,
             "alarm": bool(w.alarm) if w else False,
@@ -1323,7 +1324,7 @@ class MiniApp:
         allowed = {
             "name", "url", "type", "engine", "interval_seconds",
             "enabled", "silent", "alarm", "only_keywords", "track_links",
-            "keyword_whole_words", "keyword_new_only",
+            "keyword_whole_words", "keyword_new_only", "keyword_on_remove",
             "ignore_reorder", "report_style", "ai_auto_curate", "notify_mode", "keywords",
         }
         for k, v in data.items():
@@ -1711,7 +1712,7 @@ class MiniApp:
             spec["keywords"] = [k.strip() for k in kws.replace("،", ",").split(",") if k.strip()]
         if data.get("only_keywords") and spec.get("keywords"):
             spec["only_keywords"] = True
-        for field in ("keyword_whole_words", "keyword_new_only"):
+        for field in ("keyword_whole_words", "keyword_new_only", "keyword_on_remove"):
             if field in data:
                 spec[field] = data[field]  # parse_watch validates strict booleans
         if str(data.get("notify_mode") or "") in ("text", "screenshot", "both"):
