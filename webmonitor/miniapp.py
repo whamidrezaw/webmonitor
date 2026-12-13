@@ -23,8 +23,9 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import time
-from collections import Counter, OrderedDict, deque
+from collections import Counter, OrderedDict
 from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import web
@@ -53,7 +54,7 @@ from .tenants import (
     USER_SCOPED_SETTINGS, effective_subpage_cap, enforce_watch_limits, generate_invite_code,
     validate_tenant_proxy, verify_and_bind_channel,
 )
-from .util import esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
+from .util import SlidingRateLimiter, esc, fa_datetime, fa_digits, format_short, format_ts, human_duration, truncate
 
 log = logging.getLogger("webmonitor")
 
@@ -245,45 +246,21 @@ def validate_init_data(init_data: str, bot_token: str, max_age: int = 86400,
         return None
 
 
-class _RateLimiter:
-    """Bounded in-memory sliding-window rate limiter (O(1) key eviction to protect 1536M VPS)."""
-
-    def __init__(self, max_keys: int = 2048):
-        self.max_keys = max(16, int(max_keys))
-        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
-
-    def check(self, key: str, limit: int, window_s: float, *, consume: bool = True, now: float | None = None) -> bool:
-        cur = time.monotonic() if now is None else now
-        cutoff = cur - window_s
-        bucket = self._buckets.get(key)
-        if bucket is not None:
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-            if not bucket:
-                self._buckets.pop(key, None)
-                bucket = None
-        if bucket is not None and len(bucket) >= limit:
-            self._buckets.move_to_end(key)
-            return False
-        if consume:
-            if bucket is None:
-                bucket = deque()
-                self._buckets[key] = bucket
-            bucket.append(cur)
-            self._buckets.move_to_end(key)
-            while len(self._buckets) > self.max_keys:
-                self._buckets.popitem(last=False)
-        return True
+_RateLimiter = SlidingRateLimiter
 
 
 class MiniApp:
     """Serves the Telegram Mini App UI and JSON API on the ChallengeManager aiohttp server."""
 
     CHECK_SYNC_WAIT_S: float = 15.0
+    LAST_SEEN_DEBOUNCE_S: float = 60.0
+    _LAST_SEEN_CACHE_MAX: int = 512
 
     def __init__(self, monitor):
         self.m = monitor
         self._bg_checks: set[asyncio.Task] = set()
+        self._last_seen_tasks: set[asyncio.Task] = set()
+        self._last_seen_cache: OrderedDict[str, float] = OrderedDict()
         self._auth_fail_limiter = _RateLimiter()
         self._invite_limiter = _RateLimiter()
         self._heavy_limiter = _RateLimiter()
@@ -426,12 +403,54 @@ class MiniApp:
             name = " ".join(filter(None, [user_dict.get("first_name"), user_dict.get("last_name")])) or str(user_dict.get("username") or "")
             username = str(user_dict.get("username") or "").strip()
         if row is not None:
-            updated = self.m.store.update_user(
-                uid, username=username or row["username"], name=name or row["name"], last_seen=time.time()
-            )
-            actor = TenantUser.from_row(updated or row)
-            if actor.is_superadmin and actor.is_active and uid.isdigit():
-                self.m.store.touch_admin(uid, actor.name or uid)
+            now = time.time()
+            cur_username = row["username"] or ""
+            cur_name = row["name"] or ""
+            new_username = username or cur_username
+            new_name = name or cur_name
+            identity_changed = (new_username != cur_username) or (new_name != cur_name)
+            cached_ts = self._last_seen_cache.get(uid)
+            if cached_ts is None:
+                row_last_seen = float(row["last_seen"] or 0.0)
+                if row_last_seen > 0.0 and (now - row_last_seen) < self.LAST_SEEN_DEBOUNCE_S:
+                    cached_ts = row_last_seen
+                    self._last_seen_cache[uid] = cached_ts
+                    self._last_seen_cache.move_to_end(uid)
+                    while len(self._last_seen_cache) > self._LAST_SEEN_CACHE_MAX:
+                        self._last_seen_cache.popitem(last=False)
+            seen_stale = cached_ts is None or (now - cached_ts) >= self.LAST_SEEN_DEBOUNCE_S
+            actor = TenantUser.from_row(row)
+            if identity_changed or seen_stale:
+                self._last_seen_cache[uid] = now
+                self._last_seen_cache.move_to_end(uid)
+                while len(self._last_seen_cache) > self._LAST_SEEN_CACHE_MAX:
+                    self._last_seen_cache.popitem(last=False)
+                touch_super = actor.is_superadmin and actor.is_active and uid.isdigit()
+                actor_name = new_name or actor.name or uid
+                updated_row = dict(row)
+                updated_row["username"] = new_username
+                updated_row["name"] = new_name
+                updated_row["last_seen"] = now
+                actor = TenantUser.from_row(updated_row)
+
+                def _persist_identity() -> None:
+                    try:
+                        self.m.store.update_user(
+                            uid, username=new_username, name=new_name, last_seen=now
+                        )
+                        if touch_super:
+                            self.m.store.touch_admin(uid, actor_name)
+                    except sqlite3.ProgrammingError:
+                        pass
+
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    _persist_identity()
+                else:
+                    task = loop.create_task(asyncio.to_thread(_persist_identity))
+                    self._last_seen_tasks.add(task)
+                    task.add_done_callback(self._last_seen_tasks.discard)
             return actor
         if self._is_legacy_admin_id(uid):
             was_empty = self.m.store.user_count() == 0

@@ -6,7 +6,9 @@ import hashlib
 import html
 import logging
 import re
+import time
 import unicodedata
+from collections import OrderedDict, deque
 from datetime import datetime, tzinfo
 
 log = logging.getLogger("webmonitor")
@@ -168,3 +170,34 @@ def first_line(text: object, limit: int = 300) -> str:
         if line:
             return truncate(line, limit)
     return type(text).__name__ if isinstance(text, BaseException) else ""
+
+
+class SlidingRateLimiter:
+    """Bounded in-memory sliding-window rate limiter (O(1) key eviction to protect 1536M VPS)."""
+
+    def __init__(self, max_keys: int = 2048):
+        self.max_keys = max(16, int(max_keys))
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
+
+    def check(self, key: str, limit: int, window_s: float, *, consume: bool = True, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        cutoff = cur - window_s
+        bucket = self._buckets.get(key)
+        if bucket is not None:
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+            if not bucket:
+                self._buckets.pop(key, None)
+                bucket = None
+        if bucket is not None and len(bucket) >= limit:
+            self._buckets.move_to_end(key)
+            return False
+        if consume:
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+            bucket.append(cur)
+            self._buckets.move_to_end(key)
+            while len(self._buckets) > self.max_keys:
+                self._buckets.popitem(last=False)
+        return True

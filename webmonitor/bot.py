@@ -46,7 +46,8 @@ from .tenants import (
     validate_tenant_proxy, verify_and_bind_channel,
 )
 from .util import (
-    esc, esc_attr, fa_datetime, fa_digits, fa_elapsed, fa_number, format_short, format_ts, human_duration, truncate,
+    SlidingRateLimiter, esc, esc_attr, fa_datetime, fa_digits, fa_elapsed, fa_number, format_short, format_ts,
+    human_duration, truncate,
 )
 
 log = logging.getLogger("webmonitor")
@@ -316,6 +317,7 @@ class AdminBot:
         self._admin_cache: dict[str, tuple[bool, float]] = {}
         self._denied: dict[str, float] = {}
         self._tasks: set[asyncio.Task] = set()
+        self._ai_limiter = SlidingRateLimiter()
         self._keyboard_actions = {
             BTN_SITES: lambda chat, uid: self.show_list(chat),
             BTN_ADD: lambda chat, uid: self.ask_url(chat, uid),
@@ -3869,6 +3871,12 @@ class AdminBot:
         http_sess = getattr(getattr(self.m, "http", None), "_session", None)
 
         if action in ("aie", "ais"):
+            if not self._ai_limiter.check(f"ai:{owner}", 15, 60.0):
+                await ctx.ack(
+                    "⏳ تعداد درخواست‌های هوش مصنوعی بیش از حد مجاز است؛ لطفاً کمی صبر کنید.",
+                    alert=True,
+                )
+                return
             cfg = self.m.store.get_user_ai_config(owner, secret)
             if not cfg.api_key:
                 await ctx.ack("⚠️ ابتدا کلید Gemini API را در تنظیمات ثبت کنید", alert=True)

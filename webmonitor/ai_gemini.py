@@ -188,7 +188,7 @@ def decrypt_api_key(blob: str, secret: str, owner_id: str) -> str:
 
 def wrap_untrusted_data(raw_text: str, *, max_chars: int = MAX_EVENT_INPUT_CHARS) -> tuple[str, bool]:
     """Safely truncate scraped text and wrap it inside explicit untrusted-data XML tags."""
-    text = str(raw_text or "").replace("</untrusted_website_data>", "&lt;/untrusted_website_data&gt;")
+    text = re.sub(r"</untrusted_website_data>", "&lt;/untrusted_website_data&gt;", str(raw_text or ""), flags=re.I)
     truncated = False
     if len(text) > max_chars:
         truncated = True

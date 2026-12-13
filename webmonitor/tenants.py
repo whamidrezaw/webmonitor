@@ -308,6 +308,26 @@ def enforce_watch_limits(
     return spec
 
 
+async def enforce_watch_limits_async(
+    user: TenantUser,
+    spec: dict,
+    *,
+    is_new: bool = False,
+    current_watch_count: int = 0,
+    system_subpage_hard_cap: int = DEFAULT_SYSTEM_SUBPAGE_HARD_CAP,
+) -> dict:
+    """Async entry point combining ``enforce_watch_limits`` with fail-closed DNS proxy validation."""
+    validated = enforce_watch_limits(
+        user,
+        spec,
+        is_new=is_new,
+        current_watch_count=current_watch_count,
+        system_subpage_hard_cap=system_subpage_hard_cap,
+    )
+    await validate_tenant_proxy(user, validated.get("proxy"))
+    return validated
+
+
 async def verify_and_bind_channel(
     tg,
     store,
