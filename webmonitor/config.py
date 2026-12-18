@@ -37,6 +37,9 @@ WATCH_TYPES = ("page", "headlines", "items", "feed", "json")
 ENGINES = ("auto", "http", "impersonate", "browser")
 REPORT_STYLES = ("inline", "before_after", "side_by_side")
 AI_AUTO_CURATE_MODES = ("inherit", "on", "off")
+AI_PROMPT_MODES = ("default", "custom", "append")
+COMPARE_MODES = ("latest", "initial", "both")
+MAX_WATCH_AI_PROMPT_CHARS = 1500
 PROXY_SCHEMES = ("http", "https", "socks4", "socks5", "socks5h")
 _ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _HEADER_CTRL_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
@@ -209,6 +212,9 @@ class Watch:
     screenshot_audience: str = "channel"   # channel | admins | both
     report_style: str = "inline"           # inline | before_after
     ai_auto_curate: str = "inherit"        # inherit | on | off
+    ai_prompt_mode: str = "default"        # default | custom | append
+    ai_custom_prompt: str = ""             # per-site custom Gemini prompt
+    compare_mode: str = "latest"           # latest | initial | both
     proxy: Proxy | None = None
     crawl: CrawlConfig | None = None
 
@@ -470,6 +476,9 @@ _WATCH_SPEC = {
     "screenshot_audience": (str, "channel"),
     "report_style": (str, "inline"),
     "ai_auto_curate": (str, "inherit"),
+    "ai_prompt_mode": (str, "default"),
+    "ai_custom_prompt": (str, ""),
+    "compare_mode": (str, "latest"),
 }
 _WATCH_ALIASES = {
     "check_interval_seconds": "interval_seconds",
@@ -597,6 +606,18 @@ def _parse_watch(raw: Any, defaults: dict, index: int, warnings: list) -> Watch:
     if raw_ai_curate not in AI_AUTO_CURATE_MODES:
         raise ConfigError(f"{where}.ai_auto_curate: must be one of {', '.join(AI_AUTO_CURATE_MODES)}")
     fields["ai_auto_curate"] = raw_ai_curate
+    raw_ai_pmode = str(fields.get("ai_prompt_mode") or "").strip().lower() or "default"
+    if raw_ai_pmode not in AI_PROMPT_MODES:
+        raise ConfigError(f"{where}.ai_prompt_mode: must be one of {', '.join(AI_PROMPT_MODES)}")
+    fields["ai_prompt_mode"] = raw_ai_pmode
+    raw_ai_prompt = str(fields.get("ai_custom_prompt") or "").strip()
+    if len(raw_ai_prompt) > MAX_WATCH_AI_PROMPT_CHARS:
+        raise ConfigError(f"{where}.ai_custom_prompt: maximum length is {MAX_WATCH_AI_PROMPT_CHARS} characters")
+    fields["ai_custom_prompt"] = raw_ai_prompt
+    raw_cmp_mode = str(fields.get("compare_mode") or "").strip().lower() or "latest"
+    if raw_cmp_mode not in COMPARE_MODES:
+        raise ConfigError(f"{where}.compare_mode: must be one of {', '.join(COMPARE_MODES)}")
+    fields["compare_mode"] = raw_cmp_mode
     for h_name, h_val in fields["headers"].items():
         if not _HEADER_NAME_RE.match(h_name) or _HEADER_CTRL_RE.search(h_val):
             raise ConfigError(f"{where}.headers: invalid header name or control characters in value ({h_name!r})")

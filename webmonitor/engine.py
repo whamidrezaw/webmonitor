@@ -1468,7 +1468,8 @@ class Monitor:
         if mode == "off":
             return False, resolved_owner, None
         if mode == "on" or (mode == "inherit" and ai_cfg.auto_curate_enabled):
-            return True, resolved_owner, ai_cfg
+            from .ai_gemini import resolve_watch_ai_config
+            return True, resolved_owner, resolve_watch_ai_config(ai_cfg, w)
         return False, resolved_owner, None
 
     async def _maybe_auto_curate_change(
@@ -1552,32 +1553,86 @@ class Monitor:
         elif prev["engine"] and prev["engine"] != result.engine:
             reason = f"engine is now {result.engine}"
         if reason:
-            self.store.record_page(w.id, url, **fields)
+            self.store.record_page(
+                w.id, url,
+                reanchor_initial=(reason in ("first check", "settings changed")),
+                **fields,
+            )
             links = f", {len(snap.links)} links" if w.track_links else ""
             return f"baseline saved ({reason}): {len(snap.lines)} lines, {snap.text_length} chars{links}"
         if prev["digest"] == fields["digest"]:
             self.store.touch_page(w.id, url, etag=result.etag, last_modified=result.last_modified)
             return "no change"
-        prev_snapshot = prev["snapshot"] if "snapshot" in prev.keys() else None
-        if prev_snapshot is None:
-            full_prev = self.store.get_page(w.id, url)
-            prev_snapshot = full_prev["snapshot"] if full_prev is not None else None
+        prev_keys = prev.keys() if hasattr(prev, "keys") else ()
+        cmp_mode = (getattr(w, "compare_mode", "latest") or "latest").strip().lower()
+        need_full_row = (
+            "snapshot" not in prev_keys
+            or prev["snapshot"] is None
+            or (cmp_mode in ("initial", "both") and "initial_snapshot" not in prev_keys)
+        )
+        full_prev = self.store.get_page(w.id, url) if need_full_row else prev
+        prev_snapshot = full_prev["snapshot"] if full_prev is not None else None
         if not prev_snapshot:
-            self.store.record_page(w.id, url, **fields)
+            self.store.record_page(w.id, url, reanchor_initial=True, **fields)
             links = f", {len(snap.links)} links" if w.track_links else ""
             return f"baseline saved (missing snapshot): {len(snap.lines)} lines, {snap.text_length} chars{links}"
-        old = Snapshot.from_json(prev_snapshot)
-        hunks = report.diff_lines(old.lines, snap.lines, w.ignore_reorder,
-                                   new_headings=snap.headings, new_anchors=snap.anchors, old_headings=old.headings)
-        added, removed = report.diff_links(old.links, snap.links) if w.track_links else ([], [])
-        if not hunks and not added and not removed:
+        old_latest = Snapshot.from_json(prev_snapshot)
+        hunks_latest = report.diff_lines(
+            old_latest.lines, snap.lines, w.ignore_reorder,
+            new_headings=snap.headings, new_anchors=snap.anchors, old_headings=old_latest.headings,
+        )
+        added_latest, removed_latest = report.diff_links(old_latest.links, snap.links) if w.track_links else ([], [])
+        if not hunks_latest and not added_latest and not removed_latest:
             self.store.record_page(w.id, url, **fields)
             return "content only re-ordered (ignored)"
+
+        old = old_latest
+        hunks, added, removed = hunks_latest, added_latest, removed_latest
+        compare_note = ""
+        extra_blocks: list[str] | None = None
+        extra_full_blocks: list[str] | None = None
+
         eff_style = getattr(w, "report_style", "inline")
         owner_id, _ = self._watch_owner_info(w)
         default_style = self._owner_setting(owner_id, "default_report_style", "inline")
         if eff_style == "inline" and default_style in ("before_after", "side_by_side"):
             eff_style = default_style
+
+        if cmp_mode in ("initial", "both") and full_prev is not None:
+            fp_keys = full_prev.keys() if hasattr(full_prev, "keys") else ()
+            init_raw = full_prev["initial_snapshot"] if "initial_snapshot" in fp_keys else None
+            init_ts = (
+                (full_prev["initial_seen"] if "initial_seen" in fp_keys else None)
+                or (full_prev["first_seen"] if "first_seen" in fp_keys else None)
+            )
+            if init_raw:
+                old_init = Snapshot.from_json(init_raw)
+                hunks_init = report.diff_lines(
+                    old_init.lines, snap.lines, w.ignore_reorder,
+                    new_headings=snap.headings, new_anchors=snap.anchors, old_headings=old_init.headings,
+                )
+                added_init, removed_init = report.diff_links(old_init.links, snap.links) if w.track_links else ([], [])
+                init_label = fa_datetime(float(init_ts), self.tz) if init_ts else "نقطهٔ شروع"
+                if cmp_mode == "initial":
+                    if hunks_init or added_init or removed_init:
+                        old = old_init
+                        hunks, added, removed = hunks_init, added_init, removed_init
+                        compare_note = f"📐 <b>مبنای سنجش:</b> نسبت به اولین دیتای ثبت‌شده ({esc(init_label)})"
+                    else:
+                        compare_note = (
+                            f"↩️ <b>بازگشت به نقطهٔ شروع:</b> محتوای فعلی دوباره با اولین دیتای ثبت‌شده "
+                            f"({esc(init_label)}) یکسان شد — تغییرات اخیر نسبت به وضعیت قبلی:"
+                        )
+                elif cmp_mode == "both":
+                    compare_note = f"📐 <b>مبنای سنجش:</b> هم‌زمان (آخرین تغییر + مقایسه با اولین دیتا در {esc(init_label)})"
+                    is_json_w = getattr(w, "type", "page") == "json"
+                    extra_blocks, extra_full_blocks = report.render_initial_comparison_blocks(
+                        w, hunks_init, added_init, removed_init, init_label,
+                        style=eff_style,
+                        shown_url=(w.page_url if is_json_w else url),
+                        is_json=is_json_w,
+                    )
+
         drift = None
         if getattr(self.config, "drift_detection", True):
             drift = report.assess_drift(old.lines, snap.lines, old.headings, snap.headings,
@@ -1587,6 +1642,9 @@ class Monitor:
             total_chars=snap.text_length,
             style=eff_style,
             drift=drift,
+            compare_note=compare_note,
+            extra_blocks=extra_blocks,
+            extra_full_blocks=extra_full_blocks,
         )
         if drift is not None and drift.level != "normal":
             payload["drift"] = drift.as_dict()

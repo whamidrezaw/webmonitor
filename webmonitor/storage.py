@@ -35,6 +35,8 @@ CREATE TABLE IF NOT EXISTS pages (
     last_seen     REAL,
     last_changed  REAL,
     fail_count    INTEGER NOT NULL DEFAULT 0,
+    initial_snapshot TEXT,
+    initial_seen  REAL,
     PRIMARY KEY (watch_id, url)
 );
 CREATE TABLE IF NOT EXISTS seen_items (
@@ -173,6 +175,8 @@ _MIGRATIONS = (
     ("watches", "target_chat_id", "TEXT NOT NULL DEFAULT ''"),
     ("events", "owner_id", "TEXT NOT NULL DEFAULT ''"),
     ("users", "allow_ai", "INTEGER"),
+    ("pages", "initial_snapshot", "TEXT"),
+    ("pages", "initial_seen", "REAL"),
 )
 _POST_MIGRATION_INDEXES = (
     "CREATE INDEX IF NOT EXISTS watches_owner ON watches(owner_id, deleted)",
@@ -207,6 +211,12 @@ class Store:
         with self.conn:
             for idx_sql in _POST_MIGRATION_INDEXES:
                 self.conn.execute(idx_sql)
+            self.conn.execute(
+                "UPDATE pages SET initial_snapshot = snapshot, "
+                "initial_seen = COALESCE(first_seen, last_changed, last_seen) "
+                "WHERE (initial_snapshot IS NULL OR initial_snapshot = '') "
+                "AND snapshot IS NOT NULL AND snapshot != ''"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -473,30 +483,74 @@ class Store:
     def record_page(self, watch_id: str, url: str, *, kind: str = "page", digest: str | None = None,
                     snapshot: str | None = None, title: str | None = None, engine: str | None = None,
                     fingerprint: str | None = None, etag: str | None = None, last_modified: str | None = None,
-                    size: int | None = None, changed: bool = False, event: Event | None = None) -> int | None:
+                    size: int | None = None, changed: bool = False, event: Event | None = None,
+                    reanchor_initial: bool = False) -> int | None:
         """Upsert a page snapshot and (atomically) queue its change event. Returns inserted event id if any."""
         now = time.time()
         ev_id: int | None = None
+        init_snap = snapshot if snapshot else None
+        init_ts = now if init_snap is not None else None
+        reanchor_flag = 1 if reanchor_initial else 0
         with self._lock, self.conn:
             self.conn.execute(
                 """
                 INSERT INTO pages (watch_id, url, kind, digest, snapshot, title, engine, fingerprint, etag,
-                                   last_modified, size, first_seen, last_seen, last_changed, fail_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+                                   last_modified, size, first_seen, last_seen, last_changed, fail_count,
+                                   initial_snapshot, initial_seen)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 ON CONFLICT(watch_id, url) DO UPDATE SET
                     kind = excluded.kind, digest = excluded.digest, snapshot = excluded.snapshot,
                     title = excluded.title, engine = excluded.engine, fingerprint = excluded.fingerprint,
                     etag = excluded.etag, last_modified = excluded.last_modified, size = excluded.size,
                     last_seen = excluded.last_seen,
                     last_changed = CASE WHEN ? THEN excluded.last_seen ELSE pages.last_changed END,
-                    fail_count = 0
+                    fail_count = 0,
+                    initial_snapshot = CASE
+                        WHEN ? OR pages.initial_snapshot IS NULL OR pages.initial_snapshot = ''
+                        THEN COALESCE(excluded.snapshot, pages.initial_snapshot)
+                        ELSE pages.initial_snapshot
+                    END,
+                    initial_seen = CASE
+                        WHEN ? OR pages.initial_snapshot IS NULL OR pages.initial_snapshot = ''
+                        THEN CASE WHEN excluded.snapshot IS NOT NULL AND excluded.snapshot != '' THEN excluded.last_seen ELSE pages.initial_seen END
+                        ELSE COALESCE(pages.initial_seen, pages.first_seen, excluded.last_seen)
+                    END
                 """,
                 (watch_id, url, kind, digest, snapshot, title, engine, fingerprint, etag, last_modified, size,
-                 now, now, now if changed else None, 1 if changed else 0),
+                 now, now, now if changed else None, init_snap, init_ts,
+                 1 if changed else 0, reanchor_flag, reanchor_flag),
             )
             if event is not None:
                 ev_id = self._insert_event(watch_id, url, event)
         return ev_id
+
+    def reanchor_watch_initial(self, watch_id: str) -> int:
+        """Pin each stored page's current snapshot as its new initial baseline without clearing history."""
+        now = time.time()
+        with self._lock, self.conn:
+            cur = self.conn.execute(
+                "UPDATE pages SET initial_snapshot = snapshot, initial_seen = ? "
+                "WHERE watch_id = ? AND snapshot IS NOT NULL AND snapshot != ''",
+                (now, watch_id),
+            )
+            return max(0, cur.rowcount or 0)
+
+    def watch_initial_seen(self, watch_id: str, primary_url: str = "") -> float | None:
+        """Timestamp of the pinned initial baseline for a watch (primary URL first, else earliest page)."""
+        with self._lock:
+            if primary_url:
+                row = self.conn.execute(
+                    "SELECT COALESCE(initial_seen, first_seen) FROM pages WHERE watch_id = ? AND url = ?",
+                    (watch_id, primary_url),
+                ).fetchone()
+                if row and row[0]:
+                    return float(row[0])
+            row = self.conn.execute(
+                "SELECT MIN(COALESCE(initial_seen, first_seen)) FROM pages "
+                "WHERE watch_id = ? AND snapshot IS NOT NULL AND snapshot != ''",
+                (watch_id,),
+            ).fetchone()
+            return float(row[0]) if row and row[0] else None
 
     def touch_page(self, watch_id: str, url: str, etag: str | None = None, last_modified: str | None = None) -> None:
         with self._lock, self.conn:

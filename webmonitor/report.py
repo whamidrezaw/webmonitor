@@ -736,9 +736,53 @@ def matching_changes(watch, hunks: list[Hunk], links_added: list, links_removed=
             yield KeywordMatch(text, hits, removed=True)
 
 
+def render_initial_comparison_blocks(
+    watch,
+    hunks_init: list[Hunk],
+    links_added_init: list,
+    links_removed_init: list,
+    init_label: str,
+    *,
+    style: str = "inline",
+    shown_url: str = "",
+    is_json: bool = False,
+) -> tuple[list[str], list[str]]:
+    """Build secondary report blocks comparing the current snapshot against the pinned initial baseline."""
+    counts = Counter(h.kind for h in hunks_init)
+    stats = []
+    if counts["add"]:
+        stats.append(f"🟢 {fa_digits(counts['add'])} جدید")
+    if counts["remove"]:
+        stats.append(f"🔴 {fa_digits(counts['remove'])} حذف")
+    if counts["modify"]:
+        stats.append(f"🟡 {fa_digits(counts['modify'])} ویرایش")
+    if links_added_init:
+        stats.append(f"🔗 {fa_digits(len(links_added_init))} لینک تازه")
+    if links_removed_init:
+        stats.append(f"⛓ {fa_digits(len(links_removed_init))} لینک حذف‌شده")
+    if not stats:
+        msg = (
+            f"{RULE}\n"
+            f"📐 <b>مقایسه با اولین دیتای ثبت‌شده ({esc(init_label)}):</b>\n"
+            "↩️ وضعیت فعلی سایت دقیقاً با اولین دیتای ثبت‌شده یکسان است."
+        )
+        return [msg], [msg]
+    banner = (
+        f"{RULE}\n"
+        f"📐 <b>تغییرات تجمعی نسبت به اولین دیتای ثبت‌شده ({esc(init_label)}):</b>\n"
+        f"📊 {' · '.join(stats)}"
+    )
+    short_b = [banner] + _sections(hunks_init, full=False, show_context=not is_json, style=style, base_url=shown_url) + _link_blocks(links_added_init, links_removed_init)
+    full_b = [banner] + _sections(hunks_init, full=True, show_context=not is_json, style=style, base_url=shown_url) + _link_blocks(links_added_init, links_removed_init)
+    return short_b, full_b
+
+
 def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_removed: list,
                  ts: float, tz: tzinfo, page_title: str = "", total_chars: int = 0,
-                 style: str = "", drift: Drift | None = None) -> tuple[dict, str, list[str]]:
+                 style: str = "", drift: Drift | None = None, *,
+                 compare_note: str = "",
+                 extra_blocks: list[str] | None = None,
+                 extra_full_blocks: list[str] | None = None) -> tuple[dict, str, list[str]]:
     """Payload, one-line summary and keyword hits for a content change."""
     style = style or getattr(watch, "report_style", "inline")
     counts = Counter(h.kind for h in hunks)
@@ -773,6 +817,8 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
     if not is_json:
         lines.append(_page_identity(watch, url, page_title))
     lines.append("📊 <b>خلاصه:</b> " + " · ".join(stats))
+    if compare_note:
+        lines.append(compare_note)
 
     # --- Sprint 1.1: حجم تغییر ---
     if total_chars > 0:
@@ -830,6 +876,10 @@ def change_event(watch, url: str, hunks: list[Hunk], links_added: list, links_re
         blocks = (_sections(hunks, full=False, show_context=not is_json, style=style, base_url=shown_url)
                   + _link_blocks(links_added, links_removed))
     full_blocks = _sections(hunks, full=True, show_context=not is_json, style=style, base_url=shown_url) + _link_blocks(links_added, links_removed)
+    if extra_blocks:
+        blocks = list(blocks) + list(extra_blocks)
+    if extra_full_blocks:
+        full_blocks = list(full_blocks) + list(extra_full_blocks)
     summary = "، ".join(s.split(" ", 1)[1] for s in stats)
     if drift is not None and drift.level != "normal":
         summary = f"{DRIFT_LABELS[drift.level]} · {summary}"

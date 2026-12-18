@@ -33,7 +33,10 @@ from urllib.parse import urlsplit
 from . import report
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, build_site_archive
-from .config import AI_AUTO_CURATE_MODES, REPORT_STYLES, ConfigError, Proxy, Watch, check_selector, redact_watch_spec
+from .config import (
+    AI_AUTO_CURATE_MODES, AI_PROMPT_MODES, COMPARE_MODES, MAX_WATCH_AI_PROMPT_CHARS, REPORT_STYLES, ConfigError,
+    Proxy, Watch, check_selector, redact_watch_spec,
+)
 from .engine import DIGESTABLE, ENGINE_LABELS
 from .extract import ExtractError, detect_block, normalize_url, parse_feed
 from .fetchers import FetchError, clear_watch_cookies, has_watch_cookies, import_watch_cookies
@@ -125,6 +128,13 @@ PROMPTS = {
                 "برای پاک کردن کوکی‌های قبلی، یک خط تیره (-) بفرستید."),
     "search": ("🔍 <b>عبارت موردنظر برای جستجو در تاریخچهٔ تغییرات را بفرستید:</b>\n"
                "مثلاً: <code>نوبت</code>، <code>ویزا</code>، یا نام یک شهر/بخش."),
+    "ai_prompt": (
+        "✍️ <b>پرامپت اختصاصی هوش مصنوعی برای این سایت را بفرستید</b> (حداکثر ۱۵۰۰ کاراکتر):\n\n"
+        "هر طور بنویسید، Gemini تغییرات این سایت را طبق همین لحن و دستور برای کانال/گروه شما تعریف می‌کند.\n"
+        "• نمونه: <code>با لحن صمیمی ادمین کانال شروع کن، تاریخ‌ها و قیمت‌های جدید را بولد کن و در پایان یک جمع‌بندی ۲ خطی بنویس.</code>\n\n"
+        "برای پاک کردن متن پرامپت اختصاصی سایت، یک خط تیره (<code>-</code>) بفرستید.\n"
+        "<i>(نکته: هر زمان خواستید بدون پاک کردن متنتان به پرامپت هستهٔ پروژه برگردید، در منوی ویرایش دکمهٔ «🧠 حالت پرامپت AI» را روی «هستهٔ پروژه» بگذارید.)</i>"
+    ),
 }
 HELP = (
     "❓ <b>راهنمای ربات مانیتور</b>\n" + RULE + "\n"
@@ -991,6 +1001,12 @@ class AdminBot:
             await self.cycle_report_style(chat_id, key, edit=mid)
         elif action == "eai":
             await self.cycle_ai_auto_curate(chat_id, key, edit=mid)
+        elif action == "eaipm":
+            await self.cycle_ai_prompt_mode(chat_id, key, edit=mid)
+        elif action == "ecmp":
+            await self.cycle_compare_mode(chat_id, key, edit=mid)
+        elif action == "era":
+            await self.reanchor_site_initial(ctx, chat_id, key, edit=mid)
         elif action == "esn":
             await self.cycle_sensitivity(chat_id, key, edit=mid)
         elif action == "rs":
@@ -1438,6 +1454,22 @@ class AdminBot:
         rs = getattr(w, "report_style", "inline")
         if rs in ("before_after", "side_by_side"):
             lines.append(f"📝 نمایش تغییرات: {REPORT_STYLE_SHORT[rs]}")
+        cmp_mode = getattr(w, "compare_mode", "latest") or "latest"
+        if w.type in ("page", "json") and cmp_mode != "latest":
+            cmp_lbl = {
+                "initial": "نسبت به اولین دیتای ثبت‌شده (روز اول)",
+                "both": "هم‌زمان (آخرین تغییر + مقایسه با روز اول)",
+            }.get(cmp_mode, cmp_mode)
+            init_ts = self.m.store.watch_initial_seen(w.id, w.url)
+            init_txt = f" ({fa_datetime(init_ts, self.m.tz)})" if init_ts else ""
+            lines.append(f"📐 مبنای سنجش: {cmp_lbl}{init_txt}")
+        ai_pmode = getattr(w, "ai_prompt_mode", "default") or "default"
+        ai_cprompt = getattr(w, "ai_custom_prompt", "") or ""
+        if ai_pmode != "default" and ai_cprompt:
+            pm_lbl = {"custom": "اختصاصی کامل سایت", "append": "ترکیبی (هسته + سایت)"}.get(ai_pmode, ai_pmode)
+            lines.append(f"🧠 پرامپت AI سایت: {pm_lbl}")
+        elif ai_cprompt:
+            lines.append("🧠 پرامپت AI سایت: هستهٔ پروژه (پرامپت شخصی ذخیره و غیرفعال است)")
         if not getattr(w, "ignore_reorder", True):
             lines.append("🔍 حساسیت: حداکثر (حتی جابه‌جایی خطوط)")
         if has_watch_cookies(self.m.config.data_dir, w.id):
@@ -1773,8 +1805,19 @@ class AdminBot:
         sens_label = "عادی (نادیده گرفتن جابه‌جایی)" if getattr(w, "ignore_reorder", True) else "حداکثر (تک‌تک خطوط)"
         ai_mode = getattr(w, "ai_auto_curate", "inherit") or "inherit"
         ai_lbl = {"inherit": "پیش‌فرض کلی", "on": "روشن ✅", "off": "خاموش ❌"}.get(ai_mode, "پیش‌فرض کلی")
+        ai_pmode = getattr(w, "ai_prompt_mode", "default") or "default"
+        ai_pm_lbl = {"default": "هستهٔ پروژه", "custom": "اختصاصی کامل ✨", "append": "ترکیبی ➕"}.get(ai_pmode, "هستهٔ پروژه")
+        has_site_pr = bool((getattr(w, "ai_custom_prompt", "") or "").strip())
         rows.append([(f"📝 نمایش: {rs_label}", f"ers:{key}"), (f"🔍 حساسیت: {sens_label}", f"esn:{key}")])
+        if w.type in ("page", "json"):
+            cmp_mode = getattr(w, "compare_mode", "latest") or "latest"
+            cmp_lbl = {"latest": "آخرین تغییر", "initial": "اولین دیتا (روز اول)", "both": "هر دو هم‌زمان"}.get(cmp_mode, "آخرین تغییر")
+            rows.append([(f"📐 مبنا: {cmp_lbl}", f"ecmp:{key}"), ("📌 نقطهٔ شروع = الان", f"era:{key}")])
         rows.append([(f"🤖 انتشار خودکار AI: {ai_lbl}", f"eai:{key}")])
+        rows.append([
+            (f"🧠 پرامپت AI: {ai_pm_lbl}", f"eaipm:{key}"),
+            (f"✍️ متن پرامپت سایت {'✅' if has_site_pr else ''}".strip(), f"ef:{key}:ai_prompt"),
+        ])
         rows.append([(f"🌐 پروکسی: {'دارد' if w.proxy else 'ندارد'}", f"ef:{key}:proxy"),
                      (f"⚙️ روش: {ENGINE_NAMES.get(w.engine, w.engine).split(' (')[0]}", f"ee:{key}")])
         rows.append([("🍪 ارسال/حذف کوکی ورود", f"cku:{key}"), ("🧹 ریست حافظهٔ سایت", f"rs:{key}")])
@@ -1823,6 +1866,14 @@ class AdminBot:
                 spec["proxy"] = value
             else:
                 spec.pop("proxy", None)
+        elif field_name == "ai_prompt":
+            if value:
+                spec["ai_custom_prompt"] = value
+                if (spec.get("ai_prompt_mode") or "default") == "default":
+                    spec["ai_prompt_mode"] = "custom"
+            else:
+                spec.pop("ai_custom_prompt", None)
+                spec["ai_prompt_mode"] = "default"
         saved = await self._save(chat_id, key, spec)
         if saved is not None:
             await self.show_edit(chat_id, key, edit=edit, note="✅ ذخیره شد.")
@@ -2089,6 +2140,59 @@ class AdminBot:
         if await self._save(chat_id, key, dict(record.spec, ai_auto_curate=nxt)) is not None:
             lbl = {"inherit": "پیروی از تنظیمات کلی", "on": "روشن ✅", "off": "خاموش ❌"}[nxt]
             await self.show_edit(chat_id, key, edit=edit, note=f"🤖 انتشار خودکار هوشمند AI: <b>{lbl}</b>")
+
+    async def cycle_ai_prompt_mode(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
+        """🧠 Cycle per-site AI prompt mode between default (core), custom, and append."""
+        record = self._record(key)
+        if record is None or record.watch is None:
+            return
+        modes = AI_PROMPT_MODES
+        current = getattr(record.watch, "ai_prompt_mode", "default") or "default"
+        nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "default"
+        has_prompt = bool((getattr(record.watch, "ai_custom_prompt", "") or "").strip())
+        if await self._save(chat_id, key, dict(record.spec, ai_prompt_mode=nxt)) is not None:
+            lbl = {
+                "default": "پرامپت استاندارد هستهٔ پروژه",
+                "custom": "پرامپت اختصاصی کامل این سایت ✨",
+                "append": "ترکیبی (قالب هسته + دستور این سایت) ➕",
+            }[nxt]
+            warn = ""
+            if nxt in ("custom", "append") and not has_prompt:
+                warn = "\nℹ️ <i>هنوز متنی برای پرامپت این سایت ننوشته‌اید؛ دکمهٔ «✍️ متن پرامپت سایت» را بزنید.</i>"
+            await self.show_edit(chat_id, key, edit=edit, note=f"🧠 حالت پرامپت AI سایت: <b>{lbl}</b>{warn}")
+
+    async def cycle_compare_mode(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
+        """📐 Cycle per-site comparison baseline between latest, initial, and both."""
+        record = self._record(key)
+        if record is None or record.watch is None or record.watch.type not in ("page", "json"):
+            return
+        modes = COMPARE_MODES
+        current = getattr(record.watch, "compare_mode", "latest") or "latest"
+        nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "latest"
+        if await self._save(chat_id, key, dict(record.spec, compare_mode=nxt)) is not None:
+            lbl = {
+                "latest": "نسبت به آخرین تغییر / وضعیت قبلی",
+                "initial": "نسبت به اولین دیتای ثبت‌شده (نقطهٔ شروع روز اول)",
+                "both": "هر دو هم‌زمان (آخرین تغییر + مقایسه با روز اول)",
+            }[nxt]
+            await self.show_edit(chat_id, key, edit=edit, note=f"📐 مبنای سنجش تغییرات: <b>{lbl}</b>")
+
+    async def reanchor_site_initial(self, ctx: _Callback, chat_id: str, key: int | None, edit: int | None = None) -> None:
+        """📌 Pin current stored snapshot(s) as the new initial baseline without deleting history."""
+        record = self._record(key)
+        if record is None or record.watch is None:
+            return
+        updated = await asyncio.to_thread(self.m.store.reanchor_watch_initial, record.id)
+        if updated == 0:
+            await ctx.ack("⚠️ هنوز دیتایی ذخیره نشده؛ ابتدا یک‌بار سایت را بررسی کنید.", alert=True)
+            return
+        init_ts = await asyncio.to_thread(self.m.store.watch_initial_seen, record.id, record.watch.url)
+        stamp = fa_datetime(init_ts, self.m.tz) if init_ts else "الان"
+        await ctx.ack("📌 نقطهٔ شروع جدید ثبت شد", alert=False)
+        await self.show_edit(
+            chat_id, key, edit=edit,
+            note=f"📌 وضعیت فعلی سایت به‌عنوان <b>نقطهٔ شروع جدید</b> ثبت شد ({esc(stamp)}).",
+        )
 
     async def cycle_sensitivity(self, chat_id: str, key: int | None, edit: int | None = None) -> None:
         """🔍 Toggle ignore_reorder between True (standard) and False (maximum line-by-line sensitivity)."""
@@ -3256,6 +3360,13 @@ class AdminBot:
             except ConfigError:
                 return None
             return text
+        if field_name == "ai_prompt":
+            raw = text.strip()
+            if raw in ("-", "—", "حذف", "پاک"):
+                return ""
+            if len(raw) > MAX_WATCH_AI_PROMPT_CHARS:
+                return None
+            return raw
         return None
 
     async def _draft_input(self, chat_id: str, uid: str, session: Session, field_name: str, text: str) -> None:
@@ -3880,7 +3991,7 @@ class AdminBot:
     ) -> None:
         from .ai_gemini import (
             ai_config_fingerprint, analyze_event, analyze_site_snapshot,
-            chunk_telegram_html, render_ai_html_document,
+            chunk_telegram_html, render_ai_html_document, resolve_watch_ai_config,
         )
         from .miniapp import miniapp_secret
         owner = self._owner(chat_id, uid)
@@ -3911,13 +4022,14 @@ class AdminBot:
                 if row is None:
                     await self.tg.send_text(chat_id, "❌ رویداد یافت نشد.")
                     return
-                fp = ai_config_fingerprint(cfg, f"ev:{eid}")
+                rec = self.m.registry.get(watch_id=row["watch_id"], all_owners=True)
+                eff_cfg = resolve_watch_ai_config(cfg, rec.watch if rec is not None else None)
+                fp = ai_config_fingerprint(eff_cfg, f"ev:{eid}")
                 saved = self.m.store.get_latest_ai_analysis(owner, "event", str(eid), fingerprint=fp)
                 if saved is None:
-                    rec = self.m.registry.get(watch_id=row["watch_id"], all_owners=True)
                     w_label = rec.label if rec is not None else str(row["watch_id"] or "")
                     w_url = (rec.watch.page_url if (rec and rec.watch) else "") or str(row["url"] or "")
-                    res = await analyze_event(http_sess, cfg, event=row, watch_label=w_label, watch_url=w_url)
+                    res = await analyze_event(http_sess, eff_cfg, event=row, watch_label=w_label, watch_url=w_url)
                     if not res.ok:
                         await self.tg.send_text(chat_id, f"❌ تحلیل AI ناموفق بود:\n{esc(res.error)}")
                         return
@@ -3933,9 +4045,10 @@ class AdminBot:
                 if record is None or record.watch is None:
                     await self.tg.send_text(chat_id, "❌ سایت یافت نشد.")
                     return
+                eff_cfg = resolve_watch_ai_config(cfg, record.watch)
                 ws = self.m.store.watch_state(record.id)
                 total_pages = int(self.m.store.page_counts().get(record.id, 0) or 0)
-                fp = ai_config_fingerprint(cfg, f"site:{record.id}:{ws.get('last_ok') or 0}:{ws.get('last_crawl') or 0}:{total_pages}")
+                fp = ai_config_fingerprint(eff_cfg, f"site:{record.id}:{ws.get('last_ok') or 0}:{ws.get('last_crawl') or 0}:{total_pages}")
                 saved = self.m.store.get_latest_ai_analysis(owner, "site", record.id, fingerprint=fp)
                 if saved is None:
                     owner_f = None if self._use_legacy_scope(owner) else owner
@@ -3946,7 +4059,7 @@ class AdminBot:
                         )
                     )
                     res = await analyze_site_snapshot(
-                        http_sess, cfg, watch=record.watch, pages_iter=pages_list,
+                        http_sess, eff_cfg, watch=record.watch, pages_iter=pages_list,
                         latest_events=evs, total_pages=total_pages,
                     )
                     if not res.ok:

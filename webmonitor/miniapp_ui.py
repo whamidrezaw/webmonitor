@@ -1357,10 +1357,42 @@ function renderSiteProfile() {
           <option value="off" ${s.ai_auto_curate === "off" ? "selected" : ""}>خاموش (فقط اعلان استاندارد)</option>
         </select>
       </div>
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-ai-pmode">🧠 حالت دستور (پرامپت) هوش مصنوعی این سایت</label></b><small>هر زمان از پرامپت اختصاصی راضی نبودید، با انتخاب گزینهٔ اول (یا دکمهٔ بازگشت) بدون پاک شدن متنتان به پرامپت استاندارد هسته برگردید</small></div>
+        <select class="input" id="set-ai-pmode" data-change="toggleSiteField" data-arg="ai_prompt_mode">
+          <option value="default" ${(s.ai_prompt_mode || "default") === "default" ? "selected" : ""}>پرامپت استاندارد هستهٔ پروژه (حالت پیش‌فرض)</option>
+          <option value="custom" ${s.ai_prompt_mode === "custom" ? "selected" : ""}>پرامپت اختصاصی کامل این سایت (لحن و قالب ۱۰۰٪ شخصی)</option>
+          <option value="append" ${s.ai_prompt_mode === "append" ? "selected" : ""}>ترکیبی (قالب هستهٔ پروژه + دستور اختصاصی این سایت)</option>
+        </select>
+      </div>
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="edit-ai-prompt">✍️ پرامپت اختصاصی این سایت برای کانال / گروه</label></b><small>نحوهٔ تعریف، لحن، ایموجی‌ها و نکاتی که می‌خواهید AI از تغییرات این سایت برای گروهتان بنویسد (حداکثر ۱۵۰۰ کاراکتر)</small></div>
+        <textarea class="input" id="edit-ai-prompt" rows="3" maxlength="1500" placeholder="مثلاً: با لحن صمیمی ادمین کانال شروع کن، قیمت یا تاریخ جدید را بولد بنویس و در پایان نظر کوتاه بده…">${escHtml(s.ai_custom_prompt || "")}</textarea>
+        <div class="u-s36">
+          <button class="btn primary" type="button" data-click="saveSiteAiPrompt">💾 ذخیره و فعال‌سازی پرامپت سایت</button>
+          ${(s.ai_prompt_mode || "default") !== "default" ? `<button class="btn" type="button" data-click="resetSiteAiPromptMode">↩️ استفاده از پرامپت هسته</button>` : ""}
+        </div>
+      </div>
     </div>
 
     <div class="group-title">تشخیص تغییر</div>
     <div class="panel-box">
+      ${s.type === "page" || s.type === "json" ? `
+      <div class="setting-row stack">
+        <div class="setting-info">
+          <b><label for="set-cmp-mode">📐 مبنای سنجش تغییرات این سایت</label></b>
+          <small>تغییرات را نسبت به آخرین وضعیت بسنجد، یا نسبت به اولین دیتای ثبت‌شده (روز اول)${s.initial_seen_label ? ` — نقطهٔ شروع فعلی: <b>${escHtml(s.initial_seen_label)}</b>` : ""}</small>
+        </div>
+        <select class="input" id="set-cmp-mode" data-change="toggleSiteField" data-arg="compare_mode">
+          <option value="latest" ${(s.compare_mode || "latest") === "latest" ? "selected" : ""}>نسبت به آخرین تغییر / وضعیت قبلی (پیش‌فرض)</option>
+          <option value="initial" ${s.compare_mode === "initial" ? "selected" : ""}>نسبت به اولین دیتای ثبت‌شده (نقطهٔ شروع روز اول)</option>
+          <option value="both" ${s.compare_mode === "both" ? "selected" : ""}>هر دو هم‌زمان (آخرین تغییر + مقایسه با روز اول)</option>
+        </select>
+        <div class="u-s36">
+          <button class="btn" type="button" data-click="reanchorSiteInitial" data-arg="${s.key}">📌 تنظیم وضعیت فعلی به‌عنوان نقطهٔ شروع جدید</button>
+        </div>
+      </div>
+      ` : ""}
       ${switchRow("sw-links", "🔗 گزارش تغییر آدرس لینک‌ها", "اگر خاموش باشد فقط تغییر متن گزارش می‌شود", s.track_links, "toggleSiteField", "track_links", !s.track_links)}
       ${switchRow("sw-reorder", "🔍 حساسیت حداکثری (حتی جابه‌جایی خطوط)", "کوچک‌ترین تغییرها و جابه‌جایی پاراگراف‌ها هم گزارش شود", !s.ignore_reorder, "toggleSiteField", "ignore_reorder", !s.ignore_reorder)}
       <div class="setting-row stack">
@@ -1593,6 +1625,7 @@ function _captureSiteDraft(excludeField) {
   const fieldToId = {
     name: "edit-name", url: "edit-url", selector: "edit-sel", exclude_selectors: "edit-excl",
     ignore_patterns: "edit-igpat", keywords: "edit-kw", proxy: "edit-proxy", interval_seconds: "custom-interval-val",
+    ai_custom_prompt: "edit-ai-prompt",
   };
   const skipId = fieldToId[excludeField] || "";
   const vals = {};
@@ -1733,6 +1766,48 @@ async function saveCustomInterval() {
 async function saveKeywords() {
   const raw = document.getElementById("edit-kw").value || "";
   await toggleSiteField("keywords", raw.replace(/،/g, ",").split(",").map(s => s.trim()).filter(Boolean));
+}
+
+async function saveSiteAiPrompt() {
+  if (!currentSiteKey) return;
+  const el = document.getElementById("edit-ai-prompt");
+  const text = (el ? el.value : "").trim();
+  const modeEl = document.getElementById("set-ai-pmode");
+  let mode = modeEl ? modeEl.value : "default";
+  if (text && mode === "default") mode = "custom";
+  if (!text) mode = "default";
+  haptic("light");
+  try {
+    await api(`/api/app/site/${currentSiteKey}/update`, {
+      method: "POST",
+      body: JSON.stringify({ai_custom_prompt: text, ai_prompt_mode: mode}),
+    });
+    haptic("success");
+    toast(text ? "✅ پرامپت اختصاصی سایت ذخیره و فعال شد" : "✅ پرامپت سایت پاک شد (حالت پیش‌فرض هسته)");
+    await openSite(currentSiteKey, true);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  }
+}
+
+async function resetSiteAiPromptMode() {
+  await toggleSiteField("ai_prompt_mode", "default");
+}
+
+async function reanchorSiteInitial(key) {
+  if (!key) return;
+  if (!await askConfirm("آخرین محتوای ذخیره‌شدهٔ فعلی این سایت به‌عنوان «نقطهٔ شروع جدید» ثبت شود؟ (تاریخچهٔ رویدادها حفظ می‌شود)")) return;
+  haptic("medium");
+  try {
+    const r = await api(`/api/app/site/${key}/reanchor`, {method: "POST"});
+    haptic("success");
+    toast(`📌 نقطهٔ شروع جدید ثبت شد (${r.initial_seen_label || "الان"})`);
+    await openSite(key, true);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  }
 }
 
 async function resetSiteMemory(key) {
@@ -3791,6 +3866,9 @@ const _CLICK_HANDLERS = {
   saveSiteUrl: (el) => saveSiteUrl(el),
   saveCustomInterval: () => saveCustomInterval(),
   saveKeywords: () => saveKeywords(),
+  saveSiteAiPrompt: () => saveSiteAiPrompt(),
+  resetSiteAiPromptMode: () => resetSiteAiPromptMode(),
+  reanchorSiteInitial: (el) => reanchorSiteInitial(Number(el.dataset.arg)),
   previewDetectionFilters: (el) => previewDetectionFilters(el),
   saveDetectionFilters: () => saveDetectionFilters(),
   saveSiteProxy: () => saveSiteProxy(),

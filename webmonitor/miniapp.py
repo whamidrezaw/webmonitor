@@ -34,7 +34,7 @@ from . import netguard
 from .ai_gemini import (
     ALLOWED_MODEL_PRESETS, DEFAULT_GEMINI_MODEL, ai_config_fingerprint, analyze_event,
     analyze_site_snapshot, chunk_telegram_html, list_available_models, mask_api_key,
-    render_ai_html_document, test_api_key, validate_model_name,
+    render_ai_html_document, resolve_watch_ai_config, test_api_key, validate_model_name,
 )
 from .analyzer import GOETHE, Analysis, analyze, choice_filter_values, preview_choice, smart_name, suggest_choices
 from .archive import ArchiveEmptyError, TELEGRAM_MAX_ARCHIVE_BYTES, archive_filename, build_site_archive
@@ -329,6 +329,7 @@ class MiniApp:
         app.router.add_post("/api/app/site/{key}/preview", self.handle_site_preview)
         app.router.add_post("/api/app/site/{key}/update", self.handle_site_update)
         app.router.add_post("/api/app/site/{key}/reset", self.handle_site_reset)
+        app.router.add_post("/api/app/site/{key}/reanchor", self.handle_site_reanchor)
         app.router.add_post("/api/app/site/{key}/cookies", self.handle_site_cookies)
         app.router.add_post("/api/app/site/{key}/delete", self.handle_site_delete)
         app.router.add_post("/api/app/site/{key}/apply-suggestion", self.handle_apply_suggestion)
@@ -775,6 +776,9 @@ class MiniApp:
             "proxy": w.proxy.server if (w and w.proxy) else "",
             "report_style": getattr(w, "report_style", "inline") if w else "inline",
             "ai_auto_curate": getattr(w, "ai_auto_curate", "inherit") if w else "inherit",
+            "ai_prompt_mode": getattr(w, "ai_prompt_mode", "default") if w else "default",
+            "ai_custom_prompt": getattr(w, "ai_custom_prompt", "") if w else "",
+            "compare_mode": getattr(w, "compare_mode", "latest") if w else "latest",
             "ignore_reorder": bool(getattr(w, "ignore_reorder", True)) if w else True,
             "notify_mode": getattr(w, "notify_mode", "text") if w else "text",
             "route": (state.get("route") or "direct") if w else "direct",
@@ -982,6 +986,7 @@ class MiniApp:
                     "last_changed": human_duration(now - row["last_changed"]) + " پیش" if row["last_changed"] else "—",
                 })
             activity_7d = self.m.store.daily_activity(7, watch_id=record.id, now=now, owner_id=owner_filter)
+            init_seen = self.m.store.watch_initial_seen(record.id, record.watch.url if record.watch else "")
             return {
                 "is_legacy": is_legacy,
                 "counts_24h": counts_24h,
@@ -991,12 +996,16 @@ class MiniApp:
                 "events": events,
                 "subpages": subpages,
                 "activity_7d": activity_7d,
+                "initial_seen": init_seen,
             }
 
         db_data = await asyncio.to_thread(_load_detail_db)
         site = self._serialize_site(
             record, now, db_data["counts_24h"], db_data["page_counts"], db_data["watch_states"], db_data["last_events"]
         )
+        init_ts = db_data.get("initial_seen")
+        site["initial_seen"] = init_ts
+        site["initial_seen_label"] = fa_datetime(init_ts, self.m.tz) if init_ts else ""
         active_challenge = None
         if getattr(self.m, "challenge", None):
             for sess in (
@@ -1325,7 +1334,9 @@ class MiniApp:
             "name", "url", "type", "engine", "interval_seconds",
             "enabled", "silent", "alarm", "only_keywords", "track_links",
             "keyword_whole_words", "keyword_new_only", "keyword_on_remove",
-            "ignore_reorder", "report_style", "ai_auto_curate", "notify_mode", "keywords",
+            "ignore_reorder", "report_style", "ai_auto_curate",
+            "ai_prompt_mode", "ai_custom_prompt", "compare_mode",
+            "notify_mode", "keywords",
         }
         for k, v in data.items():
             if k in allowed:
@@ -1460,6 +1471,32 @@ class MiniApp:
             return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
         await self.m.reset_watch_runtime(record.id, clear_cookies=True)
         return web.json_response({"ok": True})
+
+    async def handle_site_reanchor(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
+        record = self._get_scoped_record(key, uid, actor)
+        if record is None or record.watch is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        updated_pages = await asyncio.to_thread(self.m.store.reanchor_watch_initial, record.id)
+        if updated_pages == 0:
+            return web.json_response(
+                {"ok": False, "error": "هنوز دیتایی برای این سایت ذخیره نشده است؛ ابتدا یک‌بار بررسی کنید."},
+                status=400,
+            )
+        init_ts = await asyncio.to_thread(
+            self.m.store.watch_initial_seen, record.id, record.watch.url
+        )
+        return web.json_response({
+            "ok": True,
+            "pages": updated_pages,
+            "initial_seen": init_ts,
+            "initial_seen_label": fa_datetime(init_ts, self.m.tz) if init_ts else "",
+        })
 
     async def handle_site_cookies(self, request: web.Request) -> web.Response:
         uid, actor, err = self._require_active_actor(request)
@@ -1715,6 +1752,9 @@ class MiniApp:
         for field in ("keyword_whole_words", "keyword_new_only", "keyword_on_remove"):
             if field in data:
                 spec[field] = data[field]  # parse_watch validates strict booleans
+        for field in ("ai_prompt_mode", "ai_custom_prompt", "compare_mode"):
+            if field in data and data[field] is not None:
+                spec[field] = str(data[field])
         if str(data.get("notify_mode") or "") in ("text", "screenshot", "both"):
             spec["notify_mode"] = str(data["notify_mode"])
         if wtype != "items" and data.get("exclude_selectors"):
@@ -3085,16 +3125,17 @@ class MiniApp:
         except Exception:
             data = {}
         force_refresh = bool(data.get("force_refresh"))
-        fp = ai_config_fingerprint(cfg, f"ev:{event_id}")
+        rec = self.m.registry.get(watch_id=row["watch_id"], all_owners=True)
+        eff_cfg = resolve_watch_ai_config(cfg, rec.watch if rec is not None else None)
+        fp = ai_config_fingerprint(eff_cfg, f"ev:{event_id}")
         if not force_refresh:
             cached = self.m.store.get_latest_ai_analysis(uid, "event", str(event_id), fingerprint=fp)
             if cached is not None:
                 return web.json_response({"ok": True, "analysis": self._serialize_ai_analysis(cached, uid, cached=True)})
-        rec = self.m.registry.get(watch_id=row["watch_id"], all_owners=True)
         w_label = rec.label if rec is not None else str(row["watch_id"] or "")
         w_url = (rec.watch.page_url if (rec and rec.watch) else "") or str(row["url"] or "")
         http_sess = getattr(getattr(self.m, "http", None), "_session", None)
-        res = await analyze_event(http_sess, cfg, event=row, watch_label=w_label, watch_url=w_url)
+        res = await analyze_event(http_sess, eff_cfg, event=row, watch_label=w_label, watch_url=w_url)
         if not res.ok:
             st = 401 if res.error_code == "auth" else (429 if res.error_code == "quota" else 502)
             return web.json_response({"ok": False, "error": res.error, "error_code": res.error_code}, status=st)
@@ -3131,11 +3172,12 @@ class MiniApp:
         except Exception:
             data = {}
         force_refresh = bool(data.get("force_refresh"))
+        eff_cfg = resolve_watch_ai_config(cfg, record.watch)
         def _load_site_ai_state():
             ws_local = self.m.store.watch_state(record.id)
             tp_local = int(self.m.store.page_counts().get(record.id, 0) or 0)
             sig = f"site:{record.id}:{ws_local.get('last_ok') or 0}:{ws_local.get('last_crawl') or 0}:{tp_local}"
-            fp_local = ai_config_fingerprint(cfg, sig)
+            fp_local = ai_config_fingerprint(eff_cfg, sig)
             cached_local = None if force_refresh else self.m.store.get_latest_ai_analysis(
                 uid, "site", record.id, fingerprint=fp_local
             )
@@ -3153,7 +3195,7 @@ class MiniApp:
         )
         http_sess = getattr(getattr(self.m, "http", None), "_session", None)
         res = await analyze_site_snapshot(
-            http_sess, cfg,
+            http_sess, eff_cfg,
             watch=record.watch,
             pages_iter=pages_list,
             latest_events=latest_events,
