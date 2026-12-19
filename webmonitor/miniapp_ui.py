@@ -1187,16 +1187,32 @@ function renderSiteProfile() {
   document.getElementById("site-top-badges").innerHTML = `<span class="badge ${escHtml(s.status)}">${escHtml(s.status_label)}</span>`;
 
   let alerts = "";
+  const isSuper = Boolean(appState && appState.account && (appState.account.role === "superadmin" || appState.account.user_id === "local"));
+  if (s.alarm_ringing) alerts += `<div class="notice err"><div class="grow"><b>⏰ هشدار بیدارباش این سایت فعال است</b><small>تا زمان تایید شما تکرار می‌شود</small></div>
+      <button class="btn sm primary" data-click="ackSiteAlarm" data-arg="${escAttr(s.key)}">🔕 قطع بیدارباش (دیدم)</button></div>`;
   if (ch) alerts += `<div class="notice warn"><div class="grow"><b>🛡 این سایت منتظر حل کپچا / کلودفلر است</b><small>زمان باقی‌مانده: ${fa(ch.remaining)} ثانیه</small></div>
       <button class="btn sm primary" data-click="openChallengeModal" data-arg="${escAttr(ch.token)}">🔓 حل زنده</button></div>`;
   if (s.suggestion) alerts += `<div class="notice info"><div class="grow"><b>💡 ساختار صفحه عوض شده است</b>
       <small>انتخابگر فعلی (<code dir="ltr">${escHtml(s.selector || "")}</code>) دیگر چیزی پیدا نمی‌کند؛ بخش <code dir="ltr">${escHtml(s.suggestion.selector)}</code>
       همان محتوای قبلی را دارد (${fa(Math.round(s.suggestion.cover * 100))}٪ هم‌پوشانی).</small></div>
       <button class="btn sm primary" data-click="applySuggestion" data-arg="${escAttr(s.key)}">اعمال این انتخابگر</button></div>`;
+  if (!s.proxy && s.route === "fallback") alerts += `<div class="notice info"><div class="grow"><b>🛡 این سایت از طریق پروکسی پشتیبان بررسی می‌شود</b><small>به دلیل مسدودی قبلی IP سرور به مسیر پشتیبان منتقل شده است</small></div>
+      <button class="btn sm" data-click="resetSiteRouteDirect" data-arg="${escAttr(s.key)}">🔌 برگشت به مستقیم</button></div>`;
   if (s.drift) alerts += `<div class="notice warn"><div class="grow"><b>🧱 ${s.drift.level === "redesign" ? "این صفحه احتمالاً بازطراحی شده" : s.drift.level === "collapse" ? "محتوای این صفحه ناگهان کوتاه شد" : "بخش بزرگی از این صفحه یکجا عوض شد"}</b>
       <small>${faDur(s.drift.age_s)} پیش؛ وضعیت جدید به‌عنوان مبنا ذخیره شده است.</small></div>
       <button class="btn sm" data-click="switchSiteTab" data-arg="diffs" data-arg2="true">دیدن تغییر</button></div>`;
   if (s.status === "error" && s.last_error && !s.suggestion) alerts += `<div class="notice err"><div class="grow"><b>❌ آخرین خطا</b><small>${escHtml(s.last_error)}</small></div></div>`;
+
+  const cmpOverviewMap = {
+    latest: "آخرین تغییر",
+    initial: "اولین دیتا (روز اول)" + (s.initial_seen_label ? ` · ${s.initial_seen_label}` : ""),
+    both: "هر دو هم‌زمان" + (s.initial_seen_label ? ` · ${s.initial_seen_label}` : ""),
+  };
+  const aiModeOverviewMap = {
+    default: s.ai_custom_prompt ? "هستهٔ پروژه (پرامپت ذخیره و غیرفعال)" : "هستهٔ پروژه",
+    custom: "پرامپت اختصاصی کامل ✨",
+    append: "ترکیبی (هسته + سایت) ➕",
+  };
 
   document.getElementById("site-header-card").innerHTML = `
     ${alerts}
@@ -1204,8 +1220,12 @@ function renderSiteProfile() {
     <a class="u-s28" href="${safeHref(s.page_url)}" target="_blank" rel="noopener" dir="ltr">🔗 ${escHtml(s.page_url)}</a>
     <div class="u-s29">
       <button class="btn primary" data-click="quickCheck" data-arg="${escAttr(s.key)}">🔄 بررسی الان</button>
+      <button class="btn" type="button" data-click="quickPreviewSite" data-arg="${escAttr(s.key)}">👁 پیش‌نمایش</button>
       <button class="btn" data-click="captureSiteScreenshot" data-arg="${escAttr(s.key)}">📸 عکس زنده</button>
       <button class="btn" data-click="diagnoseSite" data-arg="${escAttr(s.key)}">🧪 تست دسترسی</button>
+      <button class="btn" type="button" data-ai-site="${escAttr(s.key)}">✨ تحلیل AI</button>
+      <button class="btn" type="button" data-click="downloadSiteArchive" data-arg="${escAttr(s.key)}">📦 دانلود ZIP</button>
+      ${isSuper ? `<button class="btn" type="button" data-click="probeSiteExitIp" data-arg="${escAttr(s.key)}">🌐 IP خروجی</button>` : ""}
       <button class="btn" data-click="toggleSiteField" data-arg="enabled" data-arg2="${!s.enabled}">${s.enabled ? "⏸ توقف موقت" : "▶️ ادامهٔ پایش"}</button>
     </div>`;
 
@@ -1224,9 +1244,13 @@ function renderSiteProfile() {
         <div class="fact"><span>📂 زیرصفحه‌ها</span><b>${fa(s.subpages_count)}</b></div>
         <div class="fact"><span>🎯 کلمات کلیدی</span><b>${s.keywords.length ? escHtml(s.keywords.join("، ")) : "همهٔ تغییرات"}</b></div>
         <div class="fact"><span>🍪 کوکی</span><b>${s.has_cookies ? "دارد" : "ندارد"}</b></div>
+        ${(s.type === "page" || s.type === "json") ? `<div class="fact"><span>📐 مبنای سنجش</span><b>${escHtml(cmpOverviewMap[s.compare_mode || "latest"] || "آخرین تغییر")}</b></div>` : ""}
+        <div class="fact"><span>🧠 پرامپت AI سایت</span><b>${escHtml(aiModeOverviewMap[s.ai_prompt_mode || "default"] || "هستهٔ پروژه")}</b></div>
       </div>
       ${sitePulse}
       ${lastChange}
+      <div class="u-s31" id="quick-preview-box" aria-live="polite"></div>
+      <div class="u-s31" id="exit-ip-box" aria-live="polite"></div>
       <div class="u-s31" id="diag-box" aria-live="polite"></div>
       <div class="u-s31" id="live-shot-box" aria-live="polite"></div>
     </div>`;
@@ -1279,6 +1303,20 @@ function renderSiteProfile() {
         </div>
       </div>
       <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-watch-type">🧭 حالت و نوع پایش سایت</label></b><small>می‌توانید مستقیم نوع پایش را تغییر دهید یا با دکمهٔ بررسی هوشمند، بخش‌های صفحه را مجدد اسکن کنید</small></div>
+        <select class="input" id="set-watch-type" data-change="toggleSiteField" data-arg="type">
+          <option value="page" ${s.type === "page" ? "selected" : ""}>📄 کل صفحه یا بخش انتخابی (کلمه‌به‌کلمه)</option>
+          <option value="headlines" ${s.type === "headlines" ? "selected" : ""}>📰 تیترهای خبری جدید</option>
+          <option value="items" ${s.type === "items" ? "selected" : ""}>📌 فهرست آیتم‌ها / کانال تلگرام</option>
+          <option value="feed" ${s.type === "feed" ? "selected" : ""}>📡 خبرخوان RSS/Atom</option>
+          <option value="json" ${s.type === "json" ? "selected" : ""}>🎓 ظرفیت آزمون / دادهٔ API (JSON)</option>
+        </select>
+        <div class="u-s36">
+          <button class="btn" type="button" data-click="reanalyzeCurrentSite">🔎 بررسی هوشمند مجدد صفحه (پیشنهاد حالت پایش)</button>
+        </div>
+        <div id="reanalyze-box" aria-live="polite"></div>
+      </div>
+      <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-profile-preset">🎯 اعمال الگوی آماده (پروفایل کاربری)</label></b><small>تنظیم فوری انتخابگرها، بازه و موتور متناسب با نوع سایت</small></div>
         <div class="row-inline">
           <select class="input u-s5" id="set-profile-preset">
@@ -1315,8 +1353,9 @@ function renderSiteProfile() {
           <input class="input u-s5" id="edit-proxy" dir="ltr" autocapitalize="off" spellcheck="false" value="${escHtml(s.proxy || '')}" placeholder="socks5://127.0.0.1:40000">
           <button class="btn" data-click="saveSiteProxy">ذخیره</button>
         </div>
+        ${(!s.proxy && s.route === "fallback") ? `<div class="u-s36"><button class="btn sm" type="button" data-click="resetSiteRouteDirect" data-arg="${escAttr(s.key)}">🔌 برگشت از پروکسی پشتیبان به مسیر مستقیم</button></div>` : ""}
       </div>
-      ${switchRow("sw-crawl", `🕷 خزش زیرصفحه‌ها (${fa(s.subpages_count)} صفحه)`, "پایش لینک‌های داخلی این بخش؛ خاموش کردن پیام‌ها را کم می‌کند", s.crawl_enabled, "toggleSiteField", "crawl_enabled", !s.crawl_enabled)}
+      ${s.type === "page" ? switchRow("sw-crawl", `🕷 خزش زیرصفحه‌ها (${fa(s.subpages_count)} صفحه)`, "پایش لینک‌های داخلی این بخش؛ خاموش کردن پیام‌ها را کم می‌کند", s.crawl_enabled, "toggleSiteField", "crawl_enabled", !s.crawl_enabled) : ""}
     </div>
 
     <div class="group-title">اعلان‌ها</div>
@@ -1334,7 +1373,32 @@ function renderSiteProfile() {
       ${switchRow("sw-onlykw", "🎯 فقط تغییرهای دارای کلمهٔ کلیدی", "بقیهٔ تغییرها ثبت می‌شوند ولی پیام نمی‌فرستند", s.only_keywords, "toggleOnlyKeywords", !s.only_keywords)}
       ${switchRow("sw-alarm", "⏰ حالت بیدارباش", "تکرار هشدار تا وقتی «دیدم» را بزنید", s.alarm, "toggleSiteField", "alarm", !s.alarm)}
       ${switchRow("sw-silent", "🔕 ارسال بی‌صدا", "بدون صدای اعلان (مگر کلمهٔ کلیدی داشته باشد)", s.silent, "toggleSiteField", "silent", !s.silent)}
-      ${switchRow("sw-shot", "📸 عکس صفحه همراه گزارش", "با هر تغییر، تصویر صفحه هم فرستاده شود", s.notify_mode === "both", "toggleSiteField", "notify_mode", s.notify_mode === "both" ? "text" : "both")}
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-notify-mode">📨 حالت ارسال اعلان و عکس صفحه</label></b><small>ارسال فقط گزارش متنی، فقط تصویر صفحه، یا هر دو هم‌زمان</small></div>
+        <select class="input" id="set-notify-mode" data-change="toggleSiteField" data-arg="notify_mode">
+          <option value="text" ${(s.notify_mode || "text") === "text" ? "selected" : ""}>📝 فقط متن</option>
+          <option value="both" ${s.notify_mode === "both" ? "selected" : ""}>📸 متن + عکس صفحه</option>
+          <option value="screenshot" ${s.notify_mode === "screenshot" ? "selected" : ""}>🖼 فقط عکس صفحه</option>
+        </select>
+      </div>
+      ${(s.notify_mode === "both" || s.notify_mode === "screenshot") ? `
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-shot-region">📐 ناحیهٔ عکس‌برداری از صفحه</label></b><small>فقط کادر انتخابگر زیر نظر گرفته شود یا کل صفحه</small></div>
+        <select class="input" id="set-shot-region" data-change="toggleSiteField" data-arg="screenshot_region">
+          <option value="watch" ${(s.screenshot_region || "watch") === "watch" ? "selected" : ""}>بخش زیر نظر (انتخابگر)</option>
+          <option value="page" ${s.screenshot_region === "page" ? "selected" : ""}>کل صفحه</option>
+        </select>
+      </div>
+      <div class="setting-row stack">
+        <div class="setting-info"><b><label for="set-shot-audience">👥 مخاطب ارسال عکس صفحه</label></b><small>تصویر برای کانال/گروه فرستاده شود یا فقط خصوصی مدیران</small></div>
+        <select class="input" id="set-shot-audience" data-change="toggleSiteField" data-arg="screenshot_audience">
+          <option value="channel" ${(s.screenshot_audience || "channel") === "channel" ? "selected" : ""}>کانال / گروه اطلاع‌رسانی</option>
+          <option value="admins" ${s.screenshot_audience === "admins" ? "selected" : ""}>فقط خصوصی مدیران</option>
+          <option value="both" ${s.screenshot_audience === "both" ? "selected" : ""}>هر دو (کانال + خصوصی مدیران)</option>
+        </select>
+      </div>
+      ${switchRow("sw-shot-daily", "🗓 ارسال عکس در گزارش روزانه", "تصویر این سایت در گزارش خلاصهٔ روزانه هم قرار بگیرد", Boolean(s.screenshot_daily), "toggleSiteField", "screenshot_daily", !s.screenshot_daily)}
+      ` : ""}
       <div class="setting-row stack">
         <div class="setting-info"><b><label for="set-rstyle">📝 سبک نمایش تغییرات</label></b><small>نحوهٔ نمایش خطوط ویرایش‌شده در پیام‌ها و فایل HTML</small></div>
         <select class="input" id="set-rstyle" data-change="toggleSiteField" data-arg="report_style">
@@ -1810,6 +1874,149 @@ async function reanchorSiteInitial(key) {
   }
 }
 
+async function resetSiteRouteDirect(key) {
+  if (!key) return;
+  haptic("medium");
+  try {
+    await api(`/api/app/site/${key}/update`, {method: "POST", body: JSON.stringify({route: "direct"})});
+    haptic("success");
+    toast("🔌 مسیر سایت به حالت مستقیم برگردانده شد");
+    await openSite(key, true);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  }
+}
+
+async function ackSiteAlarm(key) {
+  if (!key) return;
+  haptic("medium");
+  try {
+    await api(`/api/app/site/${key}/ack-alarm`, {method: "POST"});
+    haptic("success");
+    toast("✅ هشدار بیدارباش قطع شد");
+    await openSite(key, true);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  }
+}
+
+async function quickPreviewSite(key, btn) {
+  if (!key) return;
+  haptic("light");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ دریافت…"; }
+  switchSiteTab("overview");
+  const box = document.getElementById("quick-preview-box");
+  if (box) box.innerHTML = `<div class="notice info"><div class="grow"><b>👁 در حال دریافت پیش‌نمایش زندهٔ محتوای سایت…</b></div></div>`;
+  try {
+    const res = await api(`/api/app/site/${key}/preview`, {method: "POST", body: "{}"});
+    haptic("success");
+    const sample = (res.lines || []).length ? res.lines.map(escHtml).join("\n") : "(محتوایی استخراج نشد)";
+    const crawlMeta = res.crawl_count ? ` · ${fa(res.crawl_count)} لینک خزش` : "";
+    if (box) {
+      box.innerHTML = `
+        <div class="preview-box u-s50">
+          <div class="u-s51">👁 پیش‌نمایش زنده · ⚙️ ${escHtml(res.engine_label)} · HTTP ${res.status} · ${fa(res.elapsed)}s · ${fa(res.line_count)} خط (${fa(res.char_count)} کاراکتر · ${fa(res.links_count)} لینک${crawlMeta})</div>
+          <div>${sample}</div>
+        </div>`;
+    }
+  } catch (e) {
+    haptic("error");
+    if (box) box.innerHTML = `<div class="notice warn"><div class="grow"><b>⚠️ پیش‌نمایش ناموفق بود</b><small>${escHtml(e.message)}</small></div></div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+async function probeSiteExitIp(key, btn) {
+  if (!key) return;
+  haptic("light");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ بررسی IP…"; }
+  switchSiteTab("overview");
+  const box = document.getElementById("exit-ip-box");
+  if (box) box.innerHTML = `<div class="notice info"><div class="grow"><b>🌐 در حال بررسی IP خروجی سرور برای این سایت…</b></div></div>`;
+  try {
+    const res = await api(`/api/app/site/${key}/exit-ip`, {method: "POST"});
+    haptic("success");
+    if (box) {
+      box.innerHTML = `<div class="notice info"><div class="grow"><b>🌐 IP خروجی: <code dir="ltr">${escHtml(res.ip)}</code></b><small>مسیر: ${escHtml(res.route_label)} — این همان IPای است که سایت هدف می‌بیند.</small></div></div>`;
+    }
+  } catch (e) {
+    haptic("error");
+    if (box) box.innerHTML = "";
+    toast("❌ " + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+let reanalyzeResult = null;
+async function reanalyzeCurrentSite(btn) {
+  if (!currentSiteData || !currentSiteData.site) return;
+  const s = currentSiteData.site;
+  haptic("light");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ در حال تحلیل صفحه…"; }
+  const box = document.getElementById("reanalyze-box");
+  if (box) box.innerHTML = `<div class="notice info u-s14"><div class="grow"><b>🔎 در حال تحلیل هوشمند ساختار صفحه…</b></div></div>`;
+  try {
+    const res = await api("/api/app/analyze", {method: "POST", body: JSON.stringify({url: s.page_url || s.url})});
+    reanalyzeResult = res;
+    haptic("success");
+    if (box) {
+      box.innerHTML = `
+        <div class="panel-box u-s53">
+          <b class="u-s55">🎯 پیشنهادهای پایش برای این صفحه (با کلیک اعمال می‌شود):</b>
+          <div class="choice-list">
+            ${(res.choices || []).map((c, idx) => `
+              <button type="button" class="choice-btn" data-click="applyReanalyzeChoice" data-arg="${idx}">
+                <b>${c.recommended ? "⭐ " : ""}${escHtml(c.label)}</b>
+                ${c.desc ? `<small>${escHtml(c.desc)}</small>` : ""}
+              </button>`).join("")}
+          </div>
+        </div>`;
+    }
+  } catch (e) {
+    haptic("error");
+    if (box) box.innerHTML = `<div class="notice warn u-s14"><div class="grow"><b>⚠️ ${escHtml(e.message)}</b></div></div>`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
+async function applyReanalyzeChoice(idx) {
+  if (!currentSiteKey || !reanalyzeResult || !reanalyzeResult.choices || !reanalyzeResult.choices[idx]) return;
+  const ch = reanalyzeResult.choices[idx];
+  const upd = {type: ch.type};
+  if (ch.type === "feed" || ch.type === "json") {
+    if (ch.url) upd.url = ch.url;
+  }
+  if (ch.type === "json") {
+    upd.link = ch.page || reanalyzeResult.url;
+    if (ch.preset) upd.preset = ch.preset;
+  } else if (ch.type === "items") {
+    upd.selector = ch.selector || "";
+    if (ch.link_selector) upd.item_link_selector = ch.link_selector;
+    if (ch.exclude && ch.exclude.length) upd.exclude_selectors = ch.exclude;
+  } else {
+    upd.selector = ch.selector || "";
+  }
+  haptic("medium");
+  try {
+    await api(`/api/app/site/${currentSiteKey}/update`, {method: "POST", body: JSON.stringify(upd)});
+    haptic("success");
+    toast(`✅ حالت پایش به «${ch.label}» تغییر کرد`);
+    reanalyzeResult = null;
+    await openSite(currentSiteKey, true);
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  }
+}
+
 async function resetSiteMemory(key) {
   if (!await askConfirm("حافظه و نسخه‌های قبلی این سایت پاک شود و از نو شروع کند؟")) return;
   haptic("medium");
@@ -2012,6 +2219,8 @@ function onAddUrlEdit() {
 function openAddModal() {
   resetAddWizard();
   renderAddProfiles();
+  const chSel = document.getElementById("add-target-chat");
+  if (chSel) chSel.innerHTML = buildTargetChannelOptions("");
   openModal("modal-add", "add-url");
 }
 
@@ -2141,6 +2350,13 @@ function openSettingsModal() {
         <option value="side_by_side" ${st.report_style === "side_by_side" ? "selected" : ""}>مقایسهٔ دوطرفه (قبل ⫷⫸ بعد)</option>
       </select>
     </div>
+    <div class="setting-row stack">
+      <div class="setting-info"><b><label for="gs-sysmsg">📨 مقصد پیام‌های سیستمی (خطا، رفع خطا، گزارش روزانه)</label></b><small>پیام‌های وضعیت فنی فقط در چت خصوصی مدیران بیاید یا در کانال/گروه هم منتشر شود</small></div>
+      <select class="input" id="gs-sysmsg" data-change="saveGlobalSetting" data-arg="system_messages">
+        <option value="admins" ${(st.system_messages || "admins") === "admins" ? "selected" : ""}>فقط خصوصی مدیران (پیشنهادی)</option>
+        <option value="channel" ${st.system_messages === "channel" ? "selected" : ""}>در کانال / گروه اطلاع‌رسانی</option>
+      </select>
+    </div>
     ${switchRow("gs-shot", "📸 عکس خودکار با همهٔ تغییرها", "همراه هر گزارش تغییر، تصویر صفحه هم می‌آید", st.auto_screenshot, "saveGlobalSetting", "auto_screenshot", !st.auto_screenshot)}
     ${switchRow("gs-quiet", "🌙 ساعت سکوت شبانه (۲۳:۰۰ تا ۰۷:۰۰)", "تغییرهای عادی بی‌صدا می‌آیند؛ بیدارباش‌ها با صدا", st.quiet_hours, "saveGlobalSetting", "quiet_hours", !st.quiet_hours)}
     ${switchRow("gs-daily", "📊 گزارش خلاصهٔ روزانه", "هر روز آمار سلامت پایش ارسال شود", st.daily_digest, "saveGlobalSetting", "daily_digest", !st.daily_digest)}
@@ -2174,6 +2390,7 @@ function openSettingsModal() {
       <div class="u-s56">
         <button class="btn sm" type="button" data-click="exportWatchesJson">📤 دانلود پشتیبان JSON</button>
         <button class="btn sm" type="button" data-click="triggerImportFile">📥 درون‌ریزی فایل JSON</button>
+        ${isSuper ? `<button class="btn sm" type="button" data-click="sendFullDbBackup">🗄 بکاپ کامل دیتابیس (ZIP به تلگرام)</button>` : ""}
         <input type="file" id="gs-import-file" accept=".json,application/json" hidden data-change="importWatchesFile">
       </div>
       <small class="u-s44">💡 اگر انتخاب فایل در موبایل باز نشد، فایل JSON را مستقیماً برای چت ربات بفرستید.</small>
@@ -2834,6 +3051,22 @@ async function cloneCurrentSite(key) {
   }
 }
 
+async function sendFullDbBackup(btn) {
+  haptic("medium");
+  const orig = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "⏳ در حال ارسال به تلگرام…"; }
+  try {
+    await api("/api/app/backup-db", {method: "POST"});
+    haptic("success");
+    toast("🗄 بکاپ کامل دیتابیس (ZIP) به چت تلگرام شما ارسال شد");
+  } catch (e) {
+    haptic("error");
+    toast("❌ " + e.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+
 let addSitePending = false;
 async function submitAddSite() {
   if (addSitePending) return;
@@ -2851,6 +3084,11 @@ async function submitAddSite() {
     interval_seconds: parseInt(document.getElementById("add-interval").value, 10),
     keywords: document.getElementById("add-keywords").value,
     crawl_enabled: document.getElementById("add-crawl").classList.contains("on"),
+    only_keywords: Boolean(document.getElementById("add-onlykw") && document.getElementById("add-onlykw").classList.contains("on")),
+    alarm: Boolean(document.getElementById("add-alarm") && document.getElementById("add-alarm").classList.contains("on")),
+    silent: Boolean(document.getElementById("add-silent") && document.getElementById("add-silent").classList.contains("on")),
+    ai_auto_curate: (document.getElementById("add-ai-curate") ? document.getElementById("add-ai-curate").value : "inherit"),
+    target_chat_id: (document.getElementById("add-target-chat") ? document.getElementById("add-target-chat").value : ""),
   };
   if (activeProfileId) payload.profile = activeProfileId;
   if (wizardData && wizardData.choices[wizardChoiceIndex]) {
@@ -3869,6 +4107,13 @@ const _CLICK_HANDLERS = {
   saveSiteAiPrompt: () => saveSiteAiPrompt(),
   resetSiteAiPromptMode: () => resetSiteAiPromptMode(),
   reanchorSiteInitial: (el) => reanchorSiteInitial(Number(el.dataset.arg)),
+  resetSiteRouteDirect: (el) => resetSiteRouteDirect(Number(el.dataset.arg)),
+  ackSiteAlarm: (el) => ackSiteAlarm(Number(el.dataset.arg)),
+  quickPreviewSite: (el) => quickPreviewSite(Number(el.dataset.arg), el),
+  probeSiteExitIp: (el) => probeSiteExitIp(Number(el.dataset.arg), el),
+  reanalyzeCurrentSite: (el) => reanalyzeCurrentSite(el),
+  applyReanalyzeChoice: (el) => applyReanalyzeChoice(Number(el.dataset.arg)),
+  sendFullDbBackup: (el) => sendFullDbBackup(el),
   previewDetectionFilters: (el) => previewDetectionFilters(el),
   saveDetectionFilters: () => saveDetectionFilters(),
   saveSiteProxy: () => saveSiteProxy(),
@@ -3956,7 +4201,7 @@ MINIAPP_HTML = r"""<!doctype html>
 <meta name="theme-color" id="meta-theme-color" content="#0b0f17">
 <title>داشبورد هوشمند مانیتور</title>
 <script src="https://telegram.org/js/telegram-web-app.js"></script>
-<link rel="stylesheet" href="/app/static/miniapp.css?v=48ec3d130857">
+<link rel="stylesheet" href="/app/static/miniapp.css?v=__MINIAPP_CSS_VER__">
 </head>
 <body>
 <a class="skip-link" href="#main">پرش به محتوای اصلی</a>
@@ -4093,6 +4338,33 @@ MINIAPP_HTML = r"""<!doctype html>
         <div class="setting-info"><b id="add-crawl-lbl">🕷 خزش خودکار زیرصفحه‌ها</b><small>پایش لینک‌ها و زیرصفحه‌های داخلی این بخش</small></div>
         <button class="switch on" id="add-crawl" role="switch" aria-checked="true" aria-labelledby="add-crawl-lbl" data-click="toggleSwitch"></button>
       </div>
+      <details class="panel-box u-s53">
+        <summary class="u-s93">⚙️ گزینه‌های بیشتر اعلان، کانال و هوش مصنوعی (اختیاری)</summary>
+        <div class="u-s4">
+          <div><label class="lbl" for="add-target-chat">📢 مقصد ارسال اعلان این سایت</label>
+            <select class="input" id="add-target-chat"><option value="">📢 همهٔ کانال‌های فعال (پیش‌فرض)</option></select>
+          </div>
+          <div><label class="lbl" for="add-ai-curate">🤖 انتشار خودکار هوشمند با AI</label>
+            <select class="input" id="add-ai-curate">
+              <option value="inherit" selected>پیروی از تنظیمات کلی هوش مصنوعی</option>
+              <option value="on">روشن (همیشه برای این سایت)</option>
+              <option value="off">خاموش (فقط اعلان استاندارد)</option>
+            </select>
+          </div>
+          <div class="setting-row u-s6">
+            <div class="setting-info"><b id="add-onlykw-lbl">🎯 فقط تغییرات دارای کلمهٔ کلیدی</b><small>بقیهٔ تغییرات ثبت شوند ولی پیام نفرستند</small></div>
+            <button class="switch" id="add-onlykw" role="switch" aria-checked="false" aria-labelledby="add-onlykw-lbl" data-click="toggleSwitch"></button>
+          </div>
+          <div class="setting-row u-s6">
+            <div class="setting-info"><b id="add-alarm-lbl">⏰ حالت بیدارباش</b><small>تکرار هشدار تا وقتی تایید کنید</small></div>
+            <button class="switch" id="add-alarm" role="switch" aria-checked="false" aria-labelledby="add-alarm-lbl" data-click="toggleSwitch"></button>
+          </div>
+          <div class="setting-row u-s6">
+            <div class="setting-info"><b id="add-silent-lbl">🔕 ارسال بی‌صدا</b><small>بدون صدای نوتیفیکیشن (مگر کلیدواژه داشته باشد)</small></div>
+            <button class="switch" id="add-silent" role="switch" aria-checked="false" aria-labelledby="add-silent-lbl" data-click="toggleSwitch"></button>
+          </div>
+        </div>
+      </details>
       <div class="u-s7">
         <button class="btn" type="button" data-click="closeModals">انصراف</button>
         <button class="btn primary" id="btn-submit-add" type="button" data-click="submitAddSite">✅ ذخیره و شروع پایش</button>
@@ -4187,7 +4459,7 @@ MINIAPP_HTML = r"""<!doctype html>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-<script src="/app/static/miniapp.js?v=b2288ed88e93" defer></script>
+<script src="/app/static/miniapp.js?v=__MINIAPP_JS_VER__" defer></script>
 </body>
 </html>
-"""
+""".replace("__MINIAPP_CSS_VER__", MINIAPP_CSS_VER).replace("__MINIAPP_JS_VER__", MINIAPP_JS_VER)

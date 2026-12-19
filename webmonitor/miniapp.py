@@ -330,6 +330,8 @@ class MiniApp:
         app.router.add_post("/api/app/site/{key}/update", self.handle_site_update)
         app.router.add_post("/api/app/site/{key}/reset", self.handle_site_reset)
         app.router.add_post("/api/app/site/{key}/reanchor", self.handle_site_reanchor)
+        app.router.add_post("/api/app/site/{key}/exit-ip", self.handle_site_exit_ip)
+        app.router.add_post("/api/app/site/{key}/ack-alarm", self.handle_site_ack_alarm)
         app.router.add_post("/api/app/site/{key}/cookies", self.handle_site_cookies)
         app.router.add_post("/api/app/site/{key}/delete", self.handle_site_delete)
         app.router.add_post("/api/app/site/{key}/apply-suggestion", self.handle_apply_suggestion)
@@ -353,6 +355,7 @@ class MiniApp:
         app.router.add_get("/api/app/export", self.handle_export)
         app.router.add_post("/api/app/export", self.handle_export_send)
         app.router.add_get("/api/app/export/download", self.handle_export_download)
+        app.router.add_post("/api/app/backup-db", self.handle_backup_db)
         app.router.add_post("/api/app/import", self.handle_import)
         app.router.add_get("/api/app/challenge/{token}/frame", self.handle_challenge_frame)
         app.router.add_post("/api/app/challenge/{token}/action", self.handle_challenge_action)
@@ -781,6 +784,13 @@ class MiniApp:
             "compare_mode": getattr(w, "compare_mode", "latest") if w else "latest",
             "ignore_reorder": bool(getattr(w, "ignore_reorder", True)) if w else True,
             "notify_mode": getattr(w, "notify_mode", "text") if w else "text",
+            "screenshot_region": getattr(w, "screenshot_region", "watch") if w else "watch",
+            "screenshot_audience": getattr(w, "screenshot_audience", "channel") if w else "channel",
+            "screenshot_daily": bool(getattr(w, "screenshot_daily", False)) if w else False,
+            "alarm_ringing": bool(
+                (aid := getattr(self.m, "_alarm_by_watch", {}).get(record.id)) is not None
+                and aid in getattr(self.m, "_alarms", {})
+            ),
             "route": (state.get("route") or "direct") if w else "direct",
         }
 
@@ -909,6 +919,7 @@ class MiniApp:
                 "activity_7d": store.daily_activity(7, now=now, owner_id=owner_filter),
                 "settings": {
                     "report_style": self._owner_setting(uid or "local", actor, "default_report_style", "inline"),
+                    "system_messages": self._owner_setting(uid or "local", actor, "system_messages", "admins"),
                     "auto_screenshot": self._owner_setting(uid or "local", actor, "auto_screenshot", "off") == "on",
                     "quiet_hours": self._owner_setting(uid or "local", actor, "quiet_hours", "off") == "on",
                     "daily_digest": self._owner_setting(uid or "local", actor, "daily_report", "on") != "off",
@@ -1336,11 +1347,31 @@ class MiniApp:
             "keyword_whole_words", "keyword_new_only", "keyword_on_remove",
             "ignore_reorder", "report_style", "ai_auto_curate",
             "ai_prompt_mode", "ai_custom_prompt", "compare_mode",
-            "notify_mode", "keywords",
+            "notify_mode", "screenshot_region", "screenshot_audience", "screenshot_daily",
+            "keywords", "item_selector", "item_link_selector", "min_content_length",
+            "json_records", "json_template", "json_labels", "json_filter",
         }
         for k, v in data.items():
             if k in allowed:
                 spec[k] = v
+        if "link" in data:
+            link_val = str(data.get("link") or "").strip()
+            if link_val:
+                norm_link = normalize_input_url(link_val) or link_val
+                lhost = urlsplit(norm_link).hostname or ""
+                if not lhost or not await netguard.is_public_host(lhost):
+                    return web.json_response({"ok": False, "error": "لینک کمکی معتبر یا عمومی نیست"}, status=400)
+                spec["link"] = norm_link
+            else:
+                spec.pop("link", None)
+        if data.get("preset") == "goethe":
+            spec["json_records"] = GOETHE["records"]
+            spec["json_template"] = GOETHE["template"]
+            spec["json_labels"] = dict(GOETHE["labels"])
+        if spec.get("type") != "page" and spec.get("crawl"):
+            spec.pop("crawl", None)
+        if spec.get("type") == "items" and not spec.get("item_selector") and spec.get("selector"):
+            spec["item_selector"] = spec["selector"]
         if "selector" in data:
             sel_val = str(data.get("selector") or "").strip()
             target_key = "item_selector" if spec.get("type") == "items" else "selector"
@@ -1497,6 +1528,51 @@ class MiniApp:
             "initial_seen": init_ts,
             "initial_seen_label": fa_datetime(init_ts, self.m.tz) if init_ts else "",
         })
+
+    async def handle_site_exit_ip(self, request: web.Request) -> web.Response:
+        uid, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
+        record = self.m.registry.get(key=key, all_owners=True)
+        if record is None or record.watch is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        try:
+            ip, route = await self.m.exit_ip(record.watch)
+        except Exception as exc:
+            log.warning("exit_ip probe failed for %s: %s", record.id, redact_secrets(str(exc)))
+            return web.json_response({"ok": False, "error": "دریافت IP خروجی ناموفق بود."}, status=502)
+        self.m._cache_exit_ip(record.watch, ip, route)
+        route_label = {
+            "direct": "🔌 مستقیم (IP سرور)",
+            "warp": "🛡 WARP (Cloudflare)",
+            "custom-proxy": "🌐 پروکسی اختصاصی",
+        }.get(route, route)
+        return web.json_response({"ok": True, "ip": ip, "route": route, "route_label": route_label})
+
+    async def handle_site_ack_alarm(self, request: web.Request) -> web.Response:
+        uid, actor, err = self._require_active_actor(request)
+        if err is not None:
+            return err
+        key = self._parse_key(request)
+        if key is None:
+            return web.json_response({"ok": False, "error": "کلید نامعتبر"}, status=400)
+        record = self._get_scoped_record(key, uid, actor)
+        if record is None:
+            return web.json_response({"ok": False, "error": "سایت یافت نشد"}, status=404)
+        is_sa = (uid == "local") or self._is_superadmin(uid)
+        alarm_id = getattr(self.m, "_alarm_by_watch", {}).get(record.id)
+        stopped = False
+        if alarm_id is not None:
+            stopped = self.m.ack_alarm(alarm_id, owner_id=uid, is_superadmin=is_sa)
+            if stopped and getattr(self.m, "_alarm_by_watch", {}).get(record.id) == alarm_id:
+                self.m._alarm_by_watch.pop(record.id, None)
+        return web.json_response({"ok": True, "stopped": bool(stopped)})
 
     async def handle_site_cookies(self, request: web.Request) -> web.Response:
         uid, actor, err = self._require_active_actor(request)
@@ -1749,10 +1825,13 @@ class MiniApp:
             spec["keywords"] = [k.strip() for k in kws.replace("،", ",").split(",") if k.strip()]
         if data.get("only_keywords") and spec.get("keywords"):
             spec["only_keywords"] = True
-        for field in ("keyword_whole_words", "keyword_new_only", "keyword_on_remove"):
+        for field in ("keyword_whole_words", "keyword_new_only", "keyword_on_remove", "alarm", "silent", "screenshot_daily"):
             if field in data:
-                spec[field] = data[field]  # parse_watch validates strict booleans
-        for field in ("ai_prompt_mode", "ai_custom_prompt", "compare_mode"):
+                spec[field] = bool(data[field])
+        for field in (
+            "ai_prompt_mode", "ai_custom_prompt", "compare_mode",
+            "ai_auto_curate", "report_style", "screenshot_region", "screenshot_audience",
+        ):
             if field in data and data[field] is not None:
                 spec[field] = str(data[field])
         if str(data.get("notify_mode") or "") in ("text", "screenshot", "both"):
@@ -2012,6 +2091,8 @@ class MiniApp:
         is_sa = (uid == "local") or self._is_superadmin(uid)
         if "report_style" in data and data["report_style"] in REPORT_STYLES:
             self._set_owner_setting(uid, actor, "default_report_style", data["report_style"])
+        if "system_messages" in data and data["system_messages"] in ("admins", "channel"):
+            self._set_owner_setting(uid, actor, "system_messages", data["system_messages"])
         if "auto_screenshot" in data:
             self._set_owner_setting(uid, actor, "auto_screenshot", "on" if data["auto_screenshot"] else "off")
         if "quiet_hours" in data:
@@ -2261,6 +2342,22 @@ class MiniApp:
             log.warning("send_document (export) failed for %s: %s", uid, redact_secrets(str(exc)))
             return web.json_response({"ok": False, "error": "ارسال به چت تلگرام ناموفق بود."}, status=502)
         return web.json_response({"ok": True, "count": count, "filename": filename, "sent_to_chat": True})
+
+    async def handle_backup_db(self, request: web.Request) -> web.Response:
+        """Send full compressed SQLite database backup (.db.zip + watches JSON) to superadmin's Telegram chat."""
+        uid, err = self._require_superadmin(request)
+        if err is not None:
+            return err
+        rl_err = self._check_heavy_rate_limit(request, uid)
+        if rl_err is not None:
+            return rl_err
+        target_chat = uid if (uid and uid != "local") else ((self.m._backup_targets() or [None])[0])
+        if not target_chat:
+            return web.json_response({"ok": False, "error": "چت مقصد سوپرادمین مشخص نیست"}, status=400)
+        ok = await self.m.send_telegram_backup(chat_ids=[target_chat], silent=False)
+        if not ok:
+            return web.json_response({"ok": False, "error": "ساخت یا ارسال بکاپ کامل دیتابیس ناموفق بود."}, status=502)
+        return web.json_response({"ok": True, "sent_to_chat": True})
 
     async def handle_site_archive(self, request: web.Request) -> web.Response:
         """Prepare metadata and a scoped download URL for a site's full ZIP archive."""
